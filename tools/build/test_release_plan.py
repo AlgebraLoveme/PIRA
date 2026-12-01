@@ -179,10 +179,17 @@ class WorkflowGateTests(unittest.TestCase):
         self.assertIn("needs: [authorize, build_changed, build_remaining, test-windows]", self.jobs["publish"])
         self.assertEqual(self.source.count("--workspace --locked -- --test-threads=1"), 1)
         for token in ("--bootstrap-rustup", "--bootstrap-zig", "Build every platform twice",
-                      "cargo fmt", "cargo test", "TEAM_TEST_SLOW_PREFLIGHT=1",
+                      "cargo fmt", "cargo test",
                       "--skip unlinked_live_executable_never_becomes_missing_worker_or_exited_backend",
                       "shasum -a 256", "if-no-files-found: error"):
             self.assertIn(token, self.bundle)
+        team_runner = "tools/crates/pira_team/tests/native_ci.py"
+        team_build = ("cargo build --manifest-path tools/Cargo.toml --locked"
+                      " --package pira_team --package pira_dec --package pira_ctx")
+        self.assertIn(f"{team_build}\n            python3 -B {team_runner}", self.bundle)
+        runner = (ROOT / team_runner).read_text()
+        self.assertIn('TEAM_TEST_SLOW_PREFLIGHT="1"', runner)
+        self.assertIn("or result.skipped:", runner)
         for workflow in (self.jobs["test-windows"], self.bundle):
             self.assertIn("tools.build.test_release_plan", workflow)
             self.assertIn("assets.scripts.test_setup_pira_communication", workflow)
