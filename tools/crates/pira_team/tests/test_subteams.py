@@ -72,9 +72,26 @@ class SubteamTests(unittest.TestCase):
         return process, run.name
 
     def request(self, run, *, response_timeout=30, **request):
+        address_file = self.sockets / (run + ".sock")
+        address = None
+
+        def published(path):
+            nonlocal address
+            try:
+                address = tuple(json.loads(path.read_text(encoding="utf-8")))
+            except (FileNotFoundError, json.JSONDecodeError):
+                if sys.platform != "linux":
+                    raise
+                return False
+            return True
+
+        # Team's active notice can precede the fake Claude peer's address write.
+        if not published(address_file):
+            from test_remote_fixture import wait_for_file
+            wait_for_file(address_file, published, timeout=5)
         with socket.socket() as client:
             client.settimeout(response_timeout)
-            client.connect(tuple(json.loads((self.sockets / (run + ".sock")).read_text(encoding="utf-8"))))
+            client.connect(address)
             with client.makefile("rwb") as stream:
                 stream.write(json.dumps(request).encode() + b"\n")
                 stream.flush()
