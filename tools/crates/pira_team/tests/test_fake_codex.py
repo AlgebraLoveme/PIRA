@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,12 +27,19 @@ class FakeCodexPolicyTests(unittest.TestCase):
                 }
                 env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATH")
                        if key in os.environ}
-                env.update(CODEX_HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
+                tests = Path(__file__).resolve().parent
+                peer = root / "fake_codex.py"
+                # General startup writes a sidecar next to the peer, never into the checkout.
+                shutil.copyfile(tests / peer.name, peer)
+                env.update(
+                    CODEX_HOME=str(home), PYTHONDONTWRITEBYTECODE="1",
+                    TEAM_TEST_BACKEND_CONTRACT=str(tests.parents[2] / "src/pira_team/backend_contract.json"),
+                )
                 for key in ("TMPDIR", "TMP", "TEMP", "TMPPREFIX"):
                     value = str(scratch / "zsh" if key == "TMPPREFIX" else scratch)
                     env[key] = value
                     settings["shell_environment_policy.set." + key] = value
-                command = [sys.executable, str(Path(__file__).with_name("fake_codex.py")),
+                command = [sys.executable, str(peer),
                            "app-server", "--strict-config", "--stdio", "agents.enabled=false",
                            "features.multi_agent=false", "project_doc_max_bytes=0",
                            *[key + "=" + json.dumps(value) for key, value in settings.items()]]

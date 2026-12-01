@@ -28,6 +28,8 @@ const CAPABILITIES: &[&str] = &[
     "durable-submit",
     "read",
     "resume",
+    "goal-control-v1",
+    "goal-target-generation-v1",
     "steer",
     "interrupt",
     "artifact-chunks",
@@ -52,6 +54,12 @@ fn require_capabilities(metadata: &Value, operation: &str, subteam: bool) -> Res
     match operation {
         "run" => required.push("durable-submit"),
         "resume" => required.extend(["durable-submit", "resume"]),
+        "goal" => required.extend([
+            "durable-submit",
+            "resume",
+            "goal-control-v1",
+            "goal-target-generation-v1",
+        ]),
         "steer" => required.push("steer"),
         "interrupt" => required.push("interrupt"),
         "read" | "attach" | "remote-check" => {}
@@ -103,6 +111,9 @@ fn require_resume_capabilities(
 }
 
 fn requests_subteam(args: &[String]) -> bool {
+    if args.first().map(String::as_str) == Some("goal") {
+        return false;
+    }
     cli::tokens(args.get(1..).unwrap_or_default())
         .take_while(|token| token.raw != "--")
         .any(|token| token.flag == Some(cli::Flag::AllowSubteam))
@@ -163,6 +174,11 @@ pub(super) fn dispatch(args: &mut [String]) -> Option<Result<(), String>> {
     }
 }
 fn has_option(args: &[String], option: &str) -> bool {
+    // Goal operands are fixed and literal; transport options are not part of its
+    // public grammar. Remote goals use an already authenticated retained route.
+    if args.first().map(String::as_str) == Some("goal") {
+        return false;
+    }
     cli::tokens(args.get(1..).unwrap_or_default())
         .take_while(|token| token.raw != "--")
         .any(|token| token.name == option)
@@ -728,12 +744,15 @@ fn validate_grant(grant: &Value) -> Result<(), String> {
         return Err("ambiguous remote read selector".into());
     }
     if op == "read"
-        && args.first().map(String::as_str) == Some("capabilities")
+        && matches!(
+            args.first().map(String::as_str),
+            Some("capabilities" | "goal-target")
+        )
         && (grant["artifact"] == true
             || !grant["file"].is_null()
             || !grant["operation_id"].is_null())
     {
-        return Err("capability metadata read cannot select run artifacts/controls".into());
+        return Err("capability/goal-target read cannot select run artifacts/controls".into());
     }
     if op != "read" && (grant["artifact"] == true || !grant["file"].is_null()) {
         return Err("read selection on non-read operation".into());
@@ -751,15 +770,20 @@ fn validate_grant(grant: &Value) -> Result<(), String> {
                     return Err("run cannot target a prior request".into());
                 }
             }
-            Some("resume") => {
+            Some("resume" | "goal") => {
                 key(text(grant, "run_request")?)?;
                 if !grant["cwd"].is_null() {
-                    return Err("resume uses retained remote cwd".into());
+                    return Err("resume/goal uses retained remote cwd".into());
                 }
             }
-            _ => return Err("submit requires run/resume argv".into()),
+            _ => return Err("submit requires run/resume/goal argv".into()),
         }
-        validate_args(&args)?;
+        if args[0] == "goal" {
+            goal_args(&args)?;
+            validate_target(&grant["target"])?;
+        } else {
+            validate_args(&args)?;
+        }
     } else {
         if !grant["cwd"].is_null() || !grant["run_request"].is_null() {
             return Err("unexpected path/run override on control/read".into());
@@ -811,7 +835,7 @@ fn validate_grant(grant: &Value) -> Result<(), String> {
     }
     if matches!(op, "steer" | "interrupt") {
         validate_target(&grant["target"])?;
-    } else if !grant["target"].is_null() {
+    } else if !(op == "submit" && args[0] == "goal") && !grant["target"].is_null() {
         return Err("unexpected control target".into());
     }
     Ok(())
@@ -1094,9 +1118,18 @@ impl Client {
             || crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst),
             &mut self.diagnostics.borrow_mut(),
         )
-        .map_err(|error| self.delivery_error(&error))?;
-        let reply: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| "invalid remote response/protocol mismatch; delivery unknown")?;
+        .map_err(|error| {
+            self.delivery_error(
+                &error,
+                envelope["grant"]["op"].as_str().unwrap_or("unknown"),
+            )
+        })?;
+        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            self.delivery_error(
+                "invalid remote response/protocol mismatch",
+                envelope["grant"]["op"].as_str().unwrap_or("unknown"),
+            )
+        })?;
         if reply["version"] != VERSION {
             return Err("remote protocol version mismatch; signed v2 required".into());
         }
@@ -1108,9 +1141,14 @@ impl Client {
         }
         Ok(reply["result"].clone())
     }
-    fn delivery_error(&self, error: &str) -> String {
+    fn delivery_error(&self, error: &str, operation: &str) -> String {
+        let effect = if matches!(operation, "read" | "probe") {
+            "observation only; this request did not interrupt the remote worker"
+        } else {
+            "remote effect/interruption outcome unknown; inspect the retained receipt"
+        };
         format!(
-            "{error}; SSH delivery/connectivity unknown; reconcile SAME request ID {} / operation ID {}; never replay with a new ID; remote worker was not interrupted",
+            "{error}; SSH delivery/connectivity unknown; reconcile SAME request ID {} / operation ID {}; never replay with a new ID; {effect}",
             self.id,
             self.operation.as_deref().unwrap_or("none")
         )
@@ -1337,8 +1375,38 @@ fn validate_args(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+// Signed goal argv omits the run and store, both supplied by the owned ledger.
+fn goal_args(args: &[String]) -> Result<(), String> {
+    let mut full = vec!["goal".into(), "retained-run".into()];
+    full.extend(args.get(1).cloned());
+    full.push("--".into());
+    full.extend(args.iter().skip(2).cloned());
+    if args.first().map(String::as_str) != Some("goal") || cli::goal(&full)?.store.is_some() {
+        return Err("signed goal requires only ACTION [OBJECTIVE]".into());
+    }
+    Ok(())
+}
+
 fn invocation(grant: &Value, run: Option<&Path>) -> Result<Vec<String>, String> {
     let args = strings(&grant["args"])?;
+    if args.first().map(String::as_str) == Some("goal") {
+        goal_args(&args)?;
+        let id = run
+            .and_then(Path::file_name)
+            .and_then(|id| id.to_str())
+            .ok_or("goal lacks retained run")?;
+        let mut result = vec![
+            "goal".into(),
+            id.into(),
+            args[1].clone(),
+            "--store".into(),
+            text(&grant["endpoint"], "store")?.into(),
+            "--".into(),
+        ];
+        result.extend(args.into_iter().skip(2));
+        return Ok(result);
+    }
     validate_args(&args)?;
     let mut result = vec![args.first().ok_or("missing signed argv")?.clone()];
     match result[0].as_str() {
@@ -1677,7 +1745,7 @@ fn record_run(record: &Value, anchor: &Path) -> Result<PathBuf, String> {
     if original["op"] != "submit" {
         return Err("retained ledger is not a signed submission".into());
     }
-    let root_grant = if original["args"][0] == "resume" {
+    let root_grant = if matches!(original["args"][0].as_str(), Some("resume" | "goal")) {
         let id = text(&original, "run_request")?;
         key(id)?;
         let root_record = read(
@@ -1831,6 +1899,14 @@ fn submit_using(
     }
     let accepted_at = now()?;
     fresh(grant, accepted_at)?;
+    let goal_refusal = if grant["args"][0] == "goal" {
+        let mut original = grant.clone();
+        original["request_id"] = json!(text(grant, "run_request")?);
+        let (_, record) = owned(&original, anchor)?;
+        require_goal_run_target(&record_run(&record, anchor)?, &grant["target"]).err()
+    } else {
+        None
+    };
     match crate::private_dir(&dir) {
         Ok(()) => sync_dir(&ledger)?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1855,7 +1931,21 @@ fn submit_using(
     sync_dir(&store)?;
     let record = json!({"envelope":envelope,"run":run,"accepted_at":accepted_at});
     write_new(&dir.join("request.json"), &record)?;
-    write_new(&dir.join("claimed.json"), &json!({"claimed":true}))?;
+    let mut claim = json!({"claimed":true});
+    if goal_refusal.is_some() {
+        claim["runnable"] = json!(false);
+    }
+    write_new(&dir.join("claimed.json"), &claim)?;
+    if let Some(error) = goal_refusal {
+        // The exclusive claim proves this exact signed intent was never sent.
+        // Persist a fence before allowing reconciliation to release its slot.
+        let receipt = rejected_goal(grant, error);
+        write_new(
+            &dir.join("result.json"),
+            &json!({"ok":false,"receipt":receipt}),
+        )?;
+        return view(&dir, &record, &json!({}), anchor);
+    }
     spawn(&dir)?;
     Ok(
         json!({"request_id":id,"run_id":run.file_name().unwrap().to_string_lossy(),"accepted":true,"supervisor":"starting","operation_result":null}),
@@ -1999,10 +2089,12 @@ fn supervise(dir: &Path) -> Result<(), String> {
             .ok_or("missing durable acceptance time")?,
     )?;
     let _owner = lock(&dir.join("supervisor.lock"))?;
-    read(&dir.join("claimed.json"))?;
-    write_new(&dir.join("executing.json"), &json!({"started":true}))?;
+    begin_supervision(dir)?;
     let run = record_run(&record, &anchor)?;
     install(&grant)?;
+    if grant["args"][0] == "goal" {
+        return supervise_goal_using(dir, &run, &grant, lifecycle::goal_result_bound);
+    }
     let invocation = invocation(&grant, Some(&run))?;
     let outcome = if invocation[0] == "run" {
         crate::parse(&invocation).and_then(|mut options| {
@@ -2028,6 +2120,65 @@ fn supervise(dir: &Path) -> Result<(), String> {
     };
     write_new(&dir.join("result.json"), &result)?;
     outcome
+}
+
+// Called under supervisor ownership. Absence preserves legacy claim semantics;
+// an explicit fence remains non-runnable even if its result is incomplete.
+fn begin_supervision(dir: &Path) -> Result<(), String> {
+    let claim = read(&dir.join("claimed.json"))?;
+    if claim.get("runnable").is_some_and(|value| value != true) {
+        return Err("remote request is fenced/non-runnable; no execution admitted".into());
+    }
+    match fs::symlink_metadata(dir.join("result.json")) {
+        Ok(_) => {
+            return Err(
+                "remote request already has a terminal result; no execution admitted".into(),
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("inspect remote result before execution: {error}")),
+    }
+    write_new(&dir.join("executing.json"), &json!({"started":true}))
+}
+
+fn supervise_goal_using(
+    dir: &Path,
+    run: &Path,
+    grant: &Value,
+    effect: impl FnOnce(&[String], &Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    let args = invocation(grant, Some(run))?;
+    let receipt = match require_goal_run_target(run, &grant["target"]) {
+        Ok(()) => effect(&args, &grant["target"]),
+        // This check precedes lifecycle dispatch, so no mutation was sent.
+        // Errors after dispatch remain unknown, never inferred from their text.
+        Err(error) => Ok(rejected_goal(grant, error)),
+    };
+    let outcome = match &receipt {
+        Ok(receipt) if receipt["status"] == "accepted" => Ok(()),
+        Ok(receipt) => Err(receipt["error"]
+            .as_str()
+            .unwrap_or("native goal action was not acknowledged as applied; no replay")
+            .to_owned()),
+        Err(error) => Err(error.clone()),
+    };
+    let revision = read(&run.join("manifest.json"))
+        .ok()
+        .map(|m| m["revision"].clone());
+    let mut result = match &outcome {
+        Ok(()) => json!({"ok":true,"revision":revision}),
+        Err(error) => json!({"ok":false,"error":error,"revision":revision}),
+    };
+    if let Ok(receipt) = receipt {
+        result["receipt"] = receipt;
+    }
+    write_new(&dir.join("result.json"), &result)?;
+    outcome
+}
+
+fn rejected_goal(grant: &Value, error: String) -> Value {
+    json!({"status":"rejected","operation":"goal","action":grant["args"][1],
+        "effect_sent":false,"error":error})
 }
 fn handoff_revision(
     run: &Path,
@@ -2133,7 +2284,10 @@ fn view(dir: &Path, record: &Value, request: &Value, anchor: &Path) -> Result<Va
     };
     let mut view = json!({"request_id":record["envelope"]["grant"]["request_id"],"run_id":run.file_name().unwrap().to_string_lossy(),
         "accepted":true,"supervisor":owner,"operation_result":result,"manifest":manifest,
-        "control_target":target,"control_target_error":target_error,"accounting_may_be_incomplete":accounting_gap});
+        "control_target":target.as_ref().map(legacy_control_target),"control_target_error":target_error,"accounting_may_be_incomplete":accounting_gap});
+    if request["args"][0] == "goal-target" {
+        view["goal_target"] = target.unwrap_or(Value::Null);
+    }
     if request["artifact"] == true || request["file"].is_string() {
         let relative = if request["artifact"] == true {
             storage::artifact_path(&run)?
@@ -2199,18 +2353,79 @@ fn view(dir: &Path, record: &Value, request: &Value, anchor: &Path) -> Result<Va
     Ok(view)
 }
 
+const TARGET_FIELDS: &[&str] = &["revision", "subtree_epoch", "control_epoch", "turn_id"];
+
+// Protocol 2 readers require exactly these four keys, even on upgraded owners.
+fn legacy_control_target(target: &Value) -> Value {
+    Value::Object(
+        TARGET_FIELDS
+            .iter()
+            .map(|name| ((*name).into(), target[*name].clone()))
+            .collect(),
+    )
+}
+
+// Historical signed records must remain readable. Require generation at new
+// live goal admission, not during generic signature/target verification.
 fn validate_target(target: &Value) -> Result<(), String> {
-    if target.as_object().is_none_or(|o| o.len() != 4)
-        || target["revision"].as_u64().is_none_or(|r| r == 0)
+    if target.as_object().is_none_or(|o| {
+        !TARGET_FIELDS.iter().all(|name| o.contains_key(*name))
+            || o.keys()
+                .any(|name| !TARGET_FIELDS.contains(&name.as_str()) && name != "control_generation")
+    }) || target["revision"].as_u64().is_none_or(|r| r == 0)
         || !target["subtree_epoch"].is_u64()
         || (!target["control_epoch"].is_null() && !target["control_epoch"].is_string())
         || (!target["turn_id"].is_null() && !target["turn_id"].is_string())
+        || (!target["control_generation"].is_null() && !target["control_generation"].is_u64())
     {
         return Err(
             "effectful controls require a signed revision/subtree/turn/endpoint target".into(),
         );
     }
     Ok(())
+}
+
+// Steer/interrupt retain their original target semantics across owner upgrades.
+fn same_control_target(left: &Value, right: &Value) -> bool {
+    TARGET_FIELDS.iter().all(|name| left[*name] == right[*name])
+}
+
+fn require_goal_target(expected: &Value, observed: &Value) -> Result<(), String> {
+    let current = &observed["goal_target"];
+    validate_target(expected)?;
+    validate_target(current)?;
+    if !same_control_target(expected, current) {
+        return Err(
+            "stale signed goal target; revision/turn/endpoint changed; no mutation submitted"
+                .into(),
+        );
+    }
+    if observed["manifest"]["status"] == "running"
+        || !expected["control_epoch"].is_null()
+        || !current["control_epoch"].is_null()
+    {
+        let generation = expected["control_generation"].as_u64().ok_or(
+            "live goal target lacks control_generation; owner upgrade required; no mutation submitted",
+        )?;
+        let current_generation = current["control_generation"].as_u64().ok_or(
+            "live goal owner lacks control_generation support; owner upgrade required; no mutation submitted",
+        )?;
+        if generation != current_generation {
+            return Err("stale signed goal control_generation; no mutation submitted".into());
+        }
+    }
+    Ok(())
+}
+
+// Preflight only: goal_result_bound must repeat admission checks atomically.
+fn require_goal_run_target(run: &Path, expected: &Value) -> Result<(), String> {
+    require_goal_target(
+        expected,
+        &json!({
+            "manifest":read(&run.join("manifest.json"))?,
+            "goal_target":crate::runtime::control_target(run)?,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -2869,6 +3084,7 @@ mod tests {
         for operation in [
             "run",
             "resume",
+            "goal",
             "read",
             "attach",
             "steer",
@@ -2899,6 +3115,9 @@ mod tests {
         for (operation, capability) in [
             ("run", "durable-submit"),
             ("resume", "resume"),
+            ("goal", "goal-control-v1"),
+            ("goal", "goal-target-generation-v1"),
+            ("goal", "durable-submit"),
             ("steer", "steer"),
             ("interrupt", "interrupt"),
             ("attach", "read"),
@@ -2934,6 +3153,501 @@ mod tests {
         assert!(requests_subteam(
             &["run", "--allow-subteam", "--task", "fixture"].map(str::to_owned)
         ));
+        assert!(!requests_subteam(
+            &["goal", "set", "--allow-subteam"].map(str::to_owned)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_goal_submission_binds_owner_attempt_and_only_goal_invocation() {
+        let f = Fixture::signing();
+        let (original, _, _, record) = f.accepted();
+        let run = record_run(&record, &f.anchor).unwrap();
+        lifecycle::save_json(
+            &run.join("manifest.json"),
+            &json!({
+                "creator_main_session_id":"fixture-root", "parent_run_id":null,
+                "revision":1, "subtree_epoch":0, "status":"completed",
+            }),
+        )
+        .unwrap();
+        let manifest_before = fs::read(run.join("manifest.json")).unwrap();
+        for action in ["set", "edit", "pause", "resume", "clear"] {
+            let mut grant = original.clone();
+            grant["request_id"] = json!(format!("goal-{action}"));
+            grant["run_request"] = original["request_id"].clone();
+            grant["cwd"] = Value::Null;
+            grant["target"] =
+                json!({"revision":1,"subtree_epoch":0,"control_epoch":null,"turn_id":null});
+            let mut args = vec!["goal".to_owned(), action.to_owned()];
+            if matches!(action, "set" | "edit") {
+                args.push("--store".into()); // literal objective, never a path override
+            }
+            grant["args"] = json!(args);
+            let envelope = sign_with(&grant, &f.authority).unwrap();
+            let verified = verify(&envelope, &f.anchor).unwrap();
+            let invoked = invocation(&verified, Some(&run)).unwrap();
+            assert_eq!(invoked[0], "goal");
+            assert_eq!(invoked[1], run.file_name().unwrap().to_str().unwrap());
+            assert_eq!(invoked[2], action);
+            assert_eq!(
+                &invoked[3..6],
+                [
+                    "--store",
+                    text(&original["endpoint"], "store").unwrap(),
+                    "--"
+                ]
+            );
+            assert_eq!(&invoked[6..], &args[2..]);
+            assert_eq!(cli::goal(&invoked).unwrap().action, action);
+            let mut spawns = 0;
+            let accepted = submit_using(envelope.clone(), &verified, &f.anchor, |_| {
+                spawns += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                accepted["run_id"],
+                run.file_name().unwrap().to_str().unwrap()
+            );
+            let observed = submit_using(envelope, &verified, &f.anchor, |_| {
+                panic!("must not respawn")
+            })
+            .unwrap();
+            assert_eq!(observed["operation_result"], Value::Null);
+            assert_eq!(spawns, 1);
+            assert_eq!(
+                fs::read(run.join("manifest.json")).unwrap(),
+                manifest_before,
+                "routing must not create a turn or replace artifacts"
+            );
+
+            let mut stale = verified.clone();
+            stale["target"] = control_target(2);
+            let envelope = sign_with(&stale, &f.authority).unwrap();
+            assert!(
+                submit_using(envelope, &stale, &f.anchor, |_| panic!(
+                    "changed target must not replay"
+                ))
+                .unwrap_err()
+                .contains("different signed payload")
+            );
+            let mut foreign = verified.clone();
+            foreign["issuer"] = json!("other-root");
+            assert!(
+                owned(&foreign, &f.anchor)
+                    .unwrap_err()
+                    .contains("verified root")
+            );
+        }
+        let mut no_target = original;
+        no_target["args"] = json!(["goal", "clear"]);
+        no_target["cwd"] = Value::Null;
+        no_target["run_request"] = json!("fixture-request");
+        assert!(validate_grant(&no_target).is_err());
+    }
+
+    #[test]
+    fn interrupt_delivery_loss_is_unknown_before_and_after_effect_but_reads_are_no_effect() {
+        let f = Fixture::new();
+        let cli = Client {
+            diagnostics: SharedDiagnostics::default(),
+            endpoint: f.grant("read")["endpoint"].clone(),
+            authority: f.authority.clone(),
+            state: f.root.clone(),
+            id: "exact-request".into(),
+            run_request: None,
+            operation: Some("exact-operation".into()),
+            cwd: None,
+            detach: false,
+            artifact: false,
+            file: None,
+            args: vec!["interrupt".into()],
+        };
+        for timing in [
+            "before fake endpoint accepted bytes",
+            "after fake endpoint applied interrupt",
+        ] {
+            let error = cli.delivery_error(timing, "interrupt");
+            assert!(error.contains("outcome unknown"));
+            assert!(error.contains("exact-request") && error.contains("exact-operation"));
+            assert!(!error.contains("was not interrupted"));
+            assert!(!error.contains("did not interrupt"));
+        }
+        for operation in ["read", "probe"] {
+            let error = cli.delivery_error("lost fake read reply", operation);
+            assert!(error.contains("observation only"));
+            assert!(error.contains("this request did not interrupt"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn structured_no_goal_refusal_is_preserved_in_signed_supervisor_receipt() {
+        let f = Fixture::signing();
+        let (original, _, _, record) = f.accepted();
+        let run = record_run(&record, &f.anchor).unwrap();
+        lifecycle::save_json(&run.join("manifest.json"), &json!({"run_id":run.file_name().unwrap().to_str().unwrap(),
+            "creator_main_session_id":"fixture-root","parent_run_id":null,"revision":1,"subtree_epoch":0,"status":"completed"})).unwrap();
+        let mut grant = original.clone();
+        grant["args"] = json!(["goal", "pause"]);
+        grant["request_id"] = json!("settled-no-goal");
+        grant["run_request"] = original["request_id"].clone();
+        grant["cwd"] = Value::Null;
+        grant["target"] = crate::runtime::control_target(&run).unwrap();
+        let envelope = sign_with(&grant, &f.authority).unwrap();
+        verify(&envelope, &f.anchor).unwrap();
+        submit_using(envelope, &grant, &f.anchor, |_| Ok(())).unwrap();
+        let (dir, record) = owned(&grant, &f.anchor).unwrap();
+        let native = json!({"status":"rejected","operation":"goal","action":"pause","effect_sent":false,
+            "goal":null,"run_id":run.file_name().unwrap().to_str().unwrap(),"revision":1,
+            "error":"synthetic arbitrary text is not the refusal discriminator"});
+        supervise_goal_using(&dir, &run, &grant, |args, expected| {
+            assert_eq!(args[2], "pause");
+            assert_eq!(expected, &grant["target"]);
+            Ok(native.clone())
+        })
+        .unwrap_err();
+        let observed = view(&dir, &record, &json!({"args":["goal-target"]}), &f.anchor).unwrap();
+        assert_eq!(observed["operation_result"]["receipt"], native);
+        assert_eq!(observed["operation_result"]["ok"], false);
+    }
+
+    #[test]
+    fn legacy_and_extended_targets_keep_non_goal_contract() {
+        let legacy = control_target(1);
+        validate_target(&legacy).unwrap();
+        let mut extended = legacy.clone();
+        for generation in [Value::Null, json!(0), json!(3)] {
+            extended["control_generation"] = generation;
+            validate_target(&extended).unwrap();
+            assert!(same_control_target(&legacy, &extended));
+        }
+        for bad in [json!(-1), json!("3"), json!(false)] {
+            extended["control_generation"] = bad;
+            assert!(validate_target(&extended).is_err());
+        }
+        let mut unexpected = legacy;
+        unexpected["unexpected"] = json!(3);
+        assert!(validate_target(&unexpected).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_live_goal_fences_invalid_generation_without_effect_and_preserves_old_reads() {
+        let f = Fixture::signing();
+        let (original, _, _, record) = f.accepted();
+        let run = record_run(&record, &f.anchor).unwrap();
+        published_run(&run, 1);
+        let mut endpoint = read(&run.join("control.json")).unwrap();
+        endpoint["turn_id"] = Value::Null;
+        endpoint["control_generation"] = json!(5);
+        lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+        let manifest_before = fs::read(run.join("manifest.json")).unwrap();
+        let mut grant = original.clone();
+        grant["request_id"] = json!("goal-generation");
+        grant["run_request"] = original["request_id"].clone();
+        grant["cwd"] = Value::Null;
+        grant["args"] = json!(["goal", "pause"]);
+        grant["target"] = control_target(1);
+        grant["target"]["turn_id"] = Value::Null;
+        for (index, generation) in [None, Some(Value::Null), Some(json!(3))]
+            .into_iter()
+            .enumerate()
+        {
+            grant["request_id"] = json!(format!("goal-invalid-{index}"));
+            grant["target"]
+                .as_object_mut()
+                .unwrap()
+                .remove("control_generation");
+            if let Some(generation) = generation {
+                grant["target"]["control_generation"] = generation;
+            }
+            // Historical signed targets still verify, but cannot authorize a mutation.
+            let envelope = sign_with(&grant, &f.authority).unwrap();
+            let verified = verify(&envelope, &f.anchor).unwrap();
+            let refused = submit_using(envelope.clone(), &verified, &f.anchor, |_| {
+                panic!("invalid generation must not start a supervisor")
+            })
+            .unwrap();
+            assert_eq!(refused["operation_result"]["receipt"]["status"], "rejected");
+            assert_eq!(refused["operation_result"]["receipt"]["effect_sent"], false);
+            let repeated = submit_using(envelope, &verified, &f.anchor, |_| {
+                panic!("fence must not replay")
+            })
+            .unwrap();
+            assert_eq!(repeated["operation_result"], refused["operation_result"]);
+        }
+        grant["request_id"] = json!("goal-current");
+        grant["target"]["control_generation"] = json!(5);
+        let envelope = sign_with(&grant, &f.authority).unwrap();
+        verify(&envelope, &f.anchor).unwrap();
+        let mut spawns = 0;
+        submit_using(envelope.clone(), &grant, &f.anchor, |_| {
+            spawns += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(spawns, 1);
+
+        endpoint["control_generation"] = json!(7); // same null turn, different gap
+        lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+        assert!(
+            require_goal_run_target(&run, &grant["target"])
+                .unwrap_err()
+                .contains("control_generation")
+        );
+        let observed = submit_using(envelope, &grant, &f.anchor, |_| {
+            panic!("accepted old generation must only be observed")
+        })
+        .unwrap();
+        assert_eq!(observed["accepted"], true);
+        assert!(
+            observed["control_target"]
+                .get("control_generation")
+                .is_none()
+        );
+        let (dir, record) = owned(&grant, &f.anchor).unwrap();
+        let goal_view = view(&dir, &record, &json!({"args":["goal-target"]}), &f.anchor).unwrap();
+        assert_eq!(goal_view["goal_target"]["control_generation"], 7);
+
+        endpoint
+            .as_object_mut()
+            .unwrap()
+            .remove("control_generation");
+        lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+        grant["request_id"] = json!("goal-old-owner");
+        let envelope = sign_with(&grant, &f.authority).unwrap();
+        let refused = submit_using(envelope, &grant, &f.anchor, |_| {
+            panic!("old owner cannot authorize goals")
+        })
+        .unwrap();
+        assert_eq!(refused["operation_result"]["receipt"]["status"], "rejected");
+        assert!(
+            refused["operation_result"]["receipt"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("owner lacks control_generation")
+        );
+        let (dir, record) = owned(&original, &f.anchor).unwrap();
+        let observed = view(&dir, &record, &json!({}), &f.anchor).unwrap();
+        validate_target(&observed["control_target"]).unwrap();
+        assert_eq!(
+            observed["accepted"], true,
+            "legacy owner remains observable"
+        );
+        assert_eq!(
+            fs::read(run.join("manifest.json")).unwrap(),
+            manifest_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_gate_rejects_signed_fence_even_when_its_target_matches_again() {
+        let f = Fixture::signing();
+        let (original, _, _, record) = f.accepted();
+        let run = record_run(&record, &f.anchor).unwrap();
+        published_run(&run, 2);
+        let mut grant = original.clone();
+        grant["request_id"] = json!("fenced-supervisor");
+        grant["run_request"] = original["request_id"].clone();
+        grant["cwd"] = Value::Null;
+        grant["args"] = json!(["goal", "pause"]);
+        grant["target"] = control_target(1);
+        grant["target"]["control_generation"] = json!(1);
+        let envelope = sign_with(&grant, &f.authority).unwrap();
+        verify(&envelope, &f.anchor).unwrap();
+        let refused = submit_using(envelope.clone(), &grant, &f.anchor, |_| {
+            panic!("signed rejection fence cannot spawn")
+        })
+        .unwrap();
+        assert_eq!(refused["operation_result"]["receipt"]["effect_sent"], false);
+        let (dir, _) = owned(&grant, &f.anchor).unwrap();
+        assert_eq!(
+            read(&dir.join("claimed.json")).unwrap(),
+            json!({"claimed":true,"runnable":false})
+        );
+        let result_before = fs::read(dir.join("result.json")).unwrap();
+        // The fence, not the current target check or result-file presence,
+        // must prevent execution at the trusted startup gate.
+        published_run(&run, 1);
+        let mut endpoint = read(&run.join("control.json")).unwrap();
+        endpoint["control_generation"] = json!(1);
+        lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+        require_goal_run_target(&run, &grant["target"]).unwrap();
+        let _owner = lock(&dir.join("supervisor.lock")).unwrap();
+        assert!(
+            begin_supervision(&dir)
+                .unwrap_err()
+                .contains("fenced/non-runnable")
+        );
+        assert!(!dir.join("executing.json").exists());
+        assert_eq!(fs::read(dir.join("result.json")).unwrap(), result_before);
+        let observed = submit_using(envelope, &grant, &f.anchor, |_| {
+            panic!("fence cannot replay")
+        })
+        .unwrap();
+        assert_eq!(observed["operation_result"], refused["operation_result"]);
+    }
+
+    #[test]
+    fn supervisor_gate_preserves_legacy_claims_no_replay_and_partial_fences() {
+        let f = Fixture::new();
+        let legacy = f.root.join("legacy");
+        directory(&legacy).unwrap();
+        write_new(&legacy.join("claimed.json"), &json!({"claimed":true})).unwrap();
+        begin_supervision(&legacy).unwrap();
+        let executing = fs::read(legacy.join("executing.json")).unwrap();
+        assert!(
+            begin_supervision(&legacy).is_err(),
+            "existing execution must never replay"
+        );
+        assert_eq!(fs::read(legacy.join("executing.json")).unwrap(), executing);
+
+        let old_fence = f.root.join("legacy-fence");
+        directory(&old_fence).unwrap();
+        write_new(&old_fence.join("claimed.json"), &json!({"claimed":true})).unwrap();
+        write_new(
+            &old_fence.join("result.json"),
+            &json!({"ok":false,"receipt":{"status":"rejected","effect_sent":false}}),
+        )
+        .unwrap();
+        assert!(
+            begin_supervision(&old_fence)
+                .unwrap_err()
+                .contains("terminal result")
+        );
+        assert!(!old_fence.join("executing.json").exists());
+
+        for (name, claim) in [
+            (
+                "partial-fence",
+                Some(json!({"claimed":true,"runnable":false})),
+            ),
+            (
+                "malformed-fence",
+                Some(json!({"claimed":true,"runnable":"unknown"})),
+            ),
+            ("missing-claim", None),
+        ] {
+            let dir = f.root.join(name);
+            directory(&dir).unwrap();
+            if let Some(claim) = claim {
+                write_new(&dir.join("claimed.json"), &claim).unwrap();
+            }
+            assert!(!dir.join("result.json").exists());
+            assert!(begin_supervision(&dir).is_err());
+            assert!(!dir.join("executing.json").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgraded_views_preserve_released_target_parser_and_durable_receipts() {
+        let f = Fixture::signing();
+        let (_, _, dir, record) = f.accepted();
+        let run = record_run(&record, &f.anchor).unwrap();
+        published_run(&run, 1);
+        let mut endpoint = read(&run.join("control.json")).unwrap();
+        endpoint["control_generation"] = json!(5);
+        lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+        let old_result = json!({"ok":true,"revision":1});
+        write_new(&dir.join("result.json"), &old_result).unwrap();
+        for operation in ["read", "goal-target"] {
+            let observed = view(&dir, &record, &json!({"args":[operation]}), &f.anchor).unwrap();
+            let target = &observed["control_target"];
+            // Released protocol-2 parser: exact four keys, no extra properties.
+            assert_eq!(target.as_object().unwrap().len(), 4);
+            assert!(TARGET_FIELDS.iter().all(|name| target.get(*name).is_some()));
+            assert!(target["revision"].as_u64().is_some_and(|r| r > 0));
+            assert!(target["subtree_epoch"].is_u64());
+            for field in ["control_epoch", "turn_id"] {
+                assert!(target[field].is_null() || target[field].is_string());
+            }
+            assert_eq!(observed["operation_result"], old_result);
+            if operation == "goal-target" {
+                assert_eq!(observed["goal_target"]["control_generation"], 5);
+            } else {
+                assert!(observed.get("goal_target").is_none());
+            }
+        }
+        assert_eq!(read(&dir.join("result.json")).unwrap(), old_result);
+        let mut selection = f.grant("read");
+        selection["args"] = json!(["goal-target"]);
+        validate_grant(&selection).unwrap();
+        selection["operation_id"] = json!("not-a-goal-target-read");
+        assert!(validate_grant(&selection).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claimed_goal_preflight_rejection_is_durable_but_dispatched_errors_stay_unknown() {
+        for stale in [true, false] {
+            let f = Fixture::signing();
+            let (original, _, _, record) = f.accepted();
+            let run = record_run(&record, &f.anchor).unwrap();
+            published_run(&run, 1);
+            let mut endpoint = read(&run.join("control.json")).unwrap();
+            endpoint["turn_id"] = Value::Null;
+            endpoint["control_generation"] = json!(5);
+            lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+            let mut grant = original.clone();
+            grant["request_id"] = json!("claimed-goal");
+            grant["run_request"] = original["request_id"].clone();
+            grant["cwd"] = Value::Null;
+            grant["args"] = json!(["goal", "pause"]);
+            grant["target"] = crate::runtime::control_target(&run).unwrap();
+            let envelope = sign_with(&grant, &f.authority).unwrap();
+            verify(&envelope, &f.anchor).unwrap();
+            submit_using(envelope.clone(), &grant, &f.anchor, |_| Ok(())).unwrap();
+            let (dir, _) = owned(&grant, &f.anchor).unwrap();
+            if stale {
+                endpoint["control_generation"] = json!(6);
+                lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+            }
+            let mut dispatches = 0;
+            let error = supervise_goal_using(&dir, &run, &grant, |_, _| {
+                dispatches += 1;
+                Err("synthetic stale-looking error after dispatch; delivery unknown".into())
+            })
+            .unwrap_err();
+            let persisted = read(&dir.join("result.json")).unwrap();
+            assert_eq!(persisted["ok"], false);
+            if stale {
+                assert_eq!(dispatches, 0);
+                assert!(error.contains("control_generation"));
+                assert_eq!(persisted["receipt"]["status"], "rejected");
+                assert_eq!(persisted["receipt"]["effect_sent"], false);
+            } else {
+                assert_eq!(dispatches, 1);
+                assert!(
+                    persisted.get("receipt").is_none(),
+                    "an arbitrary dispatch error is not definitive rejection"
+                );
+            }
+            let observed = submit_using(envelope, &grant, &f.anchor, |_| {
+                panic!("claimed goal must never replay")
+            })
+            .unwrap();
+            assert_eq!(observed["operation_result"], persisted);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_interrupt_target_revalidation_does_not_require_goal_generation() {
+        let f = Fixture::signing();
+        let (_, _, _, record) = f.accepted();
+        let run = record_run(&record, &f.anchor).unwrap();
+        published_run(&run, 1);
+        let expected = control_target(1); // retained pre-upgrade signed interrupt
+        let mut endpoint = read(&run.join("control.json")).unwrap();
+        endpoint["control_generation"] = json!(5);
+        lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+        // Used by bound subtree interruption as well as goal lifecycle checks.
+        crate::runtime::require_control_target(&run, &expected).unwrap();
     }
     #[test]
     fn capability_metadata_request_is_identity_only_and_cannot_select_effects() {

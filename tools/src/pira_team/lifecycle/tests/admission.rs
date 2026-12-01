@@ -296,3 +296,119 @@ fn initial_admission_never_undoes_unknown_or_acknowledged_publication() {
         assert_eq!(read_json(&run.join("tree.json")).unwrap(), tree);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn published_pre_process_goal_recovery_requires_explicit_unambiguous_evidence() {
+    const FIXTURE: &str = "PIRA_TEST_INITIAL_GOAL_PHASE";
+    if let Some(input) = std::env::var_os(FIXTURE) {
+        let (run, state): (PathBuf, String) =
+            serde_json::from_str(&input.to_string_lossy()).unwrap();
+        let mut next = read_json(&run.join("manifest.json")).unwrap();
+        next["revision"] = json!(2);
+        let owner = owner(&run).unwrap();
+        let mut admission = crate::subteam::admit_goal(&run, &mut next, &owner).unwrap();
+        let logs = run.join("revisions/000002");
+        let launcher = crate::native::current().unwrap();
+        next["startup"] = json!({"revision":2,"state":"preparing", "logs":logs,
+            "processes_prepared":true,"launcher_pid":launcher.pid,"launcher_birth":launcher.birth});
+        next["status"] = json!("running");
+        next["attempts"] = json!([{"logs":logs,"status":"running","processes_prepared":true}]);
+        begin_revision(&logs, || {
+            crate::runtime::prepare_processes(&logs)?;
+            save_json(&run.join("manifest.json"), &next)
+        })
+        .unwrap();
+        admission.published();
+        if state != "not_started" {
+            let path = logs.join("schema-process.json");
+            let mut evidence = read_json(&path).unwrap();
+            evidence["state"] = json!(if state == "spawning" {
+                "spawning"
+            } else {
+                "bound"
+            });
+            if state == "uncertain_birth" {
+                evidence["backend_pid"] = json!(launcher.pid);
+                evidence["backend_birth"] = json!(0);
+            }
+            save_json(&path, &evidence).unwrap();
+        }
+        // Simulate owner death after durable publication without running any backend.
+        std::process::exit(0);
+    }
+    for state in ["not_started", "spawning", "uncertain_birth"] {
+        let (_dir, run, original, _) = resume_fixture();
+        let artifact = run.join("old-handoff.txt");
+        fs::write(&artifact, b"retained work").unwrap();
+        let mut original = original;
+        original["artifact"] = json!(artifact);
+        save_json(&run.join("manifest.json"), &original).unwrap();
+        let test = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1"])
+            .env(FIXTURE, json!([run, state]).to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let outcome = crate::subteam::interrupt(&run, true);
+        let retained = read_json(&run.join("manifest.json")).unwrap();
+        let tree = read_json(&run.join("tree.json")).unwrap();
+        if state == "not_started" {
+            assert_eq!(outcome.unwrap()["status"], "stopped");
+            assert_eq!(retained["status"], "interrupted");
+            assert_eq!(tree["members"]["run"]["active"], false);
+        } else {
+            assert!(outcome.is_err(), "{state}");
+            assert_eq!(retained["status"], "running");
+            assert_eq!(tree["members"]["run"]["active"], true);
+        }
+        assert_eq!(retained["artifact"], original["artifact"]);
+        assert_eq!(fs::read(artifact).unwrap(), b"retained work");
+    }
+}
+
+#[test]
+fn metadata_schema_directory_refusal_retires_only_unstarted_operation() {
+    let (_dir, run, mut manifest, tree) = resume_fixture();
+    let before = manifest.clone();
+    let owner = owner(&run).unwrap();
+    let logs = run.join("goal-control-fixture");
+    private_dir(&logs).unwrap();
+    private_dir(&logs.join("backend-schema")).unwrap();
+    let mut options = crate::tests::options(&[
+        "fixture",
+        "--store",
+        run.parent().unwrap().to_str().unwrap(),
+    ])
+    .unwrap();
+    options.authentication = crate::authentication::Authentication::SelectedCaller(
+        std::env::current_exe().unwrap(),
+        crate::authentication::provider::Config::default(),
+        None,
+    );
+    options.execution = crate::profile::Execution::from_context(&json!({
+        "cwd":run,"approval_policy":"never", "sandbox_policy":{"type":"danger-full-access"}
+    }))
+    .unwrap();
+    options.temp_workspace = Some(temp::prepare(&options, &run).unwrap());
+    let error = runtime::codex::settled_goal(
+        &options,
+        &run,
+        &logs,
+        &mut manifest,
+        &goal::Action::Clear,
+        goal::ColdOperation::Mutate,
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("create backend schema directory"), "{error}");
+    assert!(!run.join("goal-metadata.json").exists());
+    assert_eq!(manifest, before);
+    assert_eq!(read_json(&run.join("manifest.json")).unwrap(), before);
+    assert_eq!(read_json(&run.join("tree.json")).unwrap(), tree);
+    for name in ["schema-process.json", "backend-process.json"] {
+        assert_eq!(read_json(&logs.join(name)).unwrap()["state"], "not_started");
+    }
+    drop(owner);
+}

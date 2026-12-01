@@ -237,6 +237,25 @@ def normal(base):
         assert not list((root / 'store/live/spools').glob('.pira_ctx-spool-*'))
 
 
+def setuid_completion(base):
+    for mode in ('exact', 'auto', 'check', 'capture'):
+        root, env = setup(base, mode)
+        # On macOS /bin/ps is setuid root. exec keeps the synthetic child's PID;
+        # ps inspects only itself, with no dependency on the caller's processes.
+        result = call(root, env, mode, '--intent', 'Inspect the synthetic child',
+                      '--', '/bin/sh', '-c', 'exec /bin/ps -p "$$" -o pid=')
+        assert result.returncode == 0, (mode, result)
+        assert b'terminate original process group:' not in result.stderr, (mode, result)
+        if mode in ('exact', 'auto'):
+            output = result.stdout
+        else:
+            record, = (root / 'store').glob('*.piractx')
+            raw = call(root, env, 'raw', record.stem, '--stdout')
+            assert raw.returncode == 0, (mode, raw)
+            output = raw.stdout
+        assert output.strip().isdigit(), (mode, output)
+
+
 with tempfile.TemporaryDirectory(prefix='ctx-lifecycle-interrupt-') as tmp:
     base = Path(tmp)
     if CASE in ('probe', 'analyzer', 'idle'):
@@ -249,5 +268,7 @@ with tempfile.TemporaryDirectory(prefix='ctx-lifecycle-interrupt-') as tmp:
         replay(base, short=True)
     elif CASE == 'replay':
         replay(base)
+    elif CASE == 'setuid_completion':
+        setuid_completion(base)
     else:
         normal(base)

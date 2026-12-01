@@ -1,6 +1,8 @@
 //! Durable run ownership and immutable revision outputs.
+pub(crate) mod goal;
 mod temp;
 use crate::{Options, artifact, create, private_dir, profile, runtime, storage};
+pub(crate) use goal::{goal, goal_result, goal_result_bound};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -235,6 +237,14 @@ pub(super) fn launch_at(mut options: Options, run: PathBuf) -> Result<(), String
 }
 
 pub fn existing(args: &[String]) -> Result<(), String> {
+    existing_inner(args, None, None).map(|_| ())
+}
+
+fn existing_inner(
+    args: &[String],
+    goal_action: Option<&goal::Action>,
+    goal_target: Option<&Value>,
+) -> Result<Option<Value>, String> {
     let op = args[0].as_str();
     let mut root = None;
     let mut positional = Vec::new();
@@ -348,7 +358,7 @@ pub fn existing(args: &[String]) -> Result<(), String> {
         receipt["run_id"] = json!(run.file_name().unwrap().to_string_lossy());
         println!("{receipt}");
         return if receipt["status"] == "accepted" {
-            Ok(())
+            Ok(None)
         } else {
             Err("tier not acknowledged as applied; inspect the structured receipt and original workload outcome".into())
         };
@@ -387,12 +397,16 @@ pub fn existing(args: &[String]) -> Result<(), String> {
         };
         receipt["run_id"] = json!(run.file_name().unwrap().to_string_lossy());
         println!("{receipt}");
-        return Ok(());
+        return Ok(None);
     }
     let parent =
         profile::load().map_err(|e| format!("cannot inherit verified caller execution: {e}"))?;
     profile::Execution::from_context(&parent)?.require_writable(&run)?;
     let _owner = owner(&run)?;
+    if let Some(target) = goal_target {
+        runtime::require_goal_target(&run, target)?;
+    }
+
     let mut manifest = read_json(&run.join("manifest.json"))?;
     // Backfill only after original creator evidence passed the ownership gate.
     manifest["creator_main_session_id"] = json!(session);
@@ -419,6 +433,7 @@ pub fn existing(args: &[String]) -> Result<(), String> {
     {
         return Err("run is not in a resumable terminal state".into());
     }
+    runtime::recover_goal(&run, &mut manifest)?;
     if manifest["transport"] == "app-server" {
         private_path(&run.join("codex-home"), true)?;
     }
@@ -468,6 +483,11 @@ pub fn existing(args: &[String]) -> Result<(), String> {
     for path in [&run, &cwd, &ctx_store, &dec_store] {
         execution.require_writable(path)?;
     }
+    let task = if goal_action.is_some() {
+        text("task")?
+    } else {
+        task
+    };
     let mut options = Options {
         temp_workspace: None,
         cwd,
@@ -497,6 +517,47 @@ pub fn existing(args: &[String]) -> Result<(), String> {
     };
     if options.allow_subteam && !manifest["parent_run_id"].is_null() {
         return Err("ordinary children cannot be granted --allow-subteam".into());
+    }
+    if let Some(action) = goal_action {
+        if manifest["transport"] != "app-server" {
+            return Err("goal control requires a retained Codex App Server thread".into());
+        }
+        if manifest["execution_permissions"]["sandbox_policy"] != options.execution.sandbox
+            || manifest["execution_permissions"]["approval_policy"] != "never"
+        {
+            return Err("current caller permissions differ from retained worker policy; goal rejected without mutation".into());
+        }
+        if !action.starts_work() {
+            let receipt = goal::settled_metadata(
+                &mut options,
+                &run,
+                &mut manifest,
+                action,
+                goal::ColdOperation::Mutate,
+            )?;
+            if receipt["effect_sent"] == false {
+                return Ok(Some(receipt));
+            }
+            return Ok(Some(runtime::retain_goal(&run, &mut manifest, receipt)));
+        }
+        if manifest["worker_policy_version"] != crate::WORKER_POLICY_VERSION {
+            return Err("goal continuation requires the retained current worker policy; run ordinary taskless resume first; no goal mutation sent".into());
+        }
+    }
+    if let Some(action) = goal_action {
+        // Preflight never admits/reopens a subtree and never mutates the goal.
+        // Activation itself happens only in the published, bound runtime below.
+        crate::subteam::require_goal_open(&run, &manifest)?;
+        let preflight = goal::settled_metadata(
+            &mut options,
+            &run,
+            &mut manifest,
+            action,
+            goal::ColdOperation::Inspect,
+        )?;
+        if preflight["status"] == "rejected" {
+            return Ok(Some(preflight));
+        }
     }
     if manifest["transport"] == "app-server" {
         // Retain the last admitted context until execution-capable resume succeeds.
@@ -532,7 +593,11 @@ pub fn existing(args: &[String]) -> Result<(), String> {
         .ok_or("invalid or exhausted revision number")?
         + 1;
     manifest["revision"] = json!(next);
-    let outcome = admitted_revision(&mut options, &run, &mut manifest, &_owner);
+    let outcome = if let Some(action) = goal_action {
+        goal::continue_goal(&mut options, &run, &mut manifest, &_owner, action).map(Some)
+    } else {
+        admitted_revision(&mut options, &run, &mut manifest, &_owner).map(|_| None)
+    };
     drop(_owner);
     crate::retention::trigger(run.parent().ok_or("missing store")?);
     outcome
@@ -544,15 +609,46 @@ fn admitted_revision(
     manifest: &mut Value,
     owner: &Owner,
 ) -> Result<(), String> {
+    let content = admitted_revision_result(options, run, manifest, owner)?;
+    let mut stdout = std::io::stdout().lock();
+    let output = if options.output == "answer" {
+        write!(stdout, "{content}")
+    } else {
+        writeln!(
+            stdout,
+            "{}",
+            json!({"status":manifest["status"],"run_id":manifest["run_id"],
+            "run_root":run,"handoff_path":manifest["result"]})
+        )
+    };
+    output.and_then(|()| stdout.flush()).map_err(|error| {
+        format!(
+            "write final output: {error}; logs: {}",
+            manifest["logs"].as_str().unwrap_or("unknown")
+        )
+    })
+}
+
+fn admitted_revision_result(
+    options: &mut Options,
+    run: &Path,
+    manifest: &mut Value,
+    owner: &Owner,
+) -> Result<String, String> {
     crate::harness::Harness::for_model(&options.model)
         .validate_service_tier(options.service_tier)?;
     let resume = manifest["revision"] != 1;
     let mut admission = crate::subteam::admit(run, manifest, resume, owner)?;
-    revision(options, run, manifest, &mut admission).map_err(|error| {
-        match admission.undo_unpublished() {
-            Ok(()) => error,
-            Err(cleanup) => format!("{error}; admission retained: {cleanup}"),
-        }
+    revision(
+        options,
+        run,
+        manifest,
+        &mut admission,
+        goal::Continuation::Ordinary,
+    )
+    .map_err(|error| match admission.undo_unpublished() {
+        Ok(()) => error,
+        Err(cleanup) => format!("{error}; admission retained: {cleanup}"),
     })
 }
 
@@ -615,7 +711,8 @@ fn revision(
     run: &Path,
     manifest: &mut Value,
     admission: &mut crate::subteam::Admission<'_>,
-) -> Result<(), String> {
+    continuation: goal::Continuation<'_>,
+) -> Result<String, String> {
     let _watcher = crate::subteam::Watcher::start(run, manifest)?;
     let number = manifest["revision"].as_u64().ok_or("missing revision")?;
     let revisions = run.join("revisions");
@@ -637,9 +734,19 @@ fn revision(
         "error",
         "active_turn",
         "validation",
+        "goal_control_receipt",
     ] {
+        if continuation.native_only() && ["result", "artifact", "format"].contains(&key) {
+            continue;
+        }
+        // An ordinary resume must retain uncertainty about a prior mutation;
+        // an older backend cannot safely infer that no goal is active.
+        if !continuation.native_only() && key == "goal_control_receipt" {
+            continue;
+        }
         manifest.as_object_mut().unwrap().remove(key);
     }
+    manifest["native_goal_only"] = json!(continuation.native_only());
     for (key,value) in json!({"status":"running","model":options.model,"effort":options.effort,
         "profile_sources":options.profile_sources,"service_tier":options.service_tier.name(),"tier_publication":null,"cwd":options.cwd,"task":options.task,
         "contract":options.contract.description(),"navigation":options.navigation,"completion_gate":options.completion_gate,"ctx_store":options.ctx_store,"dec_store":options.dec_store,"dec_workspace":options.dec_workspace,"output":options.output,
@@ -651,8 +758,22 @@ fn revision(
     }
     crate::retention::activity(manifest)?;
     manifest["revision_started_at_ms"] = manifest["last_execution_activity_ms"].clone();
+    // Published before authentication/schema startup: no backend is inferred
+    // from an earlier revision if the owner dies before native runtime binding.
+    let launcher = crate::native::current()?;
+    manifest["startup"] = json!({"revision":number,"launcher_pid":launcher.pid,
+        "launcher_birth":launcher.birth,"state":"preparing","logs":dir,"processes_prepared":true});
     begin_revision(&snapshot, || {
-        save_json(&run.join("manifest.json"), manifest)
+        let prepared = runtime::prepare_processes(&dir)?;
+        if let Err(error) = save_json(&run.join("manifest.json"), manifest) {
+            // These files were created here, before any process could start.
+            for path in prepared {
+                fs::remove_file(path)
+                    .map_err(|cleanup| format!("{error}; initial evidence cleanup: {cleanup}"))?;
+            }
+            return Err(error);
+        }
+        Ok(())
     })?;
     admission.published();
     if number == 1 {
@@ -687,7 +808,7 @@ fn revision(
         }
         options.authentication = crate::authentication::inherit(run, manifest)?;
         options.temp_workspace = Some(temp::prepare(options, run)?);
-        generate_artifact(options, run, &dir, manifest, &baseline)
+        generate_artifact(options, run, &dir, manifest, &baseline, continuation)
     });
     manifest["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
     manifest["active_turn"] = Value::Null;
@@ -735,27 +856,7 @@ fn revision(
             manifest["run_id"].as_str().unwrap()
         ));
     }
-    match outcome {
-        Ok(content) => {
-            // Output delivery must return through watcher/owner cleanup, even
-            // when the caller has closed its pipe. The durable outcome is final.
-            let mut stdout = std::io::stdout().lock();
-            let output = if options.output == "answer" {
-                write!(stdout, "{content}")
-            } else {
-                writeln!(
-                    stdout,
-                    "{}",
-                    json!({"status":manifest["status"],"run_id":manifest["run_id"],
-                    "run_root":run,"handoff_path":manifest["result"]})
-                )
-            };
-            output
-                .and_then(|()| stdout.flush())
-                .map_err(|error| format!("write final output: {error}; logs: {}", dir.display()))
-        }
-        Err(error) => Err(format!("{error}; logs: {}", dir.display())),
-    }
+    outcome.map_err(|error| format!("{error}; logs: {}", dir.display()))
 }
 
 fn settle_revision(run: &Path, manifest: &mut Value) -> Result<(), String> {
@@ -777,6 +878,7 @@ fn generate_artifact(
     dir: &Path,
     manifest: &mut Value,
     baseline: &Value,
+    continuation: goal::Continuation<'_>,
 ) -> Result<String, String> {
     // Only a new combined launch starts staged work. Adding guidance on a retained
     // standalone run must not retroactively impose another review or unload guidance.
@@ -784,18 +886,30 @@ fn generate_artifact(
         manifest["stage"] = json!("review");
     }
     if manifest["stage"] == "review" {
-        let content = generate_stage(options, run, dir, manifest, baseline, true)?;
+        let content = generate_stage(options, run, dir, manifest, baseline, true, continuation)?;
         if manifest["status"] != "running" {
             return Ok(content);
+        }
+        if continuation.native_only() {
+            manifest["status"] = json!("incomplete");
+            return Err("native-only goal continuation ended at a review checkpoint; no client phase kickoff; use explicit ordinary resume for another phase".into());
         }
         // The checkpoint is internal; only implementation can satisfy the final gate.
         manifest["stage"] = json!("implementation");
         save_json(&run.join("manifest.json"), manifest)?;
         let implementation = dir.join("implementation");
         private_dir(&implementation).map_err(|e| e.to_string())?;
-        return generate_stage(options, run, &implementation, manifest, baseline, false);
+        return generate_stage(
+            options,
+            run,
+            &implementation,
+            manifest,
+            baseline,
+            false,
+            continuation,
+        );
     }
-    generate_stage(options, run, dir, manifest, baseline, false)
+    generate_stage(options, run, dir, manifest, baseline, false, continuation)
 }
 
 // Keep assembly separate from I/O so retained additions and staged selection are testable.
@@ -886,6 +1000,7 @@ fn generate_stage(
     manifest: &mut Value,
     baseline: &Value,
     review_stage: bool,
+    continuation: goal::Continuation<'_>,
 ) -> Result<String, String> {
     let harness = crate::harness::Harness::for_model(&options.model);
     let _home = harness.isolated_home(run, &options.authentication)?;
@@ -978,7 +1093,8 @@ fn generate_stage(
             .map_err(|e| e.to_string())?;
         manifest["repairs"] = json!(index);
         let attempt = manifest["attempts"].as_array().unwrap().len();
-        let record = json!({"logs":attempt_dir,"status":"running","stage":manifest["stage"]});
+        runtime::prepare_processes(&attempt_dir)?;
+        let record = json!({"logs":attempt_dir,"status":"running","stage":manifest["stage"],"processes_prepared":true});
         manifest["attempts"].as_array_mut().unwrap().push(record);
         save_json(&run.join("manifest.json"), manifest)?;
         let turn = match harness.turn(runtime::TurnRequest {
@@ -989,6 +1105,7 @@ fn generate_stage(
             manifest,
             handoff,
             guidance,
+            continuation,
         }) {
             Ok(turn) => turn,
             Err(error) => {
@@ -1073,6 +1190,10 @@ fn generate_stage(
                 manifest["attempts"][attempt]["status"] = json!("invalid");
                 manifest["attempts"][attempt]["diagnostics"] = json!(diagnostics);
                 save_json(&run.join("manifest.json"), manifest)?;
+                if continuation.native_only() {
+                    manifest["status"] = json!("incomplete");
+                    return Err("native-only goal handoff failed validation; no ordinary format repair or client turn admitted".into());
+                }
                 if index == 1 {
                     return Err("artifact validation failed after one repair; inspect candidate and validation.json".into());
                 }

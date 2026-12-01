@@ -1,12 +1,13 @@
 //! Native Codex launch, isolated home, schema preflight and caller adaptation.
 mod caller;
 mod caller_log;
+pub(crate) mod goal;
 mod schema;
 
 pub(super) use caller::{caller_context, caller_identity};
 #[cfg(test)]
 pub(crate) use schema::tests::installed_native_schema_supports_team_requests;
-pub(crate) use schema::{goal_capability, resume_params};
+pub(crate) use schema::{goal_capability, goal_mutation_capability, resume_params};
 pub(super) use schema::{preflight, validate_request};
 
 use super::worker_path;
@@ -96,6 +97,211 @@ impl Drop for IsolatedHome {
     }
 }
 
+/// Detach only launcher-managed aliases/projections, never their credential targets.
+/// Retain the isolated thread/goal home; metadata needs no account credentials.
+pub(crate) fn prepare_metadata_home(run: &Path) -> Result<(), String> {
+    let home = run.join("codex-home");
+    lifecycle::private_path(&home, true)?;
+    for name in ["auth.json", "config.toml"] {
+        match fs::remove_file(home.join(name)) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(_) => return Err("cannot detach transient authentication/config from retained metadata home; no metadata RPC started".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Resolve Node only on the authorized root/coordinator, never on a child goal call.
+pub(crate) fn resolve_metadata_node(program: &Path) -> Result<Option<PathBuf>, String> {
+    if !program.is_absolute() {
+        return Err("metadata requires a pinned absolute Codex executable".into());
+    }
+    if !metadata_needs_node(program)? {
+        return Ok(None);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| dir.join("node").canonicalize().ok())
+        .find(|candidate| is_node_executable(candidate))
+        .map(Some)
+        .ok_or_else(|| "the Codex npm metadata launcher needs an executable node on the authorized root/coordinator's absolute PATH".into())
+}
+
+fn metadata_needs_node(program: &Path) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        use std::io::{ErrorKind, Read};
+        let inspect = |error| format!("inspect pinned Codex metadata executable: {error}");
+        if !fs::metadata(program).map_err(inspect)?.is_file() {
+            return Err("pinned Codex metadata executable must be a regular file".into());
+        }
+        let mut header = Vec::new();
+        match fs::File::open(program).and_then(|file| file.take(128).read_to_end(&mut header)) {
+            Ok(_) => {}
+            // An execute-only native binary can still use the direct launch path.
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(false),
+            Err(error) => return Err(inspect(error)),
+        }
+        let end = header.iter().position(|byte| *byte == b'\n');
+        if end.is_none() && header.len() == 128 {
+            return Ok(false);
+        }
+        let Some(line) = header[..end.unwrap_or(header.len())].strip_prefix(b"#!") else {
+            return Ok(false);
+        };
+        let mut fields = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|item| !item.is_empty());
+        Ok(fields.next() == Some(b"/usr/bin/env")
+            && fields.next() == Some(b"node")
+            && fields.next().is_none())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = program;
+        Ok(false)
+    }
+}
+
+fn is_node_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // Check the launcher's effective identity, not just the mode bits.
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn metadata_launch(
+    options: &Options,
+    run: &Path,
+    dir: &Path,
+    handoff: &Path,
+    node: Option<&Path>,
+) -> Result<crate::harness::Launch, String> {
+    let (schema_command, command) = metadata_commands(options, run, dir, handoff, node)?;
+    let request_schema = schema::metadata_preflight(options, dir, schema_command)?;
+    Ok(crate::harness::Launch {
+        command,
+        request_schema: Some(request_schema),
+    })
+}
+
+fn metadata_commands(
+    options: &Options,
+    run: &Path,
+    dir: &Path,
+    handoff: &Path,
+    node: Option<&Path>,
+) -> Result<(Command, Command), String> {
+    let program = Path::new(options.authentication.program());
+    if !program.is_absolute() || !run.is_absolute() || !dir.is_absolute() {
+        return Err(
+            "metadata requires a pinned absolute Codex executable and absolute run paths".into(),
+        );
+    }
+    let (executable, script) = match (metadata_needs_node(program)?, node) {
+        (true, Some(node)) if node.is_absolute()
+            && node.canonicalize().is_ok_and(|resolved| resolved == node)
+            && is_node_executable(node) => (node, Some(program)),
+        (true, Some(_)) => return Err("metadata Node pin must be an absolute canonical executable".into()),
+        (true, None) => return Err("missing pinned Node for the Codex npm metadata launcher; republish the coordinator endpoint with current Team".into()),
+        (false, Some(_)) => return Err("unexpected Node pin for a direct Codex metadata executable".into()),
+        (false, None) => (program, None),
+    };
+    let new_command = || {
+        let mut command = Command::new(executable);
+        command.args(script);
+        command
+    };
+    lifecycle::private_path(dir, true)?;
+    let scratch = dir.join("metadata-environment");
+    private_dir(&scratch).map_err(|e| format!("create private metadata environment: {e}"))?;
+    for name in [
+        "home",
+        "config",
+        "cache",
+        "data",
+        "state",
+        "runtime",
+        "tmp",
+        "schema-codex-home",
+    ] {
+        private_dir(&scratch.join(name))
+            .map_err(|e| format!("create private metadata {name}: {e}"))?;
+    }
+
+    // Public schema generation does not need access to the retained thread at all.
+    let mut schema = new_command();
+    metadata_environment(&mut schema, &scratch)?;
+    schema.env("CODEX_HOME", scratch.join("schema-codex-home"));
+
+    let mut stdio = new_command();
+    configure_app_server(&mut stdio, options, run, dir, handoff);
+    metadata_environment(&mut stdio, &scratch)?;
+    stdio
+        .env("CODEX_HOME", run.join("codex-home"))
+        .env("PIRA_TEAM_GOAL_METADATA", "1")
+        .arg("-c")
+        .arg("cli_auth_credentials_store=\"ephemeral\"");
+    Ok((schema, stdio))
+}
+
+fn metadata_environment(command: &mut Command, scratch: &Path) -> Result<(), String> {
+    command.env_clear();
+    for (key, name) in [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+        ("TMPDIR", "tmp"),
+        ("TMP", "tmp"),
+        ("TEMP", "tmp"),
+    ] {
+        command.env(key, scratch.join(name));
+    }
+    // No user executable or interpreter search paths (including for shebangs).
+    #[cfg(unix)]
+    command.env("PATH", "/usr/bin:/bin");
+    #[cfg(windows)]
+    command
+        .env("USERPROFILE", scratch.join("home"))
+        .env("APPDATA", scratch.join("config"))
+        .env("LOCALAPPDATA", scratch.join("data"))
+        .env("SystemRoot", metadata_system_root()?);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn metadata_system_root() -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWindowsDirectoryW(path: *mut u16, size: u32) -> u32;
+    }
+    // Give the Windows loader its OS directory, not an ambient path override.
+    let mut buffer = vec![0; 32768];
+    let size = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if size == 0 || size as usize >= buffer.len() {
+        return Err("cannot resolve Windows system root for Codex metadata".into());
+    }
+    Ok(std::ffi::OsString::from_wide(&buffer[..size as usize]).into())
+}
+
 // Codex CLI/app-server keys encode an already verified shared permission policy.
 pub(crate) fn execution_config(execution: &crate::profile::Execution) -> Value {
     if execution.mode == "workspace-write" {
@@ -109,9 +315,13 @@ pub(crate) fn execution_config(execution: &crate::profile::Execution) -> Value {
     }
 }
 
-pub(crate) fn command(options: &Options, run: &Path, dir: &Path, handoff: &Path) -> Command {
-    let mut cmd = Command::new(options.authentication.program());
-    options.authentication.apply(&mut cmd);
+fn configure_app_server(
+    cmd: &mut Command,
+    options: &Options,
+    run: &Path,
+    dir: &Path,
+    handoff: &Path,
+) {
     cmd.args(["app-server", "--strict-config", "--stdio"]);
     for setting in schema::contract()["config"].as_array().unwrap() {
         cmd.arg("-c").arg(setting.as_str().unwrap());
@@ -190,6 +400,13 @@ pub(crate) fn command(options: &Options, run: &Path, dir: &Path, handoff: &Path)
         "shell_environment_policy.exclude={}",
         json!(exclusions)
     ));
+    cmd.current_dir(dir).stdin(Stdio::piped());
+}
+
+pub(crate) fn command(options: &Options, run: &Path, dir: &Path, handoff: &Path) -> Command {
+    let mut cmd = Command::new(options.authentication.program());
+    configure_app_server(&mut cmd, options, run, dir, handoff);
+    options.authentication.apply(&mut cmd);
     for key in [
         "CODEX_THREAD_ID",
         "CODEX_SESSION_ID",
@@ -207,7 +424,6 @@ pub(crate) fn command(options: &Options, run: &Path, dir: &Path, handoff: &Path)
     }
     cmd.env("PIRA_TEAM_CHILD", "1");
     cmd.env("CODEX_HOME", run.join("codex-home"));
-    cmd.current_dir(dir).stdin(Stdio::piped());
     cmd
 }
 
@@ -248,3 +464,7 @@ pub(crate) fn relevant_event(value: &Value) -> bool {
 #[cfg(test)]
 #[path = "tests/launch.rs"]
 mod launch_tests;
+
+#[cfg(test)]
+#[path = "tests/metadata_environment.rs"]
+mod metadata_environment_tests;

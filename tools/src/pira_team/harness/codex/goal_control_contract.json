@@ -1,0 +1,5 @@
+{
+  "ClientRequest.json": {"methods": {"thread/goal/set": ["threadId", "objective", "status", "origin"], "thread/goal/clear": ["threadId", "origin"]}},
+  "v2/ThreadGoalSetResponse.json": {"fields": ["goal"]},
+  "v2/ThreadGoalClearResponse.json": {"fields": ["cleared"]}
+}

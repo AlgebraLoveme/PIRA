@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 
 from native_fixture import cleanup_temporary, windows_verbatim_path
 
@@ -43,12 +44,13 @@ class TeamFixture:
         self.env.pop("CODEX_API_KEY", None)
         self.env.pop("PIRA_TEAM_DIR", None)
         fake = self.root / "codex"
-        fake.write_text(Path(__file__).with_name("fake_codex.py").read_text())
+        fake.write_text(Path(__file__).with_name("fake_codex.py").read_text().replace(
+            "#!/usr/bin/env python3", f"#!{sys.executable} -B", 1))
         fake.chmod(0o700)
         if os.name == "nt":
             import shutil
-            import sys
             shutil.copyfile(os.environ["PIRA_TEAM_TEST_CODEX"], self.root / "codex.exe")
+            (self.root / "codex.python").write_text(sys.executable)
             self.env.update(TEAM_FIXTURE_PYTHON=sys.executable, TEAM_FIXTURE_CODEX=str(fake))
         self.parent([{}])
 
@@ -56,7 +58,7 @@ class TeamFixture:
         return subprocess.run(
             [str(self.bin), "run", "--completion-gate", "Report findings and actual checks", "--model", "test-model", "--effort", "high",
              "--store", str(self.root / "logs"), "--cwd", str(self.root), *extra, "--task", task],
-            env=self.env, capture_output=True, text=True, timeout=10,
+            env=self.env, capture_output=True, text=True, timeout=20,
         )
 
     def fail_startup(self, proc: subprocess.Popen[str], reason: str, consumed_stderr: str = "") -> None:
@@ -126,8 +128,10 @@ class TeamFixture:
     def access(self, command: str, run: str, *extra: str) -> subprocess.CompletedProcess[str]:
         if command in ("resume", "steer") and extra and not any(x.startswith("--completion-gate") for x in extra):
             extra = (*extra, "--completion-gate", "Report findings and actual checks")
+        # Research-capable commands may include initial and final readiness gaps.
+        timeout = 20 if command in ("resume", "goal") else 5
         return subprocess.run([str(self.bin), command, run, *extra, "--store", str(self.root / "logs")],
-            env=self.env, capture_output=True, text=True, timeout=5)
+            env=self.env, capture_output=True, text=True, timeout=timeout)
 
     def candidate(self, content: str, filename: str = "findings.json", format: str = "json") -> str:
         return json.dumps({"filename": filename, "format": format, "content": content})

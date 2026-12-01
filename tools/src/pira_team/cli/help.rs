@@ -105,6 +105,9 @@ mod tests {
             vec!["run", "--task", "--host", "--help"],
             vec!["read", "RUN_ID", "--help"],
             vec!["resume", "RUN_ID", "--task", "--help"],
+            vec!["goal", "RUN_ID", "set", "--help"],
+            vec!["goal", "RUN_ID", "edit", "-h"],
+            vec!["goal", "RUN_ID", "pause", "--help"],
             vec!["search", "--", "--help"],
             vec!["config", "set", "--model", "--help"],
             vec!["--version"],
@@ -115,5 +118,31 @@ mod tests {
             assert!(dispatch(&args).is_none(), "{args:?}");
             assert_eq!(args, before);
         }
+    }
+
+    #[test]
+    fn goal_help_exposes_only_five_explicit_actions() {
+        let expected = topic("goal").unwrap();
+        for args in [
+            ["goal", "--help"],
+            ["goal", "-h"],
+            ["help", "goal"],
+            ["--help", "goal"],
+        ] {
+            assert_eq!(
+                dispatch(&args.map(str::to_owned)).unwrap().unwrap(),
+                expected
+            );
+        }
+        for syntax in [
+            "set OBJECTIVE",
+            "edit OBJECTIVE",
+            "pause [",
+            "resume [",
+            "clear [",
+        ] {
+            assert!(expected.contains(syntax), "{syntax}");
+        }
+        assert!(OVERVIEW.contains("  goal "));
     }
 }

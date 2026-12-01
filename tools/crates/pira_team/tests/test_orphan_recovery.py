@@ -2,6 +2,7 @@
 import concurrent.futures
 import json
 import os
+from pathlib import Path
 import socket
 import subprocess
 import threading
@@ -9,6 +10,15 @@ import unittest
 
 import test_subteams
 from native_fixture import Boundary, process_exit_waiter
+
+
+RPC_BINDING_MISSING = (
+    "startup transport may have delivered RPCs but runtime binding is missing; "
+    "refusing no-delivery recovery"
+)
+LIVE_PROCESS_SCOPE = (
+    "recorded process scope is still alive or not empty; refusing recovery or another mutation"
+)
 
 
 class OrphanRecoveryTests(unittest.TestCase):
@@ -35,6 +45,34 @@ class OrphanRecoveryTests(unittest.TestCase):
         exited()
         self.assertEqual(self.manifest(run)["status"], "running")
         return runtime
+
+    def keep_windows_schema_job_open(self, logs):
+        """Keep the paused schema alive after killing its launcher on Windows."""
+        import ctypes
+        import time
+        from ctypes import wintypes
+
+        record = Path(logs) / "schema-process.json"
+        # The schema peer can signal the boundary before its launcher records the Job.
+        deadline = time.monotonic() + 5
+        while True:
+            evidence = json.loads(record.read_text())
+            if evidence["state"] == "bound":
+                job = evidence["backend_job"]
+                self.assertTrue(job, "bound Windows schema process lacks its Job name")
+                break
+            if time.monotonic() >= deadline:
+                self.fail("schema Job was not recorded before launcher death")
+            time.sleep(0.01)
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        api.OpenJobObjectW.restype = wintypes.HANDLE
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        # Holding this query-only handle prevents KILL_ON_JOB_CLOSE on launcher death.
+        handle = api.OpenJobObjectW(4, False, job)  # JOB_OBJECT_QUERY
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.addCleanup(api.CloseHandle, handle)
 
     def test_target_only_abandoned_owner_retains_artifacts_and_explicit_resume(self):
         process, run = self.start(allow=False)
@@ -125,7 +163,7 @@ class OrphanRecoveryTests(unittest.TestCase):
             ("runtime", "backend_birth", None, "backend birth"),
             ("runtime", "launcher_pid", None, "launcher PID"),
             ("runtime", "launcher_birth", None, "launcher birth"),
-            ("runtime", "revision", 2, "runtime revision"),
+            ("runtime", "revision", 2, RPC_BINDING_MISSING),
             ("member", "revision", 2, "subtree revision"),
             ("member", "launcher_birth", runtime["launcher_birth"] + 1, "subtree launcher identity"),
         ]
@@ -415,17 +453,20 @@ class OrphanRecoveryTests(unittest.TestCase):
         exited = process_exit_waiter(schema_pid)
         try:
             self.assertFalse((path / "runtime.json").exists())
-            self.assertEqual(self.manifest(run)["revision"], 2)
+            manifest = self.manifest(run)
+            self.assertEqual(manifest["revision"], 2)
+            if os.name == "nt":
+                self.keep_windows_schema_job_open(manifest["attempts"][-1]["logs"])
             process.kill()
             self.wait(process)
             original = (path / "manifest.json").read_bytes()
             result = self.root_command("interrupt", run)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("runtime.json", result.stderr)
+            self.assertIn(LIVE_PROCESS_SCOPE, result.stderr)
             (path / "runtime.json").write_bytes(previous)
             result = self.root_command("interrupt", run)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("runtime revision", result.stderr)
+            self.assertIn(LIVE_PROCESS_SCOPE, result.stderr)
             self.assertEqual((path / "manifest.json").read_bytes(), original)
             self.assertTrue(json.loads((path / "tree.json").read_text())["members"][run]["active"])
         finally:
@@ -458,7 +499,7 @@ class OrphanRecoveryTests(unittest.TestCase):
             original = (path / "manifest.json").read_bytes()
             missing = self.root_command("interrupt", run)
             self.assertNotEqual(missing.returncode, 0)
-            self.assertIn("runtime.json", missing.stderr)
+            self.assertIn(RPC_BINDING_MISSING, missing.stderr)
             for legacy in (False, True):
                 with self.subTest(legacy=legacy):
                     if legacy:

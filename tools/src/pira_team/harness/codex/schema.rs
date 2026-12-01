@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const CONTRACT: &str = include_str!("../../backend_contract.json");
 const GUIDE: &str = "Install/update the native Codex CLI on this execution host (https://developers.openai.com/codex/app-server/); Team requires the published app-server API and strict-config support. No model call was started by this preflight.";
@@ -18,10 +18,31 @@ pub fn preflight(
     run: &Path,
     dir: &Path,
 ) -> Result<jsonschema::Validator, String> {
+    let mut command = Command::new(options.authentication.program());
+    options.authentication.apply(&mut command);
+    command.env("CODEX_HOME", run.join("codex-home"));
+    if options.temp_workspace.is_some() {
+        command.envs(crate::worker_temp_environment(options));
+    }
+    preflight_using(options, dir, command, None)
+}
+
+pub(super) fn metadata_preflight(
+    options: &Options,
+    dir: &Path,
+    command: Command,
+) -> Result<jsonschema::Validator, String> {
+    preflight_using(options, dir, command, Some(Duration::from_secs(3)))
+}
+
+fn preflight_using(
+    options: &Options,
+    dir: &Path,
+    mut cmd: Command,
+    timeout: Option<Duration>,
+) -> Result<jsonschema::Validator, String> {
     let output = dir.join("backend-schema");
     fs::create_dir(&output).map_err(|e| format!("create backend schema directory: {e}"))?;
-    let mut cmd = Command::new(options.authentication.program());
-    options.authentication.apply(&mut cmd);
     cmd.args([
         "app-server",
         "generate-json-schema",
@@ -29,21 +50,21 @@ pub fn preflight(
         "--out",
     ])
     .arg(&output)
-    .env("CODEX_HOME", run.join("codex-home"))
     .current_dir(dir)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(create(&dir.join("backend-check.log"))?);
-    if options.temp_workspace.is_some() {
-        cmd.envs(crate::worker_temp_environment(options));
-    }
     if crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("interrupted before native schema generation".into());
     }
-    let (mut child, scope) = crate::native::process::spawn(&mut cmd)
-        .map_err(|e| format!("generate native Codex schema: {e}"))?;
+    let (mut child, scope) =
+        crate::runtime::spawn_recorded(&mut cmd, &dir.join("schema-process.json"))
+            .map_err(|e| format!("generate native Codex schema: {e}"))?;
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let status = loop {
-        let result = if crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+        let result = if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            Err("native metadata schema generation deadline exceeded; no mutation sent".to_owned())
+        } else if crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
             Err("interrupted during native schema generation".to_owned())
         } else {
             scope
@@ -126,6 +147,17 @@ pub fn preflight(
 pub(crate) fn goal_capability(dir: &Path) -> Result<(), String> {
     let root = dir.join("backend-schema");
     let contract: Value = serde_json::from_str(include_str!("goal_contract.json")).unwrap();
+    for (file, expected) in contract.as_object().unwrap() {
+        inventory(&read_schema(&root.join(file))?, expected)?;
+    }
+    Ok(())
+}
+
+// Mutation support is optional and must not disable ordinary goal supervision.
+pub(crate) fn goal_mutation_capability(dir: &Path) -> Result<(), String> {
+    goal_capability(dir)?;
+    let root = dir.join("backend-schema");
+    let contract: Value = serde_json::from_str(include_str!("goal_control_contract.json")).unwrap();
     for (file, expected) in contract.as_object().unwrap() {
         inventory(&read_schema(&root.join(file))?, expected)?;
     }
@@ -299,6 +331,37 @@ pub(super) mod tests {
         fs::create_dir(root.join("codex-home")).unwrap();
         let options = options_for_schema(&root);
         let validator = preflight(&options, &root, &root).unwrap();
+        goal_mutation_capability(&root).unwrap();
+        use crate::lifecycle::goal::Action;
+        for action in [
+            Action::Set("proof".into()),
+            Action::Edit("changed".into()),
+            Action::Pause,
+            Action::Resume,
+            Action::Clear,
+        ] {
+            let before = if matches!(action, Action::Set(_)) {
+                Value::Null
+            } else {
+                json!({"objective":"proof", "status":"paused"})
+            };
+            let (method, params) = super::super::goal::request(
+                &action,
+                &before,
+                "00000000-0000-0000-0000-000000000001",
+            )
+            .unwrap();
+            validate_request(&validator, &json!({"id":1,"method":method,"params":params})).unwrap();
+        }
+        for action in [Action::Set("proof".into()), Action::Edit("changed".into())] {
+            let (method, params) = super::super::goal::live_request(
+                &action,
+                &Value::Null,
+                "00000000-0000-0000-0000-000000000001",
+            )
+            .unwrap();
+            validate_request(&validator, &json!({"id":1,"method":method,"params":params})).unwrap();
+        }
         for network in [false, true] {
             let mut options = options_for_schema(&root);
             options.execution = crate::profile::Execution::from_context(&json!({

@@ -1,8 +1,24 @@
 //! Test-only executable adapter: preserve native backend identity around Python.
 use std::process::Command;
 fn main() {
-    let python = std::env::var_os("TEAM_FIXTURE_PYTHON").expect("fixture Python");
-    let script = std::env::var_os("TEAM_FIXTURE_CODEX").expect("fixture protocol peer");
+    let executable = std::env::current_exe().expect("fixture executable");
+    // Metadata deliberately inherits no test environment: stage its interpreter
+    // beside the pinned native adapter instead of adding production exceptions.
+    let python_pin = executable.with_extension("python");
+    let (python, script) = if python_pin.is_file() {
+        let python = std::fs::read_to_string(python_pin).expect("pinned fixture Python");
+        let python = std::path::PathBuf::from(python);
+        assert!(python.is_absolute(), "absolute fixture Python required");
+        (
+            python.into_os_string(),
+            executable.with_extension("").into_os_string(),
+        )
+    } else {
+        (
+            std::env::var_os("TEAM_FIXTURE_PYTHON").expect("fixture Python"),
+            std::env::var_os("TEAM_FIXTURE_CODEX").expect("fixture protocol peer"),
+        )
+    };
     let mut command = Command::new(python);
     command.arg("-B").arg(script);
     for arg in std::env::args_os().skip(1) {

@@ -659,7 +659,7 @@ The three benchmarks cover finding bugs, applying known fixes, and building prot
 - **New prototypes:** Sol / Luna Team delivered similar feature coverage at **43% lower cost than Sol Solo** (\$0.30 versus \$0.52), with two ordinary-use gaps. Astra / Sol Team **matched Astra Solo and Astra Native on all ten assessed features**, at **39% less cost than Solo and 64% less than Native**. Choose Sol / Luna for economical prototypes, or Astra / Sol for the stronger assessed result.
 - **Less main-agent work, fewer compactions:** Team achieved the lowest main-agent API cost and final context use in each benchmark. Every tested Team configuration used less main context than its corresponding Solo baseline: **64–82% less for bug hunting and fixes, and 46–50% less for prototypes**. Less context consumed per task leaves room for more work before compaction, reducing compaction pressure and supporting long-term task continuity.
 
-Ask your main agent to use Luna/max workers for Sol / Luna Team. Astra / Sol is the default when the main model is Astra.
+Ask your main agent to use Luna/max workers for Sol / Luna Team. For new runs, Astra uses GPT-6.2 Sol High workers by default; the benchmarks below used the versions listed above.
 
 #### Bug hunt benchmark
 

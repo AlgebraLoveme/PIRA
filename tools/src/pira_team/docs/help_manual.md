@@ -1,6 +1,8 @@
 pira_team — retained technical artifact workers for review and implementation
 Usage: pira_team run --task TASK --completion-gate TEXT [--inject-review] [--inject-implement] [--inject-fig] [--inject-write] [OPTIONS]
        pira_team resume RUN_ID [--inject-review] [--inject-implement] [--inject-fig] [--inject-write] [--task TASK --completion-gate TEXT] [OPTIONS]
+       pira_team goal RUN set|edit OBJECTIVE [--store DIR]
+       pira_team goal RUN pause|resume|clear [--store DIR]
        pira_team tier RUN_ID standard|fast [--store DIR]
        pira_team steer RUN_ID --task TASK --completion-gate TEXT [--store DIR]
        pira_team interrupt [-r|--recursive] RUN_ID [--store DIR]
@@ -33,6 +35,20 @@ Resume can override model/effort/output. Taskless resume retains the assignment'
 A replacement task or steer requires its dedicated --completion-gate; no semantic gate
 validation is performed. Completed means the worker reports the gate satisfied.
 Needs_decision and incomplete are distinct outcomes, not accepted completion.
+
+Goal controls change only the retained native Codex goal. On a settled run, set
+requires no goal and edit requires one. On a live run, both are native objective
+updates that can create or replace a goal; inspect the returned native accounting.
+Pause/resume leave the objective and budget unchanged. Clear removes only the goal.
+Pause/clear stop future automatic turns, not an admitted turn. Ordinary Team
+resume does not reactivate goals.
+Live controls use the existing owner; settled set/resume retain exclusive supervised
+native continuation with no extra turn/start. Non-starting actions do not generate
+work or replace a settled handoff, including supported stopped-child changes.
+Native schema support, matching current policy,
+and signed remote goal capability/owner/attempt checks are required. Remote unknown
+delivery retains the same signed operation: repeat its exact goal command to
+reconcile; never replace it with a new mutation. See help goal for focused usage.
 
 Workers always receive main guidance including ctx/nav/dec.
 Select only optional guidance directly required by the assigned task; never blanket-inject all policies. Keep applicable quality requirements intact.
@@ -170,7 +186,7 @@ Team writes must fit caller writable scope; no roots are added. Claude requires 
 remote requirements are described separately. Read-only, interactive approvals and
 unrepresentable fine-grained profiles are unsupported. Team does not add filesystem/network
 authority. Full access does not expand task ownership.
-On new runs, both gpt-6-astra and gpt-6.2-astra callers (at any effort) map to gpt-6.1-sol/high.
+On new runs, both gpt-6-astra and gpt-6.2-astra callers (at any effort) map to gpt-6.2-sol/high.
 Recognized callers gpt-6.1-sol, gpt-6-sol, gpt-6-luna and gpt-5.6-sol inherit model/effort
 unchanged. Unknown or missing caller model identity falls back to gpt-6.1-sol/high, not the
 caller's effort. These bundled defaults apply unless config supplies an exact caller-model

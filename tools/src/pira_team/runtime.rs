@@ -1,7 +1,12 @@
 //! Shared worker process supervision, authenticated controls and native transports.
 pub(crate) mod claude;
 pub(crate) mod codex;
+mod goal;
+mod process;
 use crate::{Options, create, lifecycle};
+pub(crate) use goal::{recover as recover_goal, retain as retain_goal};
+pub(crate) use process::{prepare_processes, spawn_recorded};
+pub(crate) use process::{require_startup_stopped, settle_metadata};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -23,14 +28,14 @@ const PENDING_CONTROLS: usize = 64;
 enum Event {
     Protocol(Value, std::ops::Range<u64>),
     Closed(String),
-    TierWriteFailed(u64, String),
+    ControlWriteFailed(u64, String),
     Control(Value, mpsc::Sender<Value>),
 }
 
 struct WriteRequest {
     text: String,
     // Only this request's delivery failure is control-local, not a fatal fault.
-    tier_id: Option<u64>,
+    control_id: Option<u64>,
 }
 
 fn start_attempt(
@@ -44,7 +49,7 @@ fn start_attempt(
     // Protocol backpressure must not prevent admission of authenticated controls.
     let (control_sender, control_events) = mpsc::sync_channel(PENDING_CONTROLS + 1);
     let controls = create(&dir.join("controls.jsonl"))?;
-    let endpoint = Endpoint::start(
+    let mut endpoint = Endpoint::start(
         run,
         manifest,
         &options.execution.sandbox,
@@ -60,6 +65,45 @@ fn start_attempt(
             None
         },
     )?;
+    endpoint.goal_program =
+        if crate::harness::Harness::for_model(&options.model) == crate::harness::Harness::Codex {
+            Some(PathBuf::from(options.authentication.program()))
+        } else {
+            // Match the authentication launcher's existing per-harness selection,
+            // never reuse the Claude executable for retained Codex metadata.
+            crate::authentication::resolve_program_for(crate::harness::Harness::Codex).ok()
+        }
+        .and_then(|path| path.to_str().map(str::to_owned));
+    if let Some(program) = endpoint.goal_program.as_deref() {
+        let pin =
+            crate::harness::codex::resolve_metadata_node(Path::new(program)).and_then(|node| {
+                node.map(|node| {
+                    node.to_str()
+                        .map(str::to_owned)
+                        .ok_or("pinned metadata Node path must be UTF-8".to_owned())
+                })
+                .transpose()
+            });
+        match pin {
+            Ok(node) => endpoint.goal_node = node,
+            Err(error) => {
+                // Optional metadata support must not become a dependency of an
+                // otherwise valid ordinary (including Claude) research launch.
+                endpoint.goal_program = None;
+                endpoint.goal_error = Some(format!(
+                    "metadata launcher unavailable: {error}; correct the coordinator launcher selection and explicitly resume it; worker PATH is not a fallback"
+                ));
+            }
+        }
+    }
+    endpoint.publish(None)?;
+    // A revision can contain multiple staged/repair attempts. Never let recovery
+    // mistake a previous backend binding for a preflight or startup crash.
+    match fs::remove_file(run.join("runtime.json")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("invalidate previous backend identity: {error}")),
+    }
     let server = Server::new(
         options,
         run,
@@ -71,6 +115,10 @@ fn start_attempt(
     )?;
     // Server owns cleanup before the fallible binding write; no separate spawn rollback.
     crate::subteam::bind(run, &manifest["revision"], &server.scope, dir)?;
+    let record = dir.join("backend-process.json");
+    let mut identity = lifecycle::read_json(&record)?;
+    identity["rpc_ready"] = json!(true);
+    lifecycle::save_json(&record, &identity)?;
     Ok((controls, endpoint, server))
 }
 
@@ -150,6 +198,11 @@ struct Endpoint {
     sandbox: Value,
     authentication: Option<crate::authentication::Server>,
     revision: Value,
+    goal_ready: Arc<AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    goal_program: Option<String>,
+    goal_node: Option<String>,
+    goal_error: Option<String>,
 }
 impl Endpoint {
     fn start(
@@ -173,6 +226,11 @@ impl Endpoint {
         let stopped = stop.clone();
         let turn = Arc::new(std::sync::Mutex::new(None::<String>));
         let current_turn = turn.clone();
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let current_generation = generation.clone();
+        let cancellation_gate = attempt_gate.clone();
+        let goal_ready = Arc::new(AtomicBool::new(false));
+        let goal_admitted = goal_ready.clone();
         let revision = revision.clone();
         let thread = std::thread::spawn({
             let token = token.clone();
@@ -202,6 +260,16 @@ impl Endpoint {
                         if request["token"].as_str() != Some(&token) {
                             return Err("invalid control capability".into());
                         }
+                        if request["operation"]
+                            .as_str()
+                            .is_some_and(|op| op.starts_with("goal/"))
+                            && !goal_admitted.load(Ordering::SeqCst)
+                        {
+                            return Err(
+                                "goal control owner is not ready or is settling; no mutation sent"
+                                    .into(),
+                            );
+                        }
                         // One extra bounded slot is reserved for authenticated interruption.
                         let capacity =
                             PENDING_CONTROLS + usize::from(request["operation"] == "interrupt");
@@ -211,8 +279,22 @@ impl Endpoint {
                         let (reply, receiver) = mpsc::channel();
                         // Startup has no backend turn ID yet. Accept only authenticated
                         // interruption locally, including while native schema generation waits.
+                        let _gate = cancellation_gate.lock()?;
                         let turn = current_turn.lock().unwrap();
-                        if turn.is_none() {
+                        if request["operation"]
+                            .as_str()
+                            .is_some_and(|op| op.starts_with("goal/"))
+                            && request["control_generation"].as_u64()
+                                != Some(current_generation.load(Ordering::SeqCst))
+                        {
+                            return Err("stale goal control generation; no mutation sent".into());
+                        }
+                        if turn.is_none()
+                            && !(request["operation"]
+                                .as_str()
+                                .is_some_and(|op| op.starts_with("goal/"))
+                                && goal_admitted.load(Ordering::SeqCst))
+                        {
                             if !request["turn_id"].is_null()
                                 || request["operation"] != "interrupt"
                                 || crate::CANCELLED.load(Ordering::SeqCst)
@@ -228,6 +310,7 @@ impl Endpoint {
                                 json!({"operation":"interrupt","turn_id":null,"response":response})
                             )
                             .map_err(|e| format!("record startup interruption: {e}"))?;
+                            // Serialize accepted startup interruption with goal enqueue.
                             crate::CANCELLED.store(true, Ordering::SeqCst);
                             let _ = reply.send(response);
                         } else {
@@ -269,6 +352,11 @@ impl Endpoint {
             sandbox: sandbox.clone(),
             authentication,
             revision,
+            goal_ready,
+            generation,
+            goal_program: None,
+            goal_node: None,
+            goal_error: None,
         };
         endpoint.publish(None)?;
         Ok(endpoint)
@@ -283,6 +371,11 @@ impl Endpoint {
             &self.path,
             &json!({"address":self.address.to_string(),"token":self.token,"turn_id":turn,
                 "remote_epoch":self.epoch,"revision":self.revision,"tier_control":true,
+                "goal_control":self.goal_ready.load(Ordering::SeqCst),
+                "control_generation":self.generation.load(Ordering::SeqCst),
+                "goal_metadata_program":self.goal_program,
+                "goal_metadata_node":self.goal_node,
+                "goal_metadata_error":self.goal_error,
                 "sandbox_policy":self.sandbox,"authentication":{"revision":self.revision,
                     "endpoint":self.authentication.as_ref().map(crate::authentication::Server::endpoint)}}),
         )
@@ -291,6 +384,9 @@ impl Endpoint {
     fn between_turns(&self) -> Result<(), String> {
         self.attempt_gate.with_open(|| {
             let mut turn = self.turn.lock().unwrap();
+            self.generation
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+                .map_err(|_| "control generation exhausted")?;
             self.publish_locked(None)?;
             *turn = None;
             Ok(())
@@ -300,6 +396,9 @@ impl Endpoint {
     fn activate(&self, id: &str) -> Result<(), String> {
         self.attempt_gate.with_open(|| {
             let mut turn = self.turn.lock().unwrap();
+            self.generation
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+                .map_err(|_| "control generation exhausted")?;
             self.publish_locked(Some(id))?;
             *turn = Some(id.to_owned());
             Ok(())
@@ -443,10 +542,15 @@ fn send_control(
     task: &str,
     gate: Option<&str>,
 ) -> Result<Value, String> {
+    if operation.starts_with("goal/")
+        && (endpoint["goal_control"] != true || !endpoint["control_generation"].is_u64())
+    {
+        return Err("unsupported active owner: no native goal control capability; no mutation sent; update Team/Codex".into());
+    }
     if operation == "tier" && endpoint["tier_control"] != true {
         return Err("unsupported active owner: no service-tier control; run unchanged".into());
     }
-    if matches!(operation, "steer" | "tier") {
+    if matches!(operation, "steer" | "tier") || operation.starts_with("goal/") {
         let caller = crate::profile::Execution::from_context(&crate::profile::load()?)?;
         // Bind policy to the capability snapshot, not a manifest from another revision.
         // PIRA: require the same represented policy; policy changes need interrupt/resume.
@@ -467,6 +571,9 @@ fn send_control(
     }
     let frame = json!({"token":endpoint["token"], "turn_id":endpoint["turn_id"], "operation":operation, "task":task,"completion_gate":gate});
     let mut frame = frame;
+    if operation.starts_with("goal/") {
+        frame["control_generation"] = endpoint["control_generation"].clone();
+    }
     if operation == "tier" {
         frame["service_tier"] = json!(task);
         frame.as_object_mut().unwrap().remove("task");
@@ -487,7 +594,7 @@ fn send_control(
     writeln!(stream, "{encoded}").map_err(|e| format!("control delivery outcome unknown: {e}"))?;
     let response = read_frame(&mut stream)
         .map_err(|e| format!("control delivery outcome unknown; do not blindly retry: {e}"))?;
-    if operation == "tier" {
+    if operation == "tier" || operation.starts_with("goal/") {
         // Preserve structured rejected/unknown publication outcomes for the CLI.
         let mut response = response;
         if response["error"]
@@ -515,18 +622,34 @@ pub(super) fn control_target(run: &Path) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(e) => return Err(e.to_string()),
     };
-    Ok(
-        json!({"revision":manifest["revision"],"subtree_epoch":manifest["subtree_epoch"],
-        "control_epoch":endpoint["remote_epoch"],"turn_id":endpoint["turn_id"]}),
-    )
+    let mut target = json!({"revision":manifest["revision"],"subtree_epoch":manifest["subtree_epoch"],
+        "control_epoch":endpoint["remote_epoch"],"turn_id":endpoint["turn_id"]});
+    if endpoint["control_generation"].is_u64() {
+        target["control_generation"] = endpoint["control_generation"].clone();
+    }
+    Ok(target)
 }
 
 pub(super) fn require_control_target(run: &Path, expected: &Value) -> Result<(), String> {
-    if control_target(run)? != *expected {
+    let mut actual = control_target(run)?;
+    let mut expected = expected.clone();
+    for target in [&mut actual, &mut expected] {
+        if let Some(target) = target.as_object_mut() {
+            target.remove("control_generation");
+        }
+    }
+    if actual != expected {
         return Err(
             "stale signed control target; revision/turn/endpoint epoch changed; no effect sent"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+pub(super) fn require_goal_target(run: &Path, expected: &Value) -> Result<(), String> {
+    if control_target(run)? != *expected {
+        return Err("stale signed goal control generation/target; no mutation sent".into());
     }
     Ok(())
 }
@@ -545,6 +668,8 @@ pub(super) fn control_bound(
         || expected["revision"] != endpoint["revision"]
         || expected["control_epoch"] != endpoint["remote_epoch"]
         || expected["turn_id"] != endpoint["turn_id"]
+        || operation.starts_with("goal/")
+            && expected["control_generation"] != endpoint["control_generation"]
     {
         return Err("stale signed control target; no effect sent".into());
     }
@@ -561,6 +686,7 @@ pub(crate) struct TurnRequest<'a> {
     pub manifest: &'a mut Value,
     pub handoff: &'a Path,
     pub guidance: (bool, bool, bool, bool),
+    pub continuation: lifecycle::goal::Continuation<'a>,
 }
 
 pub struct Turn {
@@ -594,6 +720,8 @@ struct Server {
     start_pending: Option<u64>,
     text: Option<String>,
     usage: Option<Value>,
+    dir: PathBuf,
+    metadata_only: bool,
 }
 impl Server {
     fn new(
@@ -605,25 +733,64 @@ impl Server {
         (sender, events): (mpsc::SyncSender<Event>, mpsc::Receiver<Event>),
         controls: mpsc::Receiver<Event>,
     ) -> Result<Self, String> {
-        // A revision can contain multiple staged/repair attempts. Never let recovery
-        // mistake a previous backend binding for a preflight or startup crash.
-        match fs::remove_file(run.join("runtime.json")) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("invalidate previous backend identity: {error}")),
-        }
         let harness = crate::harness::Harness::for_model(&options.model);
+        let launch = harness.prepare_launch(options, run, dir, handoff)?;
+        Self::from_launch(
+            run,
+            dir,
+            attempt_gate,
+            (sender, events),
+            controls,
+            harness,
+            launch,
+            false,
+        )
+    }
+
+    fn metadata(
+        options: &Options,
+        run: &Path,
+        dir: &Path,
+        handoff: &Path,
+        node: Option<&Path>,
+        attempt_gate: crate::subteam::AttemptGate,
+        events: (mpsc::SyncSender<Event>, mpsc::Receiver<Event>),
+        controls: mpsc::Receiver<Event>,
+    ) -> Result<Self, String> {
+        let launch = crate::harness::codex::metadata_launch(options, run, dir, handoff, node)?;
+        Self::from_launch(
+            run,
+            dir,
+            attempt_gate,
+            events,
+            controls,
+            crate::harness::Harness::Codex,
+            launch,
+            true,
+        )
+    }
+
+    fn from_launch(
+        _run: &Path,
+        dir: &Path,
+        attempt_gate: crate::subteam::AttemptGate,
+        (sender, events): (mpsc::SyncSender<Event>, mpsc::Receiver<Event>),
+        controls: mpsc::Receiver<Event>,
+        harness: crate::harness::Harness,
+        launch: crate::harness::Launch,
+        metadata_only: bool,
+    ) -> Result<Self, String> {
         let crate::harness::Launch {
             command: mut cmd,
             request_schema,
-        } = harness.prepare_launch(options, run, dir, handoff)?;
+        } = launch;
         cmd.stdout(Stdio::piped())
             .stderr(create(&dir.join("stderr.log"))?);
         let mut log = create(&dir.join("events.jsonl"))?;
         let event_log =
             BufReader::new(File::open(dir.join("events.jsonl")).map_err(|e| e.to_string())?);
         let requests = create(&dir.join("requests.jsonl"))?;
-        let (mut child, scope) = crate::native::process::spawn(&mut cmd)
+        let (mut child, scope) = spawn_recorded(&mut cmd, &dir.join("backend-process.json"))
             .map_err(|e| format!("launch {}: {e}", harness.executable()))?;
         let pipe_stop = Arc::new(AtomicBool::new(false));
         let pipes = (|| {
@@ -714,6 +881,8 @@ impl Server {
         });
         Ok(Self {
             attempt_gate,
+            dir: dir.to_owned(),
+            metadata_only,
             child,
             scope,
             writer: Some(writer),
@@ -739,7 +908,25 @@ impl Server {
         })
     }
     fn send(&mut self, value: Value) -> Result<(), String> {
-        let tier_id = if value["method"] == "turn/settings/update" {
+        if self.metadata_only
+            && value["method"].as_str().is_some_and(|method| {
+                !matches!(
+                    method,
+                    "initialize"
+                        | "initialized"
+                        | "thread/goal/get"
+                        | "thread/goal/set"
+                        | "thread/goal/clear"
+                )
+            })
+        {
+            return Err("credentialless metadata connection refuses execution RPC".into());
+        }
+        let control_id = if value["method"] == "turn/settings/update"
+            || value["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("thread/goal/"))
+        {
             value["id"].as_u64()
         } else {
             None
@@ -750,8 +937,15 @@ impl Server {
         }
         let writer = self.writer.as_ref().ok_or("app-server stdin closed")?;
         writeln!(self.requests, "{text}").map_err(|e| e.to_string())?;
+        if matches!(
+            value["method"].as_str(),
+            Some("thread/goal/set" | "thread/goal/clear")
+        ) && crate::CANCELLED.load(Ordering::SeqCst)
+        {
+            return Err("goal mutation not sent: owner cancelled before writer enqueue".into());
+        }
         writer
-            .try_send(WriteRequest { text, tier_id })
+            .try_send(WriteRequest { text, control_id })
             .map_err(|_| "app-server request queue full or writer closed".into())
     }
     fn send_request(&mut self, method: &str, params: Value) -> Result<u64, String> {
@@ -763,28 +957,69 @@ impl Server {
             .as_ref()
             .ok_or("native harness does not support Codex RPC")?;
         crate::harness::Harness::validate_codex_request(schema, &request)?;
+        if matches!(method, "thread/goal/set" | "thread/goal/clear")
+            && crate::CANCELLED.load(Ordering::SeqCst)
+        {
+            return Err("goal mutation not sent: owner cancelled before enqueue".into());
+        }
         self.send(request)?;
         Ok(id)
     }
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_until(method, params, None)
+    }
+
+    fn request_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<Value, String> {
+        let mutation = matches!(method, "thread/goal/set" | "thread/goal/clear");
         if crate::CANCELLED.load(Ordering::SeqCst) {
             return Err("interrupted during worker startup".into());
         }
-        let id = if method == "turn/start" {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("goal mutation not sent: metadata request deadline expired".into());
+        }
+        let sent = if self.metadata_only && mutation {
+            (|| {
+                let gate = self.attempt_gate.clone();
+                let _lock = gate.lock()?;
+                lifecycle::goal::metadata_authority()?;
+                self.send_request(method, params)
+            })()
+        } else if method == "turn/start"
+            || method == "thread/resume"
+            || method.starts_with("thread/goal/")
+                && method != "thread/goal/get"
+                && self.start_pending.is_some()
+        {
             // Admission is enqueueing the start request, not waiting for its ACK.
             // Never hold tree.lock across backend I/O or control-thread joins.
             self.attempt_gate
                 .clone()
-                .with_open(|| self.send_request(method, params))?
+                .with_open(|| self.send_request(method, params))
         } else {
-            self.send_request(method, params)?
+            self.send_request(method, params)
         };
+        let id = sent.map_err(|error| {
+            if mutation {
+                format!("goal mutation not sent: {error}")
+            } else {
+                error
+            }
+        })?;
         if method == "turn/start" {
             self.start_pending = Some(self.received_end);
         }
         loop {
-            if crate::CANCELLED.load(Ordering::SeqCst) {
+            // Once a mutation is sent, cancellation does not erase its native ACK.
+            if !mutation && crate::CANCELLED.load(Ordering::SeqCst) {
                 return Err("interrupted during worker startup".into());
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err("native RPC acknowledgement deadline exceeded; delivery outcome unknown; do not blindly retry".into());
             }
             match self.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(Event::Protocol(value, frame)) => {
@@ -807,7 +1042,9 @@ impl Server {
                     }
                     self.pending.end = frame.end;
                 }
-                Ok(Event::Closed(error) | Event::TierWriteFailed(_, error)) => return Err(error),
+                Ok(Event::Closed(error) | Event::ControlWriteFailed(_, error)) => {
+                    return Err(error);
+                }
                 Ok(Event::Control(_, reply)) => {
                     let _ = reply
                         .send(json!({"status":"rejected","error":"worker has no active turn"}));
@@ -1015,10 +1252,10 @@ fn request_writer(
                 // A failed/partial frame makes all further writes unsafe. Close the
                 // input queue before notifying the owner; never retry the frame.
                 drop(requests);
-                if let Some(id) = request.tier_id {
+                if let Some(id) = request.control_id {
                     // Keep stdout and its workload alive. Delivery is unknown,
                     // including flush failures after bytes may have been accepted.
-                    let _ = deliver_event(&events, Event::TierWriteFailed(id, error), &stopped);
+                    let _ = deliver_event(&events, Event::ControlWriteFailed(id, error), &stopped);
                 } else {
                     *fault.lock().unwrap() = Some(error.clone());
                     let _ = events.try_send(Event::Closed(error));
@@ -1184,7 +1421,7 @@ mod tests {
             writer
                 .try_send(WriteRequest {
                     text: text.into(),
-                    tier_id: None,
+                    control_id: None,
                 })
                 .unwrap();
         }
@@ -1221,14 +1458,14 @@ mod tests {
         writer
             .try_send(WriteRequest {
                 text: "tier-frame".into(),
-                tier_id: Some(7),
+                control_id: Some(7),
             })
             .unwrap();
         assert!(matches!(
             receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
             Event::Protocol(_, _)
         ));
-        let Event::TierWriteFailed(id, error) =
+        let Event::ControlWriteFailed(id, error) =
             receiver.recv_timeout(Duration::from_secs(3)).unwrap()
         else {
             panic!("tier failure became a fatal transport event")
@@ -1241,7 +1478,7 @@ mod tests {
         assert!(matches!(
             writer.try_send(WriteRequest {
                 text: "never retry".into(),
-                tier_id: Some(8)
+                control_id: Some(8)
             }),
             Err(mpsc::TrySendError::Disconnected(_))
         ));
@@ -1271,7 +1508,7 @@ mod tests {
         writer
             .try_send(WriteRequest {
                 text: "tier-frame".into(),
-                tier_id: Some(7),
+                control_id: Some(7),
             })
             .unwrap();
         failed.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -1320,7 +1557,7 @@ mod tests {
         writer
             .try_send(WriteRequest {
                 text: "steer".into(),
-                tier_id: None,
+                control_id: None,
             })
             .unwrap();
         started.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -1329,20 +1566,20 @@ mod tests {
             writer
                 .try_send(WriteRequest {
                     text: "steer".into(),
-                    tier_id: None,
+                    control_id: None,
                 })
                 .unwrap();
         }
         writer
             .try_send(WriteRequest {
                 text: "interrupt".into(),
-                tier_id: None,
+                control_id: None,
             })
             .unwrap();
         assert!(matches!(
             writer.try_send(WriteRequest {
                 text: "overflow".into(),
-                tier_id: None
+                control_id: None
             }),
             Err(mpsc::TrySendError::Full(_))
         ));
@@ -1364,7 +1601,7 @@ mod tests {
             writer
                 .try_send(WriteRequest {
                     text: "closed".into(),
-                    tier_id: None
+                    control_id: None
                 })
                 .is_err()
         );
@@ -1603,6 +1840,35 @@ mod tests {
                 .contains("gate is closed")
         );
         assert!(b.activate("late-B-turn").is_err());
+    }
+
+    #[test]
+    fn repeated_null_turn_goal_targets_require_exact_generation_but_legacy_interrupt_does_not() {
+        let f = AttemptFixture::new();
+        let endpoint = f.endpoint("goal-generations");
+        endpoint.goal_ready.store(true, Ordering::SeqCst);
+        endpoint.between_turns().unwrap();
+        let first = lifecycle::read_json(&f.run.join("control.json")).unwrap();
+        let mut legacy = control_target(&f.run).unwrap();
+        legacy.as_object_mut().unwrap().remove("control_generation");
+        endpoint.between_turns().unwrap();
+        let second = lifecycle::read_json(&f.run.join("control.json")).unwrap();
+        assert_eq!(first["turn_id"], Value::Null);
+        assert_eq!(second["turn_id"], Value::Null);
+        assert_eq!(first["token"], second["token"]);
+        assert!(
+            second["control_generation"].as_u64().unwrap()
+                > first["control_generation"].as_u64().unwrap()
+        );
+        require_control_target(&f.run, &legacy).unwrap();
+        assert!(require_goal_target(&f.run, &legacy).is_err());
+        let address: SocketAddr = first["address"].as_str().unwrap().parse().unwrap();
+        let mut peer = TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(peer, "{}", json!({"token":first["token"],"turn_id":null,"operation":"goal/clear","control_generation":first["control_generation"]})).unwrap();
+        let reply = read_frame(&mut peer).unwrap();
+        assert_eq!(reply["status"], "rejected");
+        assert!(reply["error"].as_str().unwrap().contains("generation"));
     }
 
     #[test]

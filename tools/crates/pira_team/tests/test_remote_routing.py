@@ -541,7 +541,7 @@ stdout = json.dumps(reply)
                 if outcome.startswith("failed"):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("SSH process failed", result.stderr)
-                    self.assertIn("remote worker was not interrupted", result.stderr)
+                    self.assertIn("observation only; this request did not interrupt the remote worker", result.stderr)
                 else:
                     self.assertEqual(self.receipt(result)["status"], "completed")
                 self.assertEqual(result.stderr.count("synthetic SSH new diagnostic\n"),

@@ -112,11 +112,12 @@ impl Route {
         let envelope = read(&path)?;
         let grant = self.verify(&envelope, issuer)?;
         same_owner(&self.envelope["grant"], &grant)?;
-        let expected = if op == "resume" { "submit" } else { op };
+        let submitted = matches!(op, "resume" | "goal");
+        let expected = if submitted { "submit" } else { op };
         if grant["op"] != expected
             || grant["args"][0] != op
-            || (op == "resume" && grant["run_request"] != self.envelope["grant"]["request_id"])
-            || (op != "resume" && grant["request_id"] != self.envelope["grant"]["request_id"])
+            || (submitted && grant["run_request"] != self.envelope["grant"]["request_id"])
+            || (!submitted && grant["request_id"] != self.envelope["grant"]["request_id"])
         {
             return Err("pending operation differs from its signed route binding".into());
         }
@@ -162,7 +163,7 @@ impl Route {
         validate_target(&record["observed_target"])?;
         if record["envelope"] != *envelope
             || record["outcome"] != "unknown"
-            || record["observed_target"] == envelope["grant"]["target"]
+            || same_control_target(&record["observed_target"], &envelope["grant"]["target"])
         {
             return Err("invalid superseded-control record".into());
         }
@@ -175,7 +176,7 @@ impl Route {
             if let Some(envelope) = self.pending(op, issuer)?
                 && !self.delivered(&envelope["grant"])?
                 && !self.superseded(&envelope)?
-                && envelope["grant"]["target"] != *target
+                && !same_control_target(&envelope["grant"]["target"], target)
             {
                 // Retain unknown outcome and old signed identity. Observing a
                 // different native epoch does not acknowledge/reissue its effect.
@@ -544,6 +545,16 @@ fn recovery_error(route: &Route, error: String) -> String {
 
 // Parse only routing selection, leaving full option validation to the operation.
 fn selection(args: &[String]) -> Result<(PathBuf, usize), String> {
+    if args[0] == "goal" {
+        let goal = cli::goal(args)?;
+        return Ok((
+            goal.store
+                .map(PathBuf::from)
+                .map(Ok)
+                .unwrap_or_else(storage::default_root)?,
+            goal.target,
+        ));
+    }
     let mut root = None;
     let mut target = None;
     for token in cli::tokens(args.get(1..).unwrap_or_default()) {
@@ -572,7 +583,7 @@ fn dispatch_using(
 ) -> Option<Result<(), String>> {
     if !matches!(
         args[0].as_str(),
-        "read" | "path" | "resume" | "steer" | "interrupt" | "tier" | "wait"
+        "read" | "path" | "resume" | "steer" | "interrupt" | "tier" | "wait" | "goal"
     ) {
         return None;
     }
@@ -673,10 +684,23 @@ fn reconcile_submission(
     Ok(result)
 }
 
-fn wait(route: &Route, cli: &Client, issuer: &str, mut result: Value) -> Result<Value, String> {
+fn wait(route: &Route, cli: &Client, issuer: &str, result: Value) -> Result<Value, String> {
+    wait_using(route, cli, result, || cli.observe(issuer))
+}
+
+fn wait_using(
+    route: &Route,
+    cli: &Client,
+    mut result: Value,
+    mut observe: impl FnMut() -> Result<Value, String>,
+) -> Result<Value, String> {
     let startup = std::time::Instant::now();
     loop {
         validate_view(route, &result, &cli.id)?;
+        let status = result["manifest"]["status"].as_str();
+        if !result["manifest"].is_null() && status != Some("running") {
+            terminal_status(&result)?;
+        }
         if !result["operation_result"].is_null() && result["manifest"]["status"] != "running" {
             return Ok(result);
         }
@@ -698,8 +722,29 @@ fn wait(route: &Route, cli: &Client, issuer: &str, mut result: Value) -> Result<
             ));
         }
         std::thread::sleep(Duration::from_secs(1));
-        result = cli.observe(issuer).map_err(|e| recovery_error(route, e))?;
+        result = observe().map_err(|e| recovery_error(route, e))?;
     }
+}
+
+fn terminal_status(result: &Value) -> Result<&str, String> {
+    match result["manifest"]["status"].as_str() {
+        Some(
+            status @ ("completed" | "needs_decision" | "incomplete" | "interrupted" | "failed"
+            | "timed_out"),
+        ) => Ok(status),
+        _ => Err("remote terminal status missing/unknown; inspect retained manifest".into()),
+    }
+}
+
+fn write_wait_result(route: &Route, result: &Value, out: &mut impl Write) -> Result<(), String> {
+    let status = terminal_status(result)?;
+    writeln!(
+        out,
+        "{}",
+        json!({"run_id":route.id,"status":status,"run_root":null,"handoff_path":null})
+    )
+    .and_then(|()| out.flush())
+    .map_err(|e| e.to_string())
 }
 
 fn output_mode(args: &[String], default: &str) -> Result<String, String> {
@@ -803,6 +848,12 @@ fn output(
 
 fn forwarded_args(args: &[String], target: usize) -> Result<(Vec<String>, bool), String> {
     let op = args[0].as_str();
+    if op == "goal" {
+        let goal = cli::goal(args)?;
+        let mut forwarded = vec!["goal".into(), goal.action.into()];
+        forwarded.extend(goal.objective.map(str::to_owned));
+        return Ok((forwarded, false));
+    }
     let mut forwarded = vec![op.into()];
     let mut detach = false;
     let mut rest = cli::tokens(args.get(1..).unwrap_or_default());
@@ -854,6 +905,21 @@ fn ordinary(route: &Route, args: &[String], target: usize) -> Result<(), String>
     let context = verified_caller(args)?;
     let issuer = text(&context, "caller_thread_id")?;
     let op = args[0].as_str();
+    if op == "goal" {
+        let (result, grant) = goal_using(route, args, &context, |cli, envelope| {
+            cli.exchange(envelope)
+        })?;
+        println!("{result}");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        acknowledge_goal(route, &grant, &result)?;
+        return if result["operation_result"]["ok"] == true {
+            Ok(())
+        } else if result["operation_result"]["receipt"]["status"] == "rejected" {
+            Err("remote goal rejected; pending slot released; inspect the structured receipt before another goal".into())
+        } else {
+            Err("remote goal failed or delivery remains unknown; repeat the same goal command to reconcile, never substitute a new operation".into())
+        };
+    }
     if op == "path" {
         return Err(
             "remote artifacts have no local filesystem path; use read RUN_ID [RELATIVE_FILE]"
@@ -903,7 +969,7 @@ fn ordinary(route: &Route, args: &[String], target: usize) -> Result<(), String>
             }
             println!("{}", result["manifest"]);
         } else if op == "wait" {
-            output(route, &cli, issuer, &result, "artifact".into())?;
+            write_wait_result(route, &result, &mut std::io::stdout().lock())?;
         } else {
             print_bytes(&file_content(
                 route,
@@ -1075,6 +1141,129 @@ fn ordinary(route: &Route, args: &[String], target: usize) -> Result<(), String>
     route.mark_delivered(&envelope["grant"])
 }
 
+// Called only after flushing the structured response to the caller.
+fn acknowledge_goal(route: &Route, grant: &Value, result: &Value) -> Result<(), String> {
+    validate_view(route, result, text(grant, "request_id")?)?;
+    if matches!(
+        result["operation_result"]["receipt"]["status"].as_str(),
+        Some("accepted" | "rejected")
+    ) {
+        let _lock = lock(&route.dir.join("controller.lock"))?;
+        route.mark_delivered(grant)?;
+    }
+    Ok(())
+}
+
+// All goals share durable submit; only the bound lifecycle operation admits work.
+fn goal_using(
+    route: &Route,
+    args: &[String],
+    context: &Value,
+    mut exchange: impl FnMut(&Client, &Value) -> Result<Value, String>,
+) -> Result<(Value, Value), String> {
+    let issuer = text(context, "caller_thread_id")?;
+    execute_policy(context, issuer)?;
+    if route.envelope["grant"]["issuer"] != issuer {
+        return Err("remote goal unavailable to this verified owner".into());
+    }
+    let (forwarded, _) = forwarded_args(args, 1)?;
+    let _lock = lock(&route.dir.join("controller.lock"))?;
+    let diagnostics = SharedDiagnostics::default();
+    let mut cli = route.cli(&route.envelope["grant"], &diagnostics)?;
+    let metadata = exchange(
+        &cli,
+        &sign(&cli.capability_request(issuer)?, &route.authority)?,
+    )?;
+    require_capabilities(&metadata, "goal", false)?;
+    let original_read = observation_grant(&cli, issuer)?;
+    let retained = exchange(&cli, &sign(&original_read, &route.authority)?)?;
+    require_resume_capabilities(&metadata, &retained, &route.envelope["grant"], &forwarded)?;
+    validate_target(&retained["goal_target"])?;
+    cli.args = forwarded;
+    cli.cwd = None;
+    cli.run_request = Some(cli.id.clone());
+    let mut grant = cli.grant("submit", issuer, Some(&execution(context)))?;
+    grant["target"] = retained["goal_target"].clone();
+    let pending = match route.pending("goal", issuer)? {
+        Some(pending) if !route.delivered(&pending["grant"])? => Some(pending),
+        _ => None,
+    };
+    let envelope = if let Some(pending) = pending {
+        // Unknown delivery never creates a new identity, even after the attempt
+        // changes. The core rejects a stale signed target instead of rerouting it.
+        grant["request_id"] = pending["grant"]["request_id"].clone();
+        grant["target"] = pending["grant"]["target"].clone();
+        if logical(&grant) != logical(&pending["grant"]) {
+            return Err("uncertain goal already binds different action/objective/policy; repeat its exact command to reconcile before another goal".into());
+        }
+        pending
+    } else {
+        grant["request_id"] = json!(random()?);
+        require_goal_target(&grant["target"], &retained)?;
+        validate_grant(&grant)?;
+        let envelope = sign(&grant, &route.authority)?;
+        lifecycle::save_json(&route.dir.join("pending-goal.json"), &envelope)?;
+        sync_dir(&route.dir)?;
+        envelope
+    };
+    cli = route.cli(&envelope["grant"], &diagnostics)?;
+    let mut result = exchange(
+        &cli,
+        &sign(&observation_grant(&cli, issuer)?, &route.authority)?,
+    )?;
+    if result["accepted"] == false
+        && result["status"] == "not_found"
+        && result["request_id"] == cli.id
+    {
+        // Authoritative absence allows the SAME signed operation to be delivered;
+        // partial claims and unknown supervisor state never authorize replay.
+        // Deliver only the same signed intent. If its target advanced, the
+        // server must exclusively fence it as rejected without dispatching.
+        let mut refreshed = envelope["grant"].clone();
+        let time = now()?;
+        refreshed["issued_at"] = json!(time);
+        refreshed["expires_at"] = json!(time + VALIDITY);
+        result = exchange(&cli, &sign(&refreshed, &route.authority)?)
+            .map_err(|e| recovery_error(route, e))?;
+    }
+    drop(_lock);
+    loop {
+        validate_view(route, &result, &cli.id)?;
+        if !result["operation_result"].is_null() {
+            if result["operation_result"]["ok"] == true
+                && result["operation_result"]["receipt"]["status"] != "accepted"
+            {
+                return Err(
+                    "remote goal acknowledgment lacks a structured native receipt; no replay"
+                        .into(),
+                );
+            }
+            return Ok((result, envelope["grant"].clone()));
+        }
+        if result["supervisor"] == "unknown" {
+            return Err("goal supervisor startup/delivery uncertain; no replay; repeat the same goal command to inspect its retained result".into());
+        }
+        if crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("goal observation disconnected; remote owner was not interrupted; repeat the same goal command".into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        result = exchange(
+            &cli,
+            &sign(&observation_grant(&cli, issuer)?, &route.authority)?,
+        )
+        .map_err(|e| recovery_error(route, e))?;
+    }
+}
+
+fn observation_grant(cli: &Client, issuer: &str) -> Result<Value, String> {
+    let mut grant = cli.grant("read", issuer, None)?;
+    grant["args"] = json!(["goal-target"]);
+    grant["run_request"] = Value::Null;
+    grant["cwd"] = Value::Null;
+    grant["target"] = Value::Null;
+    Ok(grant)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1205,6 +1394,582 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn goal_capability_and_owner_failure_precede_submission() {
+        let f = Fixture::new();
+        let route = f.route();
+        let context = f.envelope["grant"]["context"].clone();
+        let args = strings(&["goal", &route.id, "clear"]);
+        let mut reads = 0;
+        let error = goal_using(&route, &args, &context, |_, envelope| {
+            let grant = route.verify(envelope, "root")?;
+            assert_eq!(grant["args"], json!(["capabilities"]));
+            reads += 1;
+            let mut metadata = capability_metadata();
+            metadata["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|v| v != "goal-control-v1");
+            Ok(metadata)
+        })
+        .unwrap_err();
+        assert!(error.contains("goal-control-v1"), "{error}");
+        assert_eq!(reads, 1);
+        assert!(!route.dir.join("pending-goal.json").exists());
+
+        let mut foreign = context.clone();
+        foreign["caller_thread_id"] = json!("other-root");
+        assert!(
+            goal_using(&route, &args, &foreign, |_, _| panic!(
+                "wrong owner must not reach transport"
+            ))
+            .unwrap_err()
+            .contains("owner")
+        );
+        let mut tightened = context;
+        tightened["sandbox_policy"] = json!({"type":"read-only"});
+        assert!(
+            goal_using(&route, &args, &tightened, |_, _| panic!(
+                "wrong policy must not reach transport"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn goal_routing_preserves_signed_intent_and_reconciles_lost_ack_without_replay() {
+        for (action, status) in [("pause", "completed"), ("set", "running")] {
+            let f = Fixture::new();
+            let route = f.route();
+            let context = f.envelope["grant"]["context"].clone();
+            let mut args = strings(&["goal", &route.id, action]);
+            if action == "set" {
+                args.extend(strings(&["--", "--host"]));
+            }
+            let target = json!({"revision":1,"subtree_epoch":0,"control_epoch":"owned-epoch","turn_id":"owned-turn","control_generation":11});
+            let manifest = json!({"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,
+                "allow_subteam":false,"status":status,"task":"retained task","completion_gate":"retained gate"});
+            let original_view = json!({"accepted":true,"request_id":"initial","run_id":route.id,
+                "manifest":manifest,"control_target":legacy_control_target(&target),"goal_target":target});
+            let mut submitted: Option<Value> = None;
+            let mut mutations = 0;
+            let native = json!({"status":"accepted","operation":action});
+            let mut exchange = |cli: &Client, envelope: &Value| -> Result<Value, String> {
+                let grant = route.verify(envelope, "root")?;
+                same_owner(&route.envelope["grant"], &grant)?;
+                match grant["args"][0].as_str().unwrap() {
+                    "capabilities" => Ok(capability_metadata()),
+                    "goal-target" if cli.id == "initial" => Ok(original_view.clone()),
+                    "goal-target" => {
+                        if let Some(accepted) = &submitted {
+                            assert_eq!(grant["request_id"], accepted["request_id"]);
+                            Ok(
+                                json!({"accepted":true,"request_id":cli.id,"run_id":route.id,"manifest":manifest,
+                            "operation_result":{"ok":true,"receipt":native},"supervisor":"finished"}),
+                            )
+                        } else {
+                            Ok(json!({"accepted":false,"status":"not_found","request_id":cli.id}))
+                        }
+                    }
+                    "goal" => {
+                        assert_eq!(grant["op"], "submit");
+                        assert_eq!(grant["run_request"], "initial");
+                        assert_eq!(grant["target"], target);
+                        assert_eq!(grant["context"], execution(&context));
+                        assert_eq!(grant["args"][1], action);
+                        if action == "set" {
+                            assert_eq!(grant["args"][2], "--host");
+                        }
+                        assert_eq!(
+                            invocation(&grant, Some(&Path::new("/srv/team").join(&route.id)))?[0],
+                            "goal"
+                        );
+                        mutations += 1;
+                        submitted = Some(grant);
+                        Err("synthetic lost acknowledgment".into())
+                    }
+                    _ => panic!("must never route a goal as ordinary resume or raw backend call"),
+                }
+            };
+            assert!(
+                goal_using(&route, &args, &context, &mut exchange)
+                    .unwrap_err()
+                    .contains("lost acknowledgment")
+            );
+            let (result, _) = goal_using(&route, &args, &context, &mut exchange).unwrap();
+            assert_eq!(result["operation_result"]["receipt"], native);
+            assert_eq!(mutations, 1);
+            let pending = route.pending("goal", "root").unwrap().unwrap();
+            assert!(
+                !route.delivered(&pending["grant"]).unwrap(),
+                "only flushed public output acknowledges delivery"
+            );
+            assert_eq!(pending["grant"]["target"], target);
+            assert_eq!(result["manifest"], manifest);
+        }
+    }
+
+    #[test]
+    fn routed_wait_succeeds_for_verified_worker_terminal_outcomes_but_not_bad_status_or_io() {
+        let f = Fixture::new();
+        let route = f.route();
+        let cli = route
+            .cli(&f.envelope["grant"], &SharedDiagnostics::default())
+            .unwrap();
+        for status in [
+            "completed",
+            "needs_decision",
+            "incomplete",
+            "interrupted",
+            "failed",
+            "timed_out",
+        ] {
+            let result = json!({"accepted":true,"run_id":route.id,"request_id":cli.id,
+                "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":status},
+                "operation_result":{"ok":false,"error":"retained worker failure, not wait failure"}});
+            let settled = wait_using(&route, &cli, result, || {
+                panic!("terminal wait is observation-only")
+            })
+            .unwrap();
+            let mut stdout = Vec::new();
+            write_wait_result(&route, &settled, &mut stdout).unwrap();
+            let printed: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(printed["status"], status);
+            assert_eq!(printed["run_id"], route.id);
+            // Attached launch/resume keep their worker-failure semantics.
+            assert!(output(&route, &cli, "root", &settled, "artifact".into()).is_err());
+        }
+        for status in [Value::Null, json!("unknown"), json!("bogus")] {
+            let invalid = json!({"accepted":true,"run_id":route.id,"request_id":cli.id,
+                "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":status},
+                "operation_result":{"ok":true}});
+            assert!(
+                wait_using(&route, &cli, invalid.clone(), || panic!(
+                    "invalid status must fail immediately"
+                ))
+                .is_err()
+            );
+            assert!(write_wait_result(&route, &invalid, &mut Vec::new()).is_err());
+        }
+        let mut running = json!({"accepted":true,"run_id":route.id,"request_id":cli.id,
+            "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":"running"},
+            "operation_result":null});
+        let error = wait_using(&route, &cli, running.clone(), || {
+            Err("synthetic transport failure".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("synthetic transport failure"));
+        running["manifest"]["status"] = json!("incomplete");
+        running["operation_result"] = json!({"ok":false});
+        struct BrokenOutput;
+        impl Write for BrokenOutput {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic output failure"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(
+            write_wait_result(&route, &running, &mut BrokenOutput)
+                .unwrap_err()
+                .contains("synthetic output failure")
+        );
+        struct BrokenFlush(Vec<u8>);
+        impl Write for BrokenFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic flush failure"))
+            }
+        }
+        assert!(
+            write_wait_result(&route, &running, &mut BrokenFlush(Vec::new()))
+                .unwrap_err()
+                .contains("synthetic flush failure")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_goal_with_advanced_target_gets_exact_server_fence_and_recovers_lost_reply() {
+        let mut f = Fixture::new();
+        f.cli.endpoint["store"] = json!(f.root.join("store").to_str().unwrap());
+        let context = f.envelope["grant"]["context"].clone();
+        let original = f.cli.grant("submit", "root", Some(&context)).unwrap();
+        f.envelope = sign(&original, &f.cli.authority).unwrap();
+        let route = f.route();
+        let anchor = f.root.join("synthetic-signers");
+        fs::write(
+            &anchor,
+            format!(
+                "root namespaces=\"{NAMESPACE}\" {}\n",
+                public_key(&f.cli.authority).unwrap()
+            ),
+        )
+        .unwrap();
+        submit_using(f.envelope.clone(), &original, &anchor, |_| Ok(())).unwrap();
+        let (_, record) = owned(&original, &anchor).unwrap();
+        let run = record_run(&record, &anchor).unwrap();
+        lifecycle::save_json(
+            &run.join("manifest.json"),
+            &json!({"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,
+            "revision":1,"subtree_epoch":0,"status":"running","allow_subteam":false}),
+        )
+        .unwrap();
+        let mut endpoint =
+            json!({"revision":1,"remote_epoch":"same-owner","turn_id":null,"control_generation":1});
+        lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
+        let mut fenced: Option<Value> = None;
+        let mut submissions = 0;
+        let mut exchange = |_: &Client, envelope: &Value| -> Result<Value, String> {
+            let grant = verify(envelope, &anchor)?;
+            match grant["args"][0].as_str().unwrap() {
+                "capabilities" => Ok(capability_metadata()),
+                "goal-target" => {
+                    if unaccepted(&grant)? {
+                        endpoint["control_generation"] = json!(2); // race after original observation
+                        lifecycle::save_json(&run.join("control.json"), &endpoint)?;
+                        Ok(
+                            json!({"accepted":false,"status":"not_found","request_id":grant["request_id"]}),
+                        )
+                    } else {
+                        let (dir, record) = owned(&grant, &anchor)?;
+                        view(&dir, &record, &grant, &anchor)
+                    }
+                }
+                "goal" => {
+                    submissions += 1;
+                    let result = submit_using(envelope.clone(), &grant, &anchor, |_| {
+                        panic!("stale goal fence must never spawn")
+                    })?;
+                    assert_eq!(result["operation_result"]["receipt"]["effect_sent"], false);
+                    fenced = Some(grant);
+                    Err("synthetic lost rejection fence reply".into())
+                }
+                _ => panic!("unexpected fake endpoint operation"),
+            }
+        };
+        let args = strings(&["goal", &route.id, "pause"]);
+        assert!(
+            goal_using(&route, &args, &context, &mut exchange)
+                .unwrap_err()
+                .contains("lost rejection fence reply")
+        );
+        let (result, exact) = goal_using(&route, &args, &context, &mut exchange).unwrap();
+        drop(exchange);
+        assert_eq!(submissions, 1);
+        assert_eq!(Some(exact.clone()), fenced);
+        assert_eq!(
+            exact["target"]["control_generation"], 1,
+            "never retarget the immutable intent"
+        );
+        acknowledge_goal(&route, &exact, &result).unwrap();
+        assert!(route.delivered(&exact).unwrap());
+        let (dir, record) = owned(&exact, &anchor).unwrap();
+        assert_eq!(
+            read(&dir.join("request.json")).unwrap()["envelope"]["grant"],
+            exact
+        );
+        assert_eq!(
+            view(&dir, &record, &json!({}), &anchor).unwrap()["operation_result"]["receipt"]["status"],
+            "rejected"
+        );
+        let mut changed = exact.clone();
+        changed["target"]["control_generation"] = json!(2);
+        let changed_envelope = sign(&changed, &f.cli.authority).unwrap();
+        assert!(
+            submit_using(changed_envelope, &changed, &anchor, |_| panic!(
+                "same ID cannot retarget"
+            ))
+            .unwrap_err()
+            .contains("different signed payload")
+        );
+    }
+
+    #[test]
+    fn old_capability_endpoint_keeps_normal_reads_and_controls_but_cannot_submit_new_goals() {
+        let f = Fixture::new();
+        let route = f.route();
+        let context = f.envelope["grant"]["context"].clone();
+        let mut old_metadata = capability_metadata();
+        old_metadata["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v != "goal-target-generation-v1");
+        let old_view = json!({"accepted":true,"request_id":"initial","run_id":route.id,
+            "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"allow_subteam":false},
+            "control_target":{"revision":1,"subtree_epoch":0,"control_epoch":"legacy","turn_id":null}});
+        for operation in ["read", "attach", "resume", "steer", "interrupt"] {
+            require_capabilities(&old_metadata, operation, false).unwrap();
+        }
+        validate_view(&route, &old_view, "initial").unwrap();
+        require_resume_capabilities(
+            &old_metadata,
+            &old_view,
+            &f.envelope["grant"],
+            &strings(&["resume"]),
+        )
+        .unwrap();
+        route
+            .observe_controls("root", &old_view["control_target"])
+            .unwrap();
+        let error = goal_using(
+            &route,
+            &strings(&["goal", &route.id, "pause"]),
+            &context,
+            |_, envelope| {
+                let grant = route.verify(envelope, "root")?;
+                assert_eq!(grant["args"], json!(["capabilities"]));
+                Ok(old_metadata.clone())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("goal-target-generation-v1"), "{error}");
+        assert!(!route.dir.join("pending-goal.json").exists());
+    }
+
+    #[test]
+    fn exact_rejected_goal_reconciliation_frees_slot_but_unknown_effect_never_does() {
+        for definitive in [true, false] {
+            let f = Fixture::new();
+            let route = f.route();
+            let context = f.envelope["grant"]["context"].clone();
+            let mut pending = f.envelope["grant"].clone();
+            pending["args"] = json!(["goal", "pause"]);
+            pending["request_id"] = json!("previous-goal");
+            pending["run_request"] = json!("initial");
+            pending["cwd"] = Value::Null;
+            pending["context"] = execution(&context);
+            pending["target"] = json!({"revision":1,"subtree_epoch":0,"control_epoch":"owner","turn_id":null,"control_generation":1});
+            let envelope = sign(&pending, &route.authority).unwrap();
+            write_new(&route.dir.join("pending-goal.json"), &envelope).unwrap();
+            let current = json!({"revision":1,"subtree_epoch":0,"control_epoch":"owner","turn_id":null,"control_generation":2});
+            let manifest = json!({"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"allow_subteam":false,"status":"running"});
+            let mut mutations = 0;
+            let mut exchange = |cli: &Client, envelope: &Value| -> Result<Value, String> {
+                let grant = route.verify(envelope, "root")?;
+                same_owner(&f.envelope["grant"], &grant)?;
+                match grant["args"][0].as_str().unwrap() {
+                    "capabilities" => Ok(capability_metadata()),
+                    "goal-target" if cli.id == "initial" => Ok(
+                        json!({"accepted":true,"request_id":"initial","run_id":route.id,"manifest":manifest,
+                        "control_target":legacy_control_target(&current),"goal_target":current}),
+                    ),
+                    "goal-target" if cli.id == "previous-goal" => Ok(
+                        json!({"accepted":true,"request_id":cli.id,"run_id":route.id,"manifest":manifest,
+                        "operation_result":{"ok":false,"receipt":{"status":if definitive {"rejected"} else {"unknown"},"effect_sent":!definitive}}}),
+                    ),
+                    "goal-target" => {
+                        Ok(json!({"accepted":false,"status":"not_found","request_id":cli.id}))
+                    }
+                    "goal" => {
+                        assert_eq!(grant["args"], json!(["goal", "clear"]));
+                        assert_ne!(grant["request_id"], "previous-goal");
+                        assert_eq!(grant["target"], current);
+                        mutations += 1;
+                        Ok(
+                            json!({"accepted":true,"request_id":cli.id,"run_id":route.id,"manifest":manifest,
+                            "operation_result":{"ok":true,"receipt":{"status":"accepted"}}}),
+                        )
+                    }
+                    _ => panic!("unexpected routing path"),
+                }
+            };
+            let different = strings(&["goal", &route.id, "clear"]);
+            assert!(
+                goal_using(&route, &different, &context, &mut exchange).is_err(),
+                "only the exact pending intent reconciles"
+            );
+            let (result, reconciled) = goal_using(
+                &route,
+                &strings(&["goal", &route.id, "pause"]),
+                &context,
+                &mut exchange,
+            )
+            .unwrap();
+            assert_eq!(reconciled, pending);
+            acknowledge_goal(&route, &reconciled, &result).unwrap();
+            assert_eq!(route.delivered(&pending).unwrap(), definitive);
+            let next = goal_using(&route, &different, &context, &mut exchange);
+            if definitive {
+                next.unwrap();
+            } else {
+                assert!(next.is_err());
+            }
+            assert_eq!(mutations, usize::from(definitive));
+        }
+    }
+
+    #[test]
+    fn goal_selection_and_forwarding_share_literal_boundary() {
+        let args = strings(&[
+            "goal",
+            "--store",
+            "/local/store",
+            "@label",
+            "set",
+            "--",
+            "--store",
+        ]);
+        let (root, target) = selection(&args).unwrap();
+        assert_eq!(root, Path::new("/local/store"));
+        assert_eq!(args[target], "@label");
+        assert_eq!(
+            forwarded_args(&args, target).unwrap(),
+            (strings(&["goal", "set", "--store"]), false)
+        );
+        assert!(!has_host(&strings(&["goal", "run", "set", "--", "--host"])));
+    }
+
+    #[test]
+    fn pending_goal_keeps_generation_across_active_and_revised_reconciliation() {
+        for (generation, revision, accepted) in [
+            (None, 1, false),
+            (Some(3), 1, false),
+            (Some(3), 2, false),
+            (None, 2, true),
+            (Some(3), 2, true),
+        ] {
+            let f = Fixture::new();
+            let route = f.route();
+            let context = f.envelope["grant"]["context"].clone();
+            let mut old_target = json!({"revision":1,"subtree_epoch":0,"control_epoch":"owned-epoch","turn_id":null});
+            if let Some(generation) = generation {
+                old_target["control_generation"] = json!(generation);
+            }
+            let current_target = json!({"revision":revision,"subtree_epoch":0,"control_epoch":"owned-epoch","turn_id":null,"control_generation":4});
+            let mut pending = f.envelope["grant"].clone();
+            pending["args"] = json!(["goal", "pause"]);
+            pending["request_id"] = json!("pending-goal");
+            pending["run_request"] = json!("initial");
+            pending["cwd"] = Value::Null;
+            pending["target"] = old_target;
+            pending["context"] = execution(&context);
+            let envelope = sign(&pending, &route.authority).unwrap();
+            write_new(&route.dir.join("pending-goal.json"), &envelope).unwrap();
+            let original_bytes = fs::read(route.dir.join("pending-goal.json")).unwrap();
+            let manifest = json!({"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,
+                "allow_subteam":false,"status":"running"});
+            let outcome = goal_using(
+                &route,
+                &strings(&["goal", &route.id, "pause"]),
+                &context,
+                |cli, envelope| {
+                    let grant = route.verify(envelope, "root")?;
+                    match grant["args"][0].as_str().unwrap() {
+                        "capabilities" => Ok(capability_metadata()),
+                        "goal-target" if cli.id == "initial" => Ok(
+                            json!({"accepted":true,"request_id":"initial","run_id":route.id,
+                        "manifest":manifest,"control_target":legacy_control_target(&current_target),"goal_target":current_target}),
+                        ),
+                        "goal-target" if accepted => Ok(
+                            json!({"accepted":true,"request_id":cli.id,"run_id":route.id,
+                        "manifest":manifest,"operation_result":{"ok":true,"receipt":{"status":"accepted"}}}),
+                        ),
+                        "goal-target" => {
+                            Ok(json!({"accepted":false,"status":"not_found","request_id":cli.id}))
+                        }
+                        "goal" if !accepted => {
+                            assert_eq!(
+                                logical(&grant),
+                                logical(&pending),
+                                "only the immutable old target can be fenced"
+                            );
+                            Ok(
+                                json!({"accepted":true,"request_id":cli.id,"run_id":route.id,"manifest":manifest,
+                                "operation_result":{"ok":false,"receipt":{"status":"rejected","effect_sent":false}}}),
+                            )
+                        }
+                        _ => panic!("accepted controls must never submit/replay a goal"),
+                    }
+                },
+            );
+            if accepted {
+                let (_, retained) = outcome.unwrap();
+                assert_eq!(
+                    retained, pending,
+                    "accepted old intent is observed, never upgraded"
+                );
+            } else {
+                let (result, retained) = outcome.unwrap();
+                assert_eq!(retained, pending);
+                assert_eq!(result["operation_result"]["receipt"]["status"], "rejected");
+            }
+            assert_eq!(
+                fs::read(route.dir.join("pending-goal.json")).unwrap(),
+                original_bytes
+            );
+            assert!(!route.delivered(&pending).unwrap());
+        }
+    }
+
+    #[test]
+    fn live_legacy_owner_is_readable_but_cannot_create_a_goal_intent() {
+        let f = Fixture::new();
+        let route = f.route();
+        let context = f.envelope["grant"]["context"].clone();
+        let target =
+            json!({"revision":1,"subtree_epoch":0,"control_epoch":"old-owner","turn_id":null});
+        let manifest = json!({"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,
+            "allow_subteam":false,"status":"running"});
+        let observed = json!({"accepted":true,"request_id":"initial","run_id":route.id,"manifest":manifest,"control_target":legacy_control_target(&target),"goal_target":target});
+        validate_view(&route, &observed, "initial").unwrap();
+        route.observe_controls("root", &target).unwrap();
+        let error = goal_using(
+            &route,
+            &strings(&["goal", &route.id, "pause"]),
+            &context,
+            |_, envelope| {
+                let grant = route.verify(envelope, "root")?;
+                match grant["args"][0].as_str().unwrap() {
+                    "capabilities" => Ok(capability_metadata()),
+                    "goal-target" => Ok(observed.clone()),
+                    _ => panic!("old owner must fail before a mutation"),
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("control_generation"), "{error}");
+        assert!(!route.dir.join("pending-goal.json").exists());
+    }
+
+    #[test]
+    fn legacy_steer_interrupt_reconciliation_ignores_goal_only_generation() {
+        for op in ["steer", "interrupt"] {
+            let f = Fixture::new();
+            let route = f.route();
+            let mut grant = f.envelope["grant"].clone();
+            grant["op"] = json!(op);
+            grant["operation_id"] = json!("legacy-control");
+            grant["cwd"] = Value::Null;
+            grant["args"] = if op == "steer" {
+                json!(["steer", "--task", "task", "--completion-gate", "gate"])
+            } else {
+                json!(["interrupt"])
+            };
+            if op == "interrupt" {
+                grant["context"] = Value::Null;
+            }
+            grant["target"] = json!({"revision":1,"subtree_epoch":0,"control_epoch":"owned-epoch","turn_id":null});
+            let envelope = sign(&grant, &route.authority).unwrap();
+            write_new(&route.dir.join(format!("pending-{op}.json")), &envelope).unwrap();
+            let mut current = grant["target"].clone();
+            route.observe_controls("root", &current).unwrap();
+            for generation in [2, 4] {
+                current["control_generation"] = json!(generation);
+                route.observe_controls("root", &current).unwrap();
+                assert!(!route.superseded(&envelope).unwrap());
+            }
+            current["revision"] = json!(2);
+            route.observe_controls("root", &current).unwrap();
+            assert!(route.superseded(&envelope).unwrap());
+            assert_eq!(route.pending(op, "root").unwrap().unwrap(), envelope);
         }
     }
 

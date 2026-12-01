@@ -49,3 +49,8 @@ fn blocked_auto_and_exec_replay_recover_without_pipe_drain() {
 fn successful_completion_has_clean_diagnostics_and_preserves_bytes() {
     probe("normal");
 }
+#[cfg(target_os = "macos")]
+#[test]
+fn setuid_completion_has_no_group_cleanup_warning() {
+    probe("setuid_completion");
+}

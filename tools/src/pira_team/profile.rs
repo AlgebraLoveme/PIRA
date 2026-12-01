@@ -386,7 +386,7 @@ mod tests {
             ] {
                 let (model, effort, sources, execution) =
                     resolve(None, None, caller(main, effort)).unwrap();
-                assert_eq!((model.as_str(), effort.as_str()), ("gpt-6.1-sol", "high"));
+                assert_eq!((model.as_str(), effort.as_str()), ("gpt-6.2-sol", "high"));
                 assert_eq!(sources, json!({"model":"mapping", "effort":"mapping"}));
                 assert_eq!(execution.mode, "workspace-write");
             }
@@ -406,7 +406,7 @@ mod tests {
             (
                 None,
                 Some("low"),
-                "gpt-6.1-sol",
+                "gpt-6.2-sol",
                 "low",
                 json!({"model":"mapping", "effort":"explicit"}),
             ),

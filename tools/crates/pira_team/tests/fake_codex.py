@@ -19,6 +19,15 @@ def pause_at(stage):
             assert os.read(int(os.environ["TEAM_BOUNDARY_RELEASE_FD"]), 1) == b"1"
 
 
+# The real metadata connection intentionally clears ambient environment. This
+# deterministic peer loads only synthetic test controls from its fixture directory.
+fixture_settings = Path(__file__).with_suffix(".fixture.json")
+metadata_peer = "TEAM_TEST_BACKEND_CONTRACT" not in os.environ
+if metadata_peer:
+    os.environ.update(json.loads(fixture_settings.read_text()))
+else:
+    fixture_settings.write_text(json.dumps({k:v for k,v in os.environ.items()
+        if k.startswith("TEAM_") and k not in ("TEAM_TEST_AUTH_SOURCE", "TEAM_EXPECT_AUTH_SHA256", "TEAM_EXPECT_BACKEND_URL")}))
 args = sys.argv[1:]
 if args and args[0] == "native-fixture-app-server":
     args[0] = "app-server"
@@ -35,6 +44,12 @@ if args[:2] == ["app-server", "generate-json-schema"]:
     # The base inventory can be overridden by fault tests in a temporary directory.
     goal_path = fixture_path.parents[3] / "src/pira_team/harness/codex/goal_contract.json"
     goal_contract = None if fault == "no-goals" else json.loads(goal_path.read_text())
+    if goal_contract is not None and fault != "no-goal-control":
+        control = json.loads(goal_path.with_name("goal_control_contract.json").read_text())
+        for name, sections in control.items():
+            for section, entries in sections.items():
+                base = goal_contract.setdefault(name, {}).setdefault(section, {} if isinstance(entries, dict) else [])
+                base.update(entries) if isinstance(entries, dict) else base.extend(entries)
     fixture["write_schemas"](args[args.index("--out") + 1], contract, fault, goal_contract=goal_contract)
     sys.exit(0)
 if real_codex := os.environ.get("TEAM_REAL_COORDINATOR_CODEX"):
@@ -116,12 +131,13 @@ if os.environ.get("TEAM_ASSERT_BUILD_ENV"):
 assert "agents.enabled=false" in args
 assert "features.multi_agent=false" in args
 scratch = Path(os.environ["TMPDIR"])
-assert Path(os.environ["CODEX_HOME"]).parent not in scratch.parents
-for key in ("TMPDIR", "TMP", "TEMP", "TMPPREFIX"):
-    prefix = f"shell_environment_policy.set.{key}="
-    expected = str(scratch / "zsh" if key == "TMPPREFIX" else scratch)
-    assert json.loads(next(a[len(prefix):] for a in args if a.startswith(prefix))) == expected
-    assert os.environ[key] == expected
+if not metadata_peer:
+    assert Path(os.environ["CODEX_HOME"]).parent not in scratch.parents
+    for key in ("TMPDIR", "TMP", "TEMP", "TMPPREFIX"):
+        prefix = f"shell_environment_policy.set.{key}="
+        expected = str(scratch / "zsh" if key == "TMPPREFIX" else scratch)
+        assert json.loads(next(a[len(prefix):] for a in args if a.startswith(prefix))) == expected
+        assert os.environ[key] == expected
 if os.environ.get("TEAM_ASSERT_TEMP"):
     import tempfile
     import subprocess
@@ -148,6 +164,11 @@ assert "CODEX_THREAD_ID" not in os.environ
 assert 'approval_policy="never"' in args
 home = Path(os.environ["CODEX_HOME"])
 assert not (home / "AGENTS.md").exists()
+if os.environ.get("PIRA_TEAM_GOAL_METADATA"):
+    assert 'cli_auth_credentials_store="ephemeral"' in args
+    assert not (home / "auth.json").exists()
+    assert not (home / "config.toml").exists()
+    assert not any(key in os.environ for key in ("CODEX_API_KEY", "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY"))
 if source := os.environ.get("TEAM_TEST_AUTH_SOURCE"):
     assert (home / "auth.json").samefile(source)
 if os.environ.get("CODEX_API_KEY"):
@@ -180,6 +201,7 @@ state = json.loads(state_path.read_text()) if state_path.exists() else {"thread"
 if os.environ.get("TEAM_SUBTEAM_FIXTURE") and not state_path.exists():
     state["thread"] = "worker-" + home.parent.name
 active = None
+loaded = False
 goal_mode = os.environ.get("TEAM_GOAL_MODE", "")
 goal_turns = 0
 tier_updates = 0
@@ -195,7 +217,9 @@ def notify(method, params):
     send({"method": method, "params": {"threadId": state["thread"], "turnId": active, **params}})
 
 def goal_update(status):
-    state["goal"] = {"threadId": state["thread"], "status": status, "objective": "synthetic proof"}
+    previous = state.get("goal") or {"threadId":state["thread"], "objective":"synthetic proof",
+        "tokensUsed":0, "timeUsedSeconds":0, "tokenBudget":1000, "createdAt":1, "updatedAt":1}
+    state["goal"] = {**previous, "status":status}
     notify("thread/goal/updated", {"goal": state["goal"]})
 
 
@@ -218,7 +242,7 @@ def native_goal_start():
     notify("turn/started", {"turn": {"id": active, "status": "inProgress"}})
     # Control mode stays silent until steer/interrupt. Status mode deliberately
     # runs longer than the admission grace; this is not a running-turn timeout.
-    due = None if goal_mode == "control" else time.monotonic() + (5.4 if goal_mode == "status-active" else .001)
+    due = None if goal_mode == "control" or os.environ.get("TEAM_GOAL_HOLD_SUCCESSOR") else time.monotonic() + (5.4 if goal_mode == "status-active" else .001)
 
 
 def notification_burst():
@@ -254,6 +278,10 @@ def refuse_request():
 def finish(status="completed"):
     global active, due
     if status == "completed":
+        if state.get("native_turns") and os.environ.get("TEAM_GOAL_SUCCESSOR_END_STATE"):
+            goal_update(os.environ["TEAM_GOAL_SUCCESSOR_END_STATE"])
+        elif os.environ.get("TEAM_GOAL_ORDINARY_END_STATE"):
+            goal_update(os.environ["TEAM_GOAL_ORDINARY_END_STATE"])
         if goal_mode and goal_turns:
             if goal_turns > 1 or goal_mode == "resume":
                 goal_update("complete")
@@ -270,7 +298,7 @@ def finish(status="completed"):
         notify("item/completed", {"item": {"type": "agentMessage", "phase": "commentary", "text": "not final"}})
         if task != "missing":
             candidate = {"filename":"review.md", "format":"markdown", "content":"ANSWER " + task}
-            if goal_turns == 1 and goal_mode not in ("resume", "paused", "blocked", "usageLimited", "budgetLimited", "cleared"):
+            if goal_turns == 1 and goal_mode not in ("resume", "paused", "blocked", "usageLimited", "budgetLimited", "cleared") and not (state.get("native_turns") and os.environ.get("TEAM_GOAL_SUCCESSOR_END_STATE")):
                 candidate["content"] = "CHECKPOINT " + task
                 candidate["status"] = "completed" if goal_mode == "stage" else "incomplete"
             if task == "recall":
@@ -349,12 +377,22 @@ if os.name == "nt":
     threading.Thread(target=read_input, daemon=True).start()
 
 buffer = b""
+delayed_goal_refusal = None
+late_goal_ack = None
 while True:
+    if delayed_goal_refusal is not None and time.monotonic() >= delayed_goal_refusal[1]:
+        send({"id":delayed_goal_refusal[0], "error":{"code":-32600,"message":"fixture delayed native goal refusal"}})
+        delayed_goal_refusal = None
     wait = max(0, due - time.monotonic()) if due else None
+    if delayed_goal_refusal is not None:
+        remaining = max(0, delayed_goal_refusal[1] - time.monotonic())
+        wait = remaining if wait is None else min(wait, remaining)
     if os.name == "nt":
         try:
             line = native_input.get(timeout=wait)
         except queue.Empty:
+            if delayed_goal_refusal is not None:
+                continue
             finish("failed" if task == "failed" else "completed")
             continue
         if line is None:
@@ -371,6 +409,8 @@ while True:
             finish("capacity" if os.read(service_read, 1) == b"F" else "completed")
             continue
         if not ready:
+            if delayed_goal_refusal is not None:
+                continue
             finish("failed" if task == "failed" else "completed")
             continue
         chunk = os.read(sys.stdin.fileno(), 65536)
@@ -383,8 +423,11 @@ while True:
     method, params = request["method"], request.get("params", {})
     if method == "initialized":
         continue
+    if os.environ.get("PIRA_TEAM_GOAL_METADATA"):
+        assert method in ("initialize", "thread/goal/get", "thread/goal/set", "thread/goal/clear"), "metadata process received execution RPC"
     result = {}
     if method in ("thread/start", "thread/resume"):
+        loaded = True
         state["cwd"] = params["cwd"]
         assert params["approvalPolicy"] == "never" and params["sandbox"] == sandbox
         if (state.get("goal") or {}).get("status") == "active" and method == "thread/resume":
@@ -430,6 +473,12 @@ while True:
                 json.dumps({"type":"turn_context", "payload":{"model":params["model"], "effort":"high", "cwd":state["cwd"],
                     "approval_policy":"never", "sandbox_policy":caller_policy}}) + "\n")
     elif method == "thread/goal/get":
+        if delayed_goal_refusal is not None:
+            send({"id":request["id"], "error":{"code":-32603,"message":"fixture speculative readiness read failed before mutation outcome"}})
+            continue
+        if os.environ.get("TEAM_GOAL_SILENT_ACTIVE") == "1" and state.get("goal") is None:
+            state["goal"] = {"threadId":state["thread"], "objective":"native unnotified goal", "status":"active"}
+            state_path.write_text(json.dumps(state))
         assert params["threadId"] == state["thread"]
         if goal_mode == "terminal-race" and state["turns"] == 1:
             native_goal_start()
@@ -442,9 +491,50 @@ while True:
             result = json.loads(os.environ["TEAM_GOAL_REPLY"])
         if os.environ.get("TEAM_GOAL_READ_RACE"):
             goal_update("active")
+    elif method in ("thread/goal/set", "thread/goal/clear"):
+        assert params["threadId"] == state["thread"]
+        assert params["origin"] == "automatic"
+        assert "tokenBudget" not in params, "Team must omit budgets, not send null"
+        if os.environ.get("TEAM_GOAL_DELAYED_REFUSAL"):
+            if active is not None:
+                finish()
+            delayed_goal_refusal = (request["id"], time.monotonic() + .4)
+            continue
+        if os.environ.get("TEAM_GOAL_MUTATION_ERROR"):
+            if os.environ.get("TEAM_GOAL_FINISH_BEFORE_ACK") and active is not None:
+                finish()
+            send({"id": request["id"], "error": {"code": -32600, "message": "fixture native goal refusal"}})
+            continue
+        if method == "thread/goal/clear":
+            result = {"cleared": state.get("goal") is not None}
+            state["goal"] = None
+            if not os.environ.get("TEAM_GOAL_NOTIFY_AFTER_ACK"):
+                notify("thread/goal/cleared", {})
+        else:
+            goal = state.get("goal")
+            if goal is None:
+                assert params.get("objective")
+                goal = {"threadId":state["thread"], "objective":params["objective"].strip(),
+                        "status":"active", "tokensUsed":0, "timeUsedSeconds":0,
+                        "tokenBudget":None, "createdAt":1, "updatedAt":1}
+            elif "objective" in params and params["objective"].strip() != goal["objective"]:
+                goal = {**goal, "objective":params["objective"].strip(), "tokensUsed":0, "timeUsedSeconds":0}
+            if "status" in params and not (goal["status"] == "budgetLimited" and params["status"] == "paused"):
+                goal["status"] = params["status"]
+            state["goal"] = goal
+            result = {"goal":goal}
+            if not os.environ.get("TEAM_GOAL_NOTIFY_AFTER_ACK") and not os.environ.get("TEAM_GOAL_SUCCESSOR_BEFORE_ACK") and not os.environ.get("TEAM_GOAL_SILENT_MUTATION"):
+                notify("thread/goal/updated", {"goal":goal})
+        state_path.write_text(json.dumps(state))
+        if os.environ.get("TEAM_GOAL_MUTATION_REPLY"):
+            result = json.loads(os.environ["TEAM_GOAL_MUTATION_REPLY"])
     elif method == "thread/read":
+        if os.environ.get("TEAM_GOAL_CAPTURE_PENDING") and not state.get("fixture_first_status_held"):
+            state["fixture_first_status_held"] = True
+            pause_at("first-status")
         assert params == {"threadId": state["thread"], "includeTurns": False}
-        result = {"thread": {"id": state["thread"], "status": {"type": "active" if goal_mode in ("status-active", "terminal-race") else "idle"}}}
+        admitted = active is not None or ((goal_mode == "status-active" or os.environ.get("TEAM_GOAL_STATUS_SUCCESSOR")) and (state.get("goal") or {}).get("status") == "active")
+        result = {"thread": {"id": state["thread"], "status": {"type": "active" if admitted else "idle"}}}
     elif method == "thread/inject_items":
         assert params["threadId"] == state["thread"]
         item, = params["items"]
@@ -559,17 +649,49 @@ while True:
             due = None  # A rejected startup cannot later complete successfully.
             send({"id": request["id"], "error": {"message": "fixture turn/start error"}})
             continue
+    if method in ("thread/goal/set", "thread/goal/clear"):
+        if os.environ.get("TEAM_GOAL_CHANGE_BEFORE_ACK"):
+            goal_update("complete")
+            state_path.write_text(json.dumps(state))
+        if os.environ.get("TEAM_GOAL_FINISH_BEFORE_ACK") and active is not None:
+            finish()
+        if os.environ.get("TEAM_GOAL_DROP_ACK"):
+            if os.environ.get("TEAM_GOAL_LATE_ACK_AT_STATUS"):
+                late_goal_ack = {"id":request["id"], "result":result}
+            continue
+    goal_stop_successor = method in ("thread/goal/set", "thread/goal/clear") and os.environ.get("TEAM_GOAL_STOP_SUCCESSOR_AFTER_ACK") and (method == "thread/goal/clear" or params.get("status") == "paused")
+    if goal_stop_successor and active is not None:
+        finish()
+    if method == "thread/goal/set" and "objective" in params and os.environ.get("TEAM_GOAL_SUCCESSOR_BEFORE_ACK"):
+        if active is not None:
+            finish()
+        time.sleep(float(os.environ.get("TEAM_GOAL_ADMISSION_DELAY", "0")))
+        native_goal_start()
     pause_at(method)
     if method == "thread/resume" and state.get("goal") and state["goal"]["status"] == "active":
         # Deliberately deliver native admission before the RPC reply.
         native_goal_start()
     send({"id":request["id"], "result":result})
+    if goal_stop_successor:
+        native_goal_start()
+    if method in ("thread/goal/set", "thread/goal/clear") and os.environ.get("TEAM_GOAL_NOTIFY_AFTER_ACK"):
+        if method == "thread/goal/clear":
+            notify("thread/goal/cleared", {})
+        else:
+            notify("thread/goal/updated", {"goal":result["goal"]})
+    if method == "thread/read" and os.environ.get("TEAM_GOAL_STATUS_SUCCESSOR") and active is None and (state.get("goal") or {}).get("status") == "active":
+        if late_goal_ack is not None:
+            send(late_goal_ack)
+            late_goal_ack = None
+        if os.environ.get("TEAM_GOAL_STATUS_TECHNICAL_FAILURE"):
+            sys.exit(9)
+        native_goal_start()
     if method == "thread/read" and goal_mode == "stale-settlement" and not state.get("fresh_notified"):
         state["fresh_notified"] = True
         goal_update("active")
-    if method == "thread/read" and goal_mode in ("status-active", "status-race"):
+    if method == "thread/read" and goal_mode in ("status-active", "status-race") and active is None and (state.get("goal") or {}).get("status") == "active":
         native_goal_start()
-    if method == "thread/read" and goal_mode == "terminal-race":
+    if method == "thread/read" and goal_mode == "terminal-race" and active is not None:
         notify("turn/started", {"turn": {"id": active, "status": "inProgress"}})
         due = time.monotonic() + .001
     if method == "turn/start" and os.environ.get("TEAM_BURST_AT") == "after-ack":

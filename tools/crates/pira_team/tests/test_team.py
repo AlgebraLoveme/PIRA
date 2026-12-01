@@ -242,9 +242,9 @@ class TeamTests(unittest.TestCase):
     def test_astra_mapping_and_partial_overrides_reach_backend(self) -> None:
         self.parent([{"model":"gpt-6-astra", "effort":"ultra"}])
         for flags, model, effort, sources in [
-            ([], "gpt-6.1-sol", "high", {"model":"mapping", "effort":"mapping"}),
+            ([], "gpt-6.2-sol", "high", {"model":"mapping", "effort":"mapping"}),
             (["--model","custom"], "custom", "high", {"model":"explicit", "effort":"mapping"}),
-            (["--effort","low"], "gpt-6.1-sol", "low", {"model":"mapping", "effort":"explicit"}),
+            (["--effort","low"], "gpt-6.2-sol", "low", {"model":"mapping", "effort":"explicit"}),
             (["--model","custom","--effort","low"], "custom", "low", {"model":"explicit", "effort":"explicit"}),
         ]:
             with self.subTest(flags=flags):

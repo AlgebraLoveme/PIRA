@@ -90,7 +90,7 @@ class PrivateCITests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.root = self.base / 'source'
         self.root.mkdir()
         files = {
@@ -171,11 +171,22 @@ class PrivateCITests(unittest.TestCase):
             self.result = ci.stage(self.root, tools)
         return destination
 
-    def test_team_runtime_python_include_is_explicit_and_byte_preserving(self):
+    def test_team_runtime_includes_are_explicit_and_byte_preserving(self):
         self.write('tools/src/pira_team/unselected.py', b'not a reviewed runtime fixture')
+        schemas = ('harness/codex/goal_contract.json', 'harness/codex/goal_control_contract.json')
+        for schema in schemas:
+            name = f'tools/src/pira_team/{schema}'
+            self.write(name, b'{"methods": []}\r\n')
+        name = 'tools/src/pira_team/lib.rs'
+        self.write(name, self.files[name] + b'\n' + b'\n'.join(
+            f'const GOAL_{i}: &str = include_str!("{schema}");'.encode()
+            for i, schema in enumerate(schemas)
+        ))
         data = ci.verify(self.stage())
         name = 'tools/src/pira_team/runtime/tests/fixtures/tier.py'
         self.assertEqual(data[name], self.files[name])
+        for schema in schemas:
+            self.assertEqual(data[f'tools/src/pira_team/{schema}'], b'{"methods": []}\r\n')
         self.assertNotIn('tools/src/pira_team/unselected.py', data)
 
     def test_checker_snapshot_inputs_and_native_matrix(self):

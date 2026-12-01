@@ -34,7 +34,8 @@ POLICIES = ("docs/main.md", "docs/coordinator.md", "docs/implementation.md", "do
             "docs/handoff.md", "docs/help.md", "docs/help_commands.md", "docs/help_manual.md",
             "docs/implementation_stage.md", "docs/implementation_task.md",
             "docs/ordinary_worker.md", "docs/repair_stage.md", "docs/repair_task.md", "docs/review_stage.md",
-            "docs/writing_application.md", "backend_contract.json", "worker_profiles.json")
+            "docs/writing_application.md", "backend_contract.json", "worker_profiles.json",
+            "harness/codex/goal_contract.json", "harness/codex/goal_control_contract.json")
 BLOCKED = {"__pycache__", "target", "cache", "caches", "logs", "stores", "credentials", "node_modules", "debug", "generated", "profiles", "auth"}
 
 NATIVE_CODEX_VERSION = "0.161.0"

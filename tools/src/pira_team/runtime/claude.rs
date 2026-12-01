@@ -11,6 +11,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
         manifest,
         handoff,
         guidance,
+        continuation: _,
     } = request;
     options.execution.require_writable(handoff)?;
     let roots = crate::profile::build_roots::configured(&options.execution)?;
@@ -76,7 +77,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 }
             };
             match event {
-                Event::Closed(error) | Event::TierWriteFailed(_, error) => {
+                Event::Closed(error) | Event::ControlWriteFailed(_, error) => {
                     native_failure = true;
                     return Err(error);
                 }

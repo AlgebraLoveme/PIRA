@@ -419,6 +419,8 @@ pub fn run() -> i32 {
         retention::command(&args)
     } else if args[0] == "config" {
         profile::defaults::command(&args, storage::default_root)
+    } else if args[0] == "goal" {
+        lifecycle::goal(&args)
     } else if matches!(args[0].as_str(), "resume" | "steer" | "interrupt" | "tier") {
         lifecycle::existing(&args)
     } else {

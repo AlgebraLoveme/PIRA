@@ -98,32 +98,18 @@ impl ProcessTree {
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         #[cfg(unix)]
         if self.group_pending {
-            // SAFETY: waitid observes only our direct child and WNOWAIT pins its
-            // PID even after exit. No other code may reap it before group cleanup.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id(),
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ECHILD) {
-                    // An external reaper invalidates group ownership; never signal it.
-                    self.group_pending = false;
+            match child_exited_without_reaping(&self.child) {
+                Ok(true) => self.terminate_tree(),
+                Ok(false) => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+                Err(error) => {
+                    if error.raw_os_error() == Some(libc::ECHILD) {
+                        // An external reaper invalidates group ownership; never signal it.
+                        self.group_pending = false;
+                    }
+                    return Err(error);
                 }
-                if error.kind() == io::ErrorKind::Interrupted {
-                    return Ok(None);
-                }
-                return Err(error);
             }
-            if unsafe { info.si_pid() } == 0 {
-                return Ok(None);
-            }
-            self.terminate_tree();
         }
         self.child.try_wait()
     }
@@ -144,7 +130,7 @@ impl ProcessTree {
             let result = unsafe { libc::kill(-group, libc::SIGKILL) };
             if result != 0 {
                 let error = io::Error::last_os_error();
-                if !group_already_exited(group, &error) {
+                if !group_already_exited(&self.child, &error) {
                     group_cleaned = false;
                     crate::util::diagnostic_line(&format!(
                         "pira_ctx: terminate original process group: {error}"
@@ -192,51 +178,76 @@ impl ProcessTree {
 }
 
 #[cfg(unix)]
-fn group_already_exited(group: i32, error: &io::Error) -> bool {
+fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: waitid writes to an initialized siginfo_t. P_PID selects only this
+    // direct child, and WNOWAIT leaves it unreaped. No other code may reap it
+    // before group cleanup.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.si_pid() } == child.id() as libc::pid_t)
+}
+
+#[cfg(unix)]
+fn group_already_exited(child: &Child, error: &io::Error) -> bool {
     if error.raw_os_error() == Some(libc::ESRCH) {
         return true;
     }
     #[cfg(target_os = "macos")]
     if error.raw_os_error() == Some(libc::EPERM) {
-        return zombie_only_group(group);
+        return exited_leader_is_only_member(child);
     }
-    let _ = group;
+    let _ = child;
     false
 }
 
 #[cfg(target_os = "macos")]
-fn zombie_only_group(group: i32) -> bool {
-    // Darwin includes zombies in the group list, but kill may return EPERM when
-    // no live member remains. Inspect only; never signal an enumerated PID.
-    // Unknown/incomplete observations retain the original failure diagnostic.
-    // SAFETY: null/zero queries size; subsequent buffers have the supplied size.
-    let count = unsafe { libc::proc_listpgrppids(group, std::ptr::null_mut(), 0) };
-    if count <= 0 || count > 262_144 {
+fn exited_leader_is_only_member(child: &Child) -> bool {
+    // Darwin can return EPERM for a zombie-only group. Checking listed PIDs
+    // later is not enough: a live member can fork and exit after enumeration.
+    // Require the leader to be an unreaped zombie before taking the snapshot.
+    if !matches!(child_exited_without_reaping(child), Ok(true)) {
         return false;
     }
-    let mut pids = vec![0_i32; count as usize + 32];
-    let capacity = size_of_val(pids.as_slice()) as i32;
-    // proc_listpgrppids returns a PID count, although its buffer size is in bytes.
-    let count = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), capacity) };
-    if count <= 0 || count as usize >= pids.len() {
+    let group = child.id() as libc::pid_t;
+    let mut pids: [libc::pid_t; 2] = [0; 2];
+    // Darwin lists live and zombie members in one snapshot. The returned count
+    // is in PIDs, so a single match in a two-slot buffer cannot be truncated.
+    // SAFETY: the buffer is writable for the supplied byte size.
+    let count = unsafe {
+        libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size_of_val(&pids) as i32)
+    };
+    if count != 1 || pids[0] != group {
         return false;
     }
-    pids[..count as usize].iter().all(|&pid| {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = size_of::<libc::proc_bsdinfo>() as i32;
-        // SAFETY: initialized native struct with its exact size; arg=1 explicitly
-        // includes zombies in PROC_PIDTBSDINFO. The PID is observed, not signalled.
-        let bytes = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                1,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        bytes == size && info.pbi_pgid == group as u32 && info.pbi_status == libc::SZOMB
-    })
+    // Short BSD info does not require matching credentials, unlike full BSD
+    // info, which can reject zombies from setuid commands.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdshortinfo>() as i32;
+    // SAFETY: initialized native struct with its exact size; arg=1 explicitly
+    // includes zombies. The PID is observed, not signalled.
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            group,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            1,
+            (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+            size,
+        )
+    };
+    bytes == size
+        && info.pbsi_pid == group as u32
+        && info.pbsi_pgid == group as u32
+        && info.pbsi_status == libc::SZOMB
 }
 
 fn wait_owned_child(child: &mut Child) -> Result<ExitStatus, String> {
@@ -396,22 +407,50 @@ fn resume_primary(child: &Child) -> Result<(), String> {
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
+
+    fn observe_exit(child: &Child) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !child_exited_without_reaping(child).unwrap() {
+            assert!(Instant::now() < deadline, "fixture child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
-    fn live_group_permission_errors_are_not_silenced() {
-        let mut command = Command::new("/bin/sleep");
-        command.arg("1").current_dir(std::env::temp_dir());
-        let tree = ProcessTree::spawn(&mut command, "permission classification fixture").unwrap();
-        let group = tree.child.id() as i32;
-        assert!(!group_already_exited(
-            group,
-            &io::Error::from_raw_os_error(libc::EPERM)
-        ));
-        assert!(!group_already_exited(
-            group,
-            &io::Error::from_raw_os_error(libc::EACCES)
-        ));
-        // Drop terminates only this unreaped owned group and waits within the bound.
+    fn permission_error_requires_an_exited_singleton_leader() {
+        let mut leader = Command::new("/bin/cat")
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = leader.id() as libc::pid_t;
+        let eperm = io::Error::from_raw_os_error(libc::EPERM);
+        let live = group_already_exited(&leader, &eperm);
+        let member = Command::new("/usr/bin/true")
+            .current_dir(std::env::temp_dir())
+            .process_group(group)
+            .spawn();
+        drop(leader.stdin.take());
+        let mut member = member.unwrap();
+        observe_exit(&leader);
+        observe_exit(&member);
+
+        // Both PIDs are still pinned by the test; no orphan reaper or timing
+        // window can turn this two-member group into a singleton.
+        let multiple = group_already_exited(&leader, &eperm);
+        assert!(member.wait().unwrap().success());
+        let singleton = group_already_exited(&leader, &eperm);
+        let other_error =
+            group_already_exited(&leader, &io::Error::from_raw_os_error(libc::EACCES));
+        assert!(leader.wait().unwrap().success());
+
+        assert!(!live, "the leader was still live");
+        assert!(!multiple, "the group had a second member");
+        assert!(singleton, "only the exited, unreaped leader remained");
+        assert!(!other_error, "only EPERM can use the Darwin fallback");
     }
 }
 

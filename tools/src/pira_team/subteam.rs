@@ -494,6 +494,35 @@ pub(super) fn admit<'a>(
     resume: bool,
     owner: &'a crate::lifecycle::Owner,
 ) -> Result<Admission<'a>, String> {
+    admit_inner(run, manifest, resume, owner, true)
+}
+
+/// Goal activation cannot implicitly clear an interruption gate.
+pub(super) fn require_goal_open(run: &Path, manifest: &Value) -> Result<(), String> {
+    let root = tree_root(run, manifest)?;
+    let _lock = lock(&root)?;
+    let tree = read_tree(&root)?;
+    if tree["blocked"] != false || tree["members"][id(run)]["blocked"] == true {
+        return Err("subtree interruption gate is closed; goal-only activation cannot reopen it; use deliberate ordinary Team resume to reopen the subtree".into());
+    }
+    Ok(())
+}
+
+pub(super) fn admit_goal<'a>(
+    run: &Path,
+    manifest: &mut Value,
+    owner: &'a crate::lifecycle::Owner,
+) -> Result<Admission<'a>, String> {
+    admit_inner(run, manifest, true, owner, false)
+}
+
+fn admit_inner<'a>(
+    run: &Path,
+    manifest: &mut Value,
+    resume: bool,
+    owner: &'a crate::lifecycle::Owner,
+    reopen: bool,
+) -> Result<Admission<'a>, String> {
     if !owner.owns(run) {
         return Err("admission requires this run's native owner lock".into());
     }
@@ -523,6 +552,7 @@ pub(super) fn admit<'a>(
         // Only deliberate root resume clears the gate. A previous coordinator or child
         // cannot clear it; all previous subtree owners must have settled first.
         if resume
+            && reopen
             && (tree["blocked"] == true
                 || tree["members"]
                     .as_object()
@@ -563,7 +593,7 @@ pub(super) fn admit<'a>(
             return Err("coordinator subtree is closed to child launches/resumes".into());
         }
     }
-    if tree["blocked"] != false {
+    if tree["blocked"] != false || !reopen && tree["members"][id(run)]["blocked"] == true {
         return Err("subtree interruption gate is closed".into());
     }
     manifest["subtree_epoch"] = tree["epoch"].clone();
@@ -815,6 +845,7 @@ fn settle_stopped(run: &Path, revision: &Value, _owner: &File) -> Result<Value, 
     if current["revision"] != *revision || current["run_id"] != id(run) {
         return Err("attempt changed during interruption; refusing stale settlement".into());
     }
+    crate::runtime::settle_metadata(run, revision)?;
     let root = tree_root(run, &current)?;
     let _tree_lock = lock(&root)?;
     let mut tree = read_tree(&root)?;
@@ -823,45 +854,60 @@ fn settle_stopped(run: &Path, revision: &Value, _owner: &File) -> Result<Value, 
         return Err("subtree revision does not match interrupted attempt".into());
     }
     if current["status"] == "running" {
-        let runtime = read_json(&run.join("runtime.json"))?;
-        if runtime["revision"] != *revision {
-            return Err("runtime revision does not match interrupted attempt".into());
-        }
-        let attempts = current["attempts"]
-            .as_array()
-            .filter(|attempts| !attempts.is_empty())
-            .ok_or("missing current attempt evidence")?;
-        let attempt = attempts.last().unwrap();
-        if attempt["status"] != "running"
-            || attempt["logs"].as_str().is_none()
-            || if runtime["attempt_logs"].is_null() {
-                // Legacy bindings are unambiguous only before any repair/stage retry.
-                attempts.len() != 1
-            } else {
-                runtime["attempt_logs"] != attempt["logs"]
+        let runtime = read_json(&run.join("runtime.json"));
+        if runtime
+            .as_ref()
+            .is_ok_and(|runtime| runtime["revision"] == *revision)
+        {
+            let runtime = runtime?;
+            if runtime["revision"] != *revision {
+                return Err("runtime revision does not match interrupted attempt".into());
             }
-        {
-            return Err(
-                "runtime does not identify the current attempt; refusing ambiguous recovery".into(),
-            );
-        }
-        let (launcher, birth) = recorded_identity(&runtime, "launcher")?;
-        if (!member["launcher_pid"].is_null() || !member["launcher_birth"].is_null())
-            && (member["launcher_pid"] != launcher || member["launcher_birth"] != birth)
-        {
-            return Err("subtree launcher identity does not match interrupted attempt".into());
-        }
-        if bound_backend_alive(launcher, birth, crate::native::identity)
-            .map_err(|e| format!("launcher exit unconfirmed: {e}"))?
-        {
-            return Err("recorded launcher is still alive; refusing ownerless settlement".into());
-        }
-        let (backend, birth) = recorded_identity(&runtime, "backend")?;
-        if bound_backend_alive(backend, birth, crate::native::identity)? {
-            return Err("owner crashed with running state; backend stop unconfirmed; retry interrupt only after the original backend exits".into());
-        }
-        if !scope_empty(&runtime, backend)? {
-            return Err("backend process scope is not empty; refusing ownerless settlement".into());
+            let attempts = current["attempts"]
+                .as_array()
+                .filter(|attempts| !attempts.is_empty())
+                .ok_or("missing current attempt evidence")?;
+            let attempt = attempts.last().unwrap();
+            if attempt["status"] != "running"
+                || attempt["logs"].as_str().is_none()
+                || if runtime["attempt_logs"].is_null() {
+                    // Legacy bindings are unambiguous only before any repair/stage retry.
+                    attempts.len() != 1
+                } else {
+                    runtime["attempt_logs"] != attempt["logs"]
+                }
+            {
+                return Err(
+                    "runtime does not identify the current attempt; refusing ambiguous recovery"
+                        .into(),
+                );
+            }
+            let (launcher, birth) = recorded_identity(&runtime, "launcher")?;
+            if (!member["launcher_pid"].is_null() || !member["launcher_birth"].is_null())
+                && (member["launcher_pid"] != launcher || member["launcher_birth"] != birth)
+            {
+                return Err("subtree launcher identity does not match interrupted attempt".into());
+            }
+            if bound_backend_alive(launcher, birth, crate::native::identity)
+                .map_err(|e| format!("launcher exit unconfirmed: {e}"))?
+            {
+                return Err(
+                    "recorded launcher is still alive; refusing ownerless settlement".into(),
+                );
+            }
+            let (backend, birth) = recorded_identity(&runtime, "backend")?;
+            if bound_backend_alive(backend, birth, crate::native::identity)? {
+                return Err("owner crashed with running state; backend stop unconfirmed; retry interrupt only after the original backend exits".into());
+            }
+            if !scope_empty(&runtime, backend)? {
+                return Err(
+                    "backend process scope is not empty; refusing ownerless settlement".into(),
+                );
+            }
+        } else {
+            // No delivery-capable transport is admitted until runtime binding.
+            // Missing scope evidence after a spawn marker is never treated as exit.
+            crate::runtime::require_startup_stopped(run, &current, member)?;
         }
         let snapshot = run.join(format!("revisions/{number:06}/manifest.json"));
         if snapshot
@@ -899,10 +945,13 @@ fn settle_stopped(run: &Path, revision: &Value, _owner: &File) -> Result<Value, 
             );
             save_json(&snapshot, &current)?;
         }
+        crate::runtime::recover_goal(run, &mut current)?;
+        save_json(&snapshot, &current)?;
         save_json(&run.join("manifest.json"), &current)?;
     } else if !terminal(&current["status"]) {
         return Err("attempt has no recognized terminal state".into());
     }
+    crate::runtime::recover_goal(run, &mut current)?;
     tree["members"][id(run)]["active"] = json!(false);
     save_json(&root.join("tree.json"), &tree)?;
     Ok(json!({"run_id":id(run),"status":current["status"],"stopped":true}))

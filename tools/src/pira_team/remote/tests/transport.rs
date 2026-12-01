@@ -18,10 +18,14 @@ impl Peer {
 import os,sys,time
 from pathlib import Path
 mode,ready=sys.argv[1:]
+if mode == 'interrupt-before': sys.exit(7)
 if mode == 'diagnostics': sys.stderr.buffer.write(b'd'*(128*1024)); sys.stderr.buffer.flush()
 if mode == 'write': sys.stdin.buffer.read(1)
 else: sys.stdin.buffer.read()
 if mode in ('reply', 'diagnostics'): sys.stdout.buffer.write(b'fixture reply')
+elif mode == 'interrupt-after':
+    Path(ready).with_name('interrupted').write_text('synthetic effect applied')
+    sys.exit(7) # reply lost after fake effect
 elif mode == 'limit': sys.stdout.buffer.write(b'x'*(16*1024*1024+1))
 elif mode == 'failed': sys.exit(7)
 else:
@@ -233,16 +237,34 @@ fn uncertain_delivery_preserves_request_and_operation_identity() {
         detach: false,
         artifact: false,
         file: None,
-        args: vec![],
+        args: vec!["interrupt".into()],
     };
-    let message = client.delivery_error("cancelled during read");
+    let message = client.delivery_error("cancelled during read", "interrupt");
     for required in [
         "retained-request",
         "retained-operation",
         "unknown",
         "never replay",
-        "remote worker was not interrupted",
+        "remote effect/interruption outcome unknown",
     ] {
         assert!(message.contains(required), "{message}");
+    }
+    assert!(!message.contains("was not interrupted"));
+    for mode in ["interrupt-before", "interrupt-after"] {
+        let mut peer = Peer::start(mode);
+        let error = exchange(
+            &mut peer.child,
+            b"synthetic signed interrupt frame",
+            || false,
+            &mut Diagnostics::default(),
+        )
+        .unwrap_err();
+        let diagnostic = client.delivery_error(&error, "interrupt");
+        assert!(diagnostic.contains("outcome unknown"));
+        assert!(!diagnostic.contains("was not interrupted"));
+        assert_eq!(
+            peer.root.join("interrupted").exists(),
+            mode == "interrupt-after"
+        );
     }
 }

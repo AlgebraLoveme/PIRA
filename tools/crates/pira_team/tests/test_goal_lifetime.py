@@ -207,12 +207,21 @@ class GoalLifetimeTests(unittest.TestCase):
         result = subprocess.run([str(self.f.bin), "run", "--task", "proof",
             "--completion-gate", "Finish proof", "--model", "test-model", "--effort", "high",
             "--store", str(self.f.root / "logs"), "--cwd", str(self.f.root)],
-            env=self.f.env, text=True, capture_output=True, timeout=16)
+            env=self.f.env, text=True, capture_output=True, timeout=22)
         self.assertEqual(result.returncode, 0, result.stderr)
         run = self.run_path()
         self.assertEqual(self.manifest(run)["status"], "completed")
         self.assertEqual(self.peer(run)["turns"], 2)
-        self.assertEqual(sum(r["method"] == "thread/read" for r in self.requests(run)), 1)
+        reads = [r["id"] for r in self.requests(run) if r["method"] == "thread/read"]
+        self.assertEqual(len(reads), 2)
+        events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+        native_turn = self.peer(run)["native_turns"][0]["id"]
+        started = next(i for i, e in enumerate(events) if e.get("method") == "turn/started" and e["params"]["turn"]["id"] == native_turn)
+        completed = next(i for i, e in enumerate(events) if e.get("method") == "turn/completed" and e["params"]["turn"]["id"] == native_turn)
+        acknowledged = [next(i for i, e in enumerate(events) if e.get("id") == request) for request in reads]
+        # Initial admission and final readiness only; never a running-turn deadline.
+        self.assertLess(acknowledged[0], started)
+        self.assertGreater(acknowledged[1], completed)
         self.assertFalse(any(r["method"] == "turn/interrupt" for r in self.requests(run)))
 
     def test_backend_exit_with_active_goal_is_visible_failure(self):

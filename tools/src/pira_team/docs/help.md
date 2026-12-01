@@ -9,6 +9,7 @@ USAGE
 COMMANDS
   run          Start an assignment with a task and completion gate.
   resume       Continue a retained conversation or replace its assignment.
+  goal         Set, edit, pause, resume, or clear a retained native Codex goal.
   steer        Replace an active task and gate.
   interrupt    Stop a target, or settle its subtree with --recursive.
   tier         Publish standard|fast for subsequent local captures.

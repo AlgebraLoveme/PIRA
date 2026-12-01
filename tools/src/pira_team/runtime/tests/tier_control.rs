@@ -87,6 +87,7 @@ fn tier_owner_loop_preserves_job_after_rejected_unknown_and_unavailable_updates(
             task: "fixture",
             manifest: &mut manifest,
             handoff: &owner_root.join("handoff"),
+            continuation: lifecycle::goal::Continuation::Ordinary,
             guidance: (false, false, false, false),
         });
         done.send((outcome, manifest)).unwrap();
@@ -302,6 +303,7 @@ fn closed_stdin_probe(
             task: "fixture",
             manifest: &mut manifest,
             handoff: &owner_root.join("handoff"),
+            continuation: lifecycle::goal::Continuation::Ordinary,
             guidance: (false, false, false, false),
         });
         done.send((outcome, manifest)).unwrap();

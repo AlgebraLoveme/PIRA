@@ -14,6 +14,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
         manifest,
         handoff,
         guidance,
+        continuation,
     } = request;
     let build_roots = crate::profile::build_roots::configured(&options.execution)?;
     options.execution.require_writable(handoff)?;
@@ -21,18 +22,23 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
     let repair = manifest["repairs"].as_u64().ok_or("missing repair state")? > 0;
     let (mut controls, endpoint, mut server) = start_attempt(options, run, dir, manifest, handoff)?;
     let mut stopping: Option<(&str, Instant)> = None;
+    let mut pending_goal: Option<super::goal::Pending> = None;
+    let mut observation = 0u64;
+    manifest["goal_observation"] = json!(0);
     let outcome = (|| -> Result<(String, Option<String>), String> {
-        server.request("initialize", json!({"clientInfo":{"name":"pira_team","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))
+        server.request_until("initialize", json!({"clientInfo":{"name":"pira_team","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), continuation.native_only().then(|| Instant::now() + super::goal::RPC_TIMEOUT))
         .map_err(|e| if crate::CANCELLED.load(Ordering::SeqCst) { e } else { format!("native Codex strict-config stdio initialization failed: {e}; inspect stderr.log and update Codex/Team to compatible builds. This is separate from the interactive shared daemon") })?;
         server.send(json!({"method":"initialized"}))?;
         let capability = crate::harness::codex::goal_capability(dir);
+        let mutation_capability = crate::harness::codex::goal_mutation_capability(dir);
         let mut goal = Value::Null;
         let mut goal_engaged = false;
         let phase = fs::read_to_string(dir.join("phase.md")).map_err(|e| e.to_string())?;
         let policy = fs::read_to_string(dir.join("policy.md")).map_err(|e| e.to_string())?;
         let mut params = json!({"model":options.model,"cwd":options.cwd,"sandbox":options.execution.mode,"config":crate::harness::codex::execution_config(&options.execution),
         "approvalPolicy":"never","baseInstructions":policy,"developerInstructions":""});
-        let thread = if let Some(id) = manifest["thread_id"].as_str() {
+        let retained_thread = manifest["thread_id"].as_str().map(str::to_owned);
+        let thread = if let Some(id) = retained_thread.as_deref() {
             // Query the unloaded persisted thread before resume: resume itself can
             // start an active goal. Never send both resume-owned and client kickoff.
             let probe = json!({"id":1,"method":"thread/goal/get","params":{"threadId":id}});
@@ -41,7 +47,8 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 .as_ref()
                 .is_some_and(|schema| schema.is_valid(&probe))
             {
-                goal = match server.request("thread/goal/get", json!({"threadId":id}))
+                goal = match server.request_until("thread/goal/get", json!({"threadId":id}),
+                    continuation.native_only().then(|| Instant::now() + super::goal::RPC_TIMEOUT))
                     .and_then(|snapshot| {
                         // A notification received during the read makes its
                         // snapshot ambiguous. Do not admit from that stale view.
@@ -62,12 +69,56 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     Ok(goal) => goal,
                     Err(error) => {
                         restore_resume_context(run, manifest)?;
-                        return Err(error);
+                        return Err(if continuation.native_only() {
+                            format!("native goal mutation not sent: state read failed before activation: {error}")
+                        } else { error });
                     }
                 };
-            } else if manifest["native_goal"]["status"] == "active" {
+            } else if manifest["native_goal"]["status"] == "active"
+                || manifest["goal_control_receipt"]["status"] == "unknown"
+            {
                 restore_resume_context(run, manifest)?;
                 return Err("unsupported Codex Goal resume: thread/goal/get unavailable; no model work started".into());
+            }
+            if let lifecycle::goal::Continuation::Goal(action) = continuation {
+                mutation_capability.as_ref().map_err(|e| {
+                    format!("unsupported native goal control: {e}; no mutation sent")
+                })?;
+                if manifest["goal_resume_safe"] != true {
+                    return Err("native-only goal continuation requires unchanged retained context; no mutation sent".into());
+                }
+                server.start_pending = Some(server.received_end);
+                let receipt = super::goal::apply(
+                    &mut server,
+                    action,
+                    &goal,
+                    id,
+                    run,
+                    manifest,
+                    Instant::now() + super::goal::RPC_TIMEOUT,
+                )?;
+                let receipt = super::goal::retain(run, manifest, receipt);
+                if receipt["status"] != "accepted" {
+                    return Err(receipt["error"]
+                        .as_str()
+                        .unwrap_or("native goal mutation not applied")
+                        .to_owned());
+                }
+                // Recheck the actual persisted goal after mutation, never infer a
+                // native kickoff from our request or fall back to ordinary work.
+                goal = fresh_goal(
+                    &mut server,
+                    id,
+                    Some(Instant::now() + super::goal::RPC_TIMEOUT),
+                )?;
+                manifest["native_goal"] = goal.clone();
+                if manifest["goal_control_receipt"]["goal"] != goal {
+                    manifest["goal_control_receipt"]["observed_goal"] = goal.clone();
+                }
+                lifecycle::save_json(&run.join("manifest.json"), manifest)?;
+            }
+            if continuation.native_only() && goal["status"] != "active" {
+                return Err("native-only goal continuation has no active native goal; no thread/resume, injection, client kickoff or repair admitted".into());
             }
             if goal["status"] == "active" {
                 if manifest["goal_resume_safe"] != true || repair || capability.is_err() {
@@ -108,6 +159,11 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
             }
             result
         } else {
+            if continuation.native_only() {
+                return Err(
+                    "native-only continuation lacks retained thread; no client kickoff".into(),
+                );
+            }
             params["ephemeral"] = json!(false);
             server.request("thread/start", params)?
         };
@@ -128,7 +184,10 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
         server.thread_id = Some(thread_id.clone());
         manifest["thread_id"] = json!(thread_id);
         lifecycle::save_json(&run.join("manifest.json"), manifest)?;
-        if !goal_engaged && manifest["phase_instructions"].as_str() != Some(phase.as_str()) {
+        if !continuation.native_only()
+            && !goal_engaged
+            && manifest["phase_instructions"].as_str() != Some(phase.as_str())
+        {
             server.request(
             "thread/inject_items",
             json!({"threadId":thread_id,"items":[{
@@ -160,14 +219,19 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
         };
         let mut between = goal_engaged.then(|| Instant::now() + CONTINUATION_GRACE);
         let mut status_read = None;
-        let mut idle_outcome = None;
+        let mut idle_outcome: Option<(String, Option<String>)> = None;
         let mut goal_read = None;
+        let mut metadata_deadline: Option<Instant> = None;
         if !turn_id.is_empty() {
             server.turn_id = Some(turn_id.clone());
             manifest["active_turn"] = json!(turn_id);
             lifecycle::save_json(&run.join("manifest.json"), manifest)?;
             endpoint.activate(&turn_id)?;
         }
+        endpoint
+            .goal_ready
+            .store(mutation_capability.is_ok(), Ordering::SeqCst);
+        endpoint.publish((!turn_id.is_empty()).then_some(turn_id.as_str()))?;
         crate::notice(format_args!(
             "pira_team active: {} (revision {}; repair={repair})",
             manifest["run_id"].as_str().unwrap_or("?"),
@@ -184,7 +248,45 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
             String,
             mpsc::Sender<Value>,
         )> = None;
+        // A bound native successor is independent evidence of work; an ordinary
+        // turn's completion cannot certify an unacknowledged goal operation.
+        let mut native_successor_observed = false;
+        let mut deferred_terminal: Option<(String, Option<String>)> = None;
+        let mut final_control_deadline: Option<Instant> = None;
         loop {
+            if turn_id.is_empty()
+                && (status_read.is_some() || goal_read.is_some())
+                && metadata_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Ok(("incomplete".into(), Some("native between-turn metadata acknowledgement deadline expired; no client kickoff; inspect native state and explicitly resume the same thread".into())));
+            }
+            if turn_id.is_empty()
+                && final_control_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err("native goal control/continuation acknowledgement unavailable at bounded settlement; outcome unknown; no client kickoff".into());
+            }
+            if let Some(pending) = pending_goal.as_mut() {
+                if pending.awaiting_reply() && Instant::now() >= pending.deadline {
+                    let outcome = pending.failure(if pending.sent() {
+                        "native goal mutation acknowledgement deadline expired; outcome unknown; no replay".into()
+                    } else { "native goal read deadline expired; no mutation sent".into() });
+                    let outcome = super::goal::retain(run, manifest, outcome);
+                    pending.notify(outcome);
+                    if !pending.sent() {
+                        pending_goal = None;
+                    }
+                }
+            }
+            if pending_goal.is_none()
+                && let Some(outcome) = deferred_terminal.take()
+            {
+                if outcome.0 != "completed" || outcome.1.is_some() {
+                    return Ok(outcome);
+                }
+                if !goal_engaged && manifest.get("goal_control_pending").is_none() {
+                    return Ok(outcome);
+                }
+            }
             if stopping.is_none() && crate::CANCELLED.load(Ordering::SeqCst) {
                 let status = "interrupted";
                 if turn_id.is_empty() {
@@ -216,14 +318,27 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             // recv_timeout only expires after replay and the ready
                             // queue are drained. Read native status at the threshold;
                             // silence alone never classifies permanent suppression.
-                            if let Some(outcome) = idle_outcome.take() {
+                            if pending_goal
+                                .as_ref()
+                                .is_none_or(|pending| !pending.awaiting_reply())
+                                && let Some(outcome) = idle_outcome.take()
+                            {
+                                if manifest.get("goal_control_pending").is_some()
+                                    && !native_successor_observed
+                                    && outcome.0 == "completed"
+                                {
+                                    return Ok(("incomplete".into(), Some("native mutation remains unknown without an observed successor; ordinary completion and idle do not certify goal work; no replay".into())));
+                                }
+                                // Receipt uncertainty does not invalidate a bound
+                                // successor's final handoff and confirmed idle.
                                 return Ok(outcome);
                             }
-                            if (between.is_some_and(|deadline| Instant::now() >= deadline)
-                                || (turn_id.is_empty()
-                                    && goal_engaged
-                                    && between.is_some()
-                                    && goal["status"] != "active"))
+                            // A sent control retained after reporting unknown no
+                            // longer blocks readiness; it still owns any late ACK.
+                            if pending_goal
+                                .as_ref()
+                                .is_none_or(|pending| !pending.awaiting_reply())
+                                && between.is_some_and(|deadline| Instant::now() >= deadline)
                                 && status_read.is_none()
                                 && goal_read.is_none()
                             {
@@ -231,6 +346,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                                     "thread/read",
                                     json!({"threadId":thread_id,"includeTurns":false}),
                                 )?);
+                                metadata_deadline = Some(Instant::now() + super::goal::RPC_TIMEOUT);
                             }
                             continue;
                         }
@@ -245,10 +361,19 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     }
                     return Ok(("failed".into(), Some(error)));
                 }
-                Event::TierWriteFailed(id, error) => {
+                Event::ControlWriteFailed(id, error) => {
                     // No more writes are safe, but the reader/watchdog still
                     // distinguish surviving work from a true backend/output fault.
                     server.writer.take();
+                    if let Some(pending) = pending_goal.take() {
+                        if pending.id == id {
+                            let outcome = pending.failure(format!("native goal delivery outcome unknown; stdin closed: {error}; do not blindly retry"));
+                            let outcome = super::goal::retain(run, manifest, outcome);
+                            pending.finish(outcome);
+                        } else {
+                            pending_goal = Some(pending);
+                        }
+                    }
                     if pending_tier.as_ref().is_some_and(|pending| pending.0 == id) {
                         let (_, _, _, reply) = pending_tier.take().unwrap();
                         let mut response = json!({"status":"unknown","publication":"unknown",
@@ -267,6 +392,36 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 }
                 Event::Control(request, reply) => {
                     let op = request["operation"].as_str().unwrap_or("");
+                    if op.starts_with("goal/") {
+                        let target_matches = if turn_id.is_empty() {
+                            request["turn_id"].is_null()
+                        } else {
+                            request["turn_id"] == turn_id
+                        };
+                        if !target_matches
+                            || request["control_generation"].as_u64()
+                                != Some(endpoint.generation.load(Ordering::SeqCst))
+                            || stopping.is_some()
+                            || pending_goal.is_some()
+                            || mutation_capability.is_err()
+                        {
+                            let _ = reply.send(json!({"status":"rejected","error":"stale/stopping goal target, goal control pending, or unsupported native goal API; no mutation sent"}));
+                        } else {
+                            match super::goal::Pending::start(
+                                &mut server,
+                                &request,
+                                reply.clone(),
+                                &thread_id,
+                                observation,
+                            ) {
+                                Ok(pending) => pending_goal = Some(pending),
+                                Err(error) => {
+                                    let _ = reply.send(json!({"status":"rejected","error":error}));
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if op == "tier" {
                         let update = crate::profile::service_tier::active_update(
                             &request,
@@ -333,12 +488,75 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                         (op.into(), task.into(), gate.into(), turn_id.clone(), reply),
                     );
                 }
-                Event::Protocol(value, _) => {
+                Event::Protocol(value, frame) => {
+                    server.received_end = frame.end;
                     if value.get("method").is_some() && value.get("id").is_some() {
                         server.send(json!({"id":value["id"],"error":{"code":-32601,"message":"unexpected request refused by coding-worker launcher"}}))?;
                         return Err("unexpected approval/tool request refused".into());
                     }
                     if let Some(id) = value["id"].as_u64() {
+                        if pending_goal
+                            .as_ref()
+                            .is_some_and(|pending| pending.id == id)
+                        {
+                            let mut pending = pending_goal.take().unwrap();
+                            let outcome = match pending.receive(
+                                &mut server,
+                                &value,
+                                &thread_id,
+                                &turn_id,
+                                endpoint.generation.load(Ordering::SeqCst),
+                                observation,
+                                stopping.is_some(),
+                                run,
+                                manifest,
+                            ) {
+                                Ok(None) => {
+                                    // A sent upsert provisionally permits a successor,
+                                    // but only observed native activity engages the run.
+                                    goal_engaged |= pending.observed_active();
+                                    // Earlier reads predate the mutation. They cannot
+                                    // settle a successor admitted before its ACK.
+                                    status_read = None;
+                                    goal_read = None;
+                                    idle_outcome = None;
+                                    metadata_deadline = None;
+                                    if turn_id.is_empty() {
+                                        between = Some(Instant::now() + CONTINUATION_GRACE);
+                                        final_control_deadline = Some(
+                                            Instant::now()
+                                                + CONTINUATION_GRACE
+                                                + super::goal::RPC_TIMEOUT,
+                                        );
+                                    }
+                                    pending_goal = Some(pending);
+                                    continue;
+                                }
+                                Ok(Some(outcome)) => outcome,
+                                Err(error) => pending.failure(error),
+                            };
+                            final_control_deadline = None;
+                            let mut outcome = super::goal::retain(run, manifest, outcome);
+                            if outcome.get("goal").is_some() {
+                                goal = manifest["native_goal"].clone();
+                                if goal["status"] == "active" {
+                                    goal_engaged = true;
+                                }
+                                goal_read = None;
+                                status_read = None;
+                                idle_outcome = None;
+                            }
+                            if let Err(error) = writeln!(
+                                controls,
+                                "{}",
+                                json!({"request_id":id,"operation":"goal","response":outcome})
+                            ) {
+                                outcome["diagnostic_warning"] =
+                                    json!(format!("goal acknowledgement log failed: {error}"));
+                            }
+                            pending.finish(outcome);
+                            continue;
+                        }
                         if goal_read == Some(id) {
                             goal_read = None;
                             if value.get("error").is_some() {
@@ -369,7 +587,12 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                                 continue;
                             }
                             match value["result"]["thread"]["status"]["type"].as_str() {
-                                Some("active") => between = None,
+                                Some("active") => {
+                                    between = None;
+                                    // ACK uncertainty cannot impose a lifetime
+                                    // deadline on positively observed native work.
+                                    final_control_deadline = None;
+                                }
                                 Some("idle") if goal["status"] != "active" => {
                                     idle_outcome = stopped_goal(&goal, server.text.as_deref());
                                 }
@@ -437,6 +660,10 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     }
                     match value["method"].as_str() {
                         Some("thread/goal/updated") => {
+                            observation = observation
+                                .checked_add(1)
+                                .ok_or("goal observation sequence exhausted")?;
+                            manifest["goal_observation"] = json!(observation);
                             // Goal snapshots are thread state. A stopped update can
                             // precede turn/completed; never end the running turn here.
                             goal = goal_snapshot(p, &thread_id)?;
@@ -458,6 +685,10 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             lifecycle::save_json(&run.join("manifest.json"), manifest)?;
                         }
                         Some("thread/goal/cleared") => {
+                            observation = observation
+                                .checked_add(1)
+                                .ok_or("goal observation sequence exhausted")?;
+                            manifest["goal_observation"] = json!(observation);
                             goal_read = None;
                             status_read = None;
                             idle_outcome = None;
@@ -472,7 +703,13 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             if id == turn_id {
                                 continue;
                             }
-                            if !goal_engaged || !turn_id.is_empty() {
+                            if (!goal_engaged
+                                && manifest.get("goal_control_pending").is_none()
+                                && !pending_goal
+                                    .as_ref()
+                                    .is_some_and(super::goal::Pending::may_activate))
+                                || !turn_id.is_empty()
+                            {
                                 return Err(
                                     "unexpected native turn admission outside goal continuation"
                                         .into(),
@@ -480,6 +717,10 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             }
                             // Positive admission is observed before any text; no
                             // duration limit applies to this running turn.
+                            goal_engaged = true;
+                            native_successor_observed = true;
+                            deferred_terminal = None;
+                            final_control_deadline = None;
                             turn_id = id.to_owned();
                             between = None;
                             idle_outcome = None;
@@ -499,14 +740,21 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             let status = stopping.map(|s| s.0).unwrap_or(native).to_owned();
                             let error = (!p["turn"]["error"].is_null())
                                 .then(|| p["turn"]["error"].to_string());
-                            if status != "completed" || error.is_some() || !goal_engaged {
+                            if status != "completed" || error.is_some() {
                                 return Ok((status, error));
                             }
-                            // A terminal goal observed BEFORE this exact turn
-                            // ended cannot launch a subsequent native goal turn.
-                            if let Some(outcome) = stopped_goal(&goal, server.text.as_deref()) {
-                                return Ok(outcome);
+                            if pending_goal.is_some() {
+                                deferred_terminal = Some((status.clone(), error.clone()));
+                                final_control_deadline = Some(
+                                    Instant::now() + CONTINUATION_GRACE + super::goal::RPC_TIMEOUT,
+                                );
+                            } else if !goal_engaged
+                                && manifest.get("goal_control_pending").is_none()
+                            {
+                                return Ok((status, error));
                             }
+                            // Goal stop/clear ACKs do not retract an already-admitted
+                            // successor. Drain ordered events and query readiness below.
                             turn_id.clear();
                             // Empty target rejects late evidence/controls from the
                             // ended turn, while the endpoint still accepts interrupt.
@@ -514,13 +762,24 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             manifest["active_turn"] = Value::Null;
                             lifecycle::save_json(&run.join("manifest.json"), manifest)?;
                             endpoint.between_turns()?;
+                            metadata_deadline = Some(
+                                Instant::now() + CONTINUATION_GRACE + super::goal::RPC_TIMEOUT,
+                            );
                             crate::notice(format_args!("pira_team awaiting native continuation"));
                             between = Some(Instant::now() + CONTINUATION_GRACE);
-                            goal_read =
-                                Some(server.send_request(
+                            // Defer optional reads only while the caller still awaits
+                            // the control result. Once a sent request reports unknown,
+                            // bounded readiness must find already-admitted native work;
+                            // the pending request remains available for a late ACK.
+                            if pending_goal
+                                .as_ref()
+                                .is_none_or(|pending| !pending.awaiting_reply())
+                            {
+                                goal_read = Some(server.send_request(
                                     "thread/goal/get",
                                     json!({"threadId":thread_id}),
                                 )?);
+                            }
                         }
                         Some("thread/tokenUsage/updated") => server.observe(&value),
                         _ if !turn_id.is_empty() => server.observe(&value),
@@ -530,10 +789,36 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
             }
         }
     })();
+    endpoint.goal_ready.store(false, Ordering::SeqCst);
+    let _ = endpoint.publish(None);
+    if let Some(mut pending) = pending_goal.take() {
+        if !pending.sent() {
+            let receipt = pending.failure(
+                "goal mutation not sent: owner settled/stopping before state read completed".into(),
+            );
+            let receipt = super::goal::retain(run, manifest, receipt);
+            pending.finish(receipt);
+        } else {
+            let receipt = finish_goal_control(
+                &mut server,
+                &mut pending,
+                run,
+                manifest,
+                endpoint.generation.load(Ordering::SeqCst),
+                observation,
+            );
+            pending.finish(receipt);
+        }
+    }
     drop(endpoint);
     // Quiesce the transport before harvesting failure evidence: a startup
     // interruption can race notifications already emitted before the start ACK.
     server.shutdown();
+    // A late native ACK may have reached the durable event log during shutdown.
+    // Reconcile it, including a partial-writer failure, without resending anything.
+    if manifest.get("goal_control_pending").is_some() {
+        super::goal::recover(run, manifest)?;
+    }
     let (status, mut error) = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -589,27 +874,7 @@ fn restore_resume_context(run: &Path, manifest: &mut Value) -> Result<(), String
 }
 
 fn goal_snapshot(result: &Value, thread: &str) -> Result<Value, String> {
-    if !result.is_object() {
-        return Err("missing native Goal snapshot result".into());
-    }
-    let goal = result
-        .get("goal")
-        .ok_or("missing required native Goal snapshot.goal field")?;
-    if !goal.is_null()
-        && (goal["threadId"] != thread
-            || ![
-                "active",
-                "complete",
-                "paused",
-                "blocked",
-                "usageLimited",
-                "budgetLimited",
-            ]
-            .contains(&goal["status"].as_str().unwrap_or("")))
-    {
-        return Err("unsupported native Goal snapshot identity/status".into());
-    }
-    Ok(goal.clone())
+    crate::harness::codex::goal::snapshot(result, thread)
 }
 
 fn stopped_goal(goal: &Value, candidate: Option<&str>) -> Option<(String, Option<String>)> {
@@ -632,4 +897,178 @@ fn stopped_goal(goal: &Value, candidate: Option<&str>) -> Option<(String, Option
             )),
         )),
     }
+}
+
+/// Read/mutate an unloaded retained thread; never resume or start a model turn.
+pub(crate) fn settled_goal(
+    options: &Options,
+    run: &Path,
+    dir: &Path,
+    manifest: &mut Value,
+    action: &lifecycle::goal::Action,
+    operation: lifecycle::goal::ColdOperation,
+    node: Option<&Path>,
+) -> Result<Value, String> {
+    super::prepare_processes(dir)?;
+    let launcher = crate::native::current()?;
+    lifecycle::save_json(
+        &run.join("goal-metadata.json"),
+        &json!({
+        "revision":manifest["revision"],"logs":dir,"processes_prepared":true,"launcher_pid":launcher.pid,
+        "launcher_birth":launcher.birth}),
+    )?;
+    let outcome = (|| -> Result<Value, String> {
+        let (sender, events) = mpsc::sync_channel(64);
+        let (_controls, control_events) = mpsc::sync_channel(1);
+        let gate = crate::subteam::AttemptGate::new(run, manifest)?;
+        let mut server = Server::metadata(
+            options,
+            run,
+            dir,
+            &dir.join("unused-handoff.md"),
+            node,
+            gate,
+            (sender, events),
+            control_events,
+        )?;
+        crate::harness::codex::goal_mutation_capability(dir).map_err(|e| {
+            format!("unsupported native goal control: {e}; no mutation sent; update Codex/Team")
+        })?;
+        let deadline = Instant::now() + super::goal::RPC_TIMEOUT;
+        server.request_until("initialize", json!({"clientInfo":{"name":"pira_team","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), Some(deadline))?;
+        server.send(json!({"method":"initialized"}))?;
+        let thread = manifest["thread_id"]
+            .as_str()
+            .ok_or("missing native thread")?
+            .to_owned();
+        let before = fresh_goal(&mut server, &thread, Some(deadline))?;
+        if let Err(error) = crate::harness::codex::goal::request(action, &before, &thread) {
+            // This branch follows authenticated owner selection and a validated
+            // native snapshot, but precedes every mutation/delivery ledger write.
+            return Ok(
+                json!({"status":"rejected", "operation":"goal", "action":action.name(),
+                "effect_sent":false, "error":error, "goal":before,
+                "run_id":manifest["run_id"], "revision":manifest["revision"]}),
+            );
+        }
+        match operation {
+            lifecycle::goal::ColdOperation::Inspect => Ok(json!({"goal":before})),
+            lifecycle::goal::ColdOperation::Mutate => {
+                let receipt = super::goal::apply(
+                    &mut server,
+                    action,
+                    &before,
+                    &thread,
+                    run,
+                    manifest,
+                    deadline,
+                )?;
+                let receipt = super::goal::retain(run, manifest, receipt);
+                server.shutdown();
+                if manifest.get("goal_control_pending").is_some() {
+                    super::goal::recover(run, manifest)?;
+                    return Ok(manifest["goal_control_receipt"].clone());
+                }
+                Ok(receipt)
+            }
+        }
+    })();
+    // Drop/shutdown has completed even on preflight/RPC failure. Do not retire
+    // unknown deliveries, nor admit another operation, while any scope survives.
+    super::settle_metadata(run, &manifest["revision"])?;
+    if manifest.get("goal_control_pending").is_some() {
+        super::goal::recover(run, manifest)?;
+        return Ok(manifest["goal_control_receipt"].clone());
+    }
+    outcome
+}
+
+fn fresh_goal(
+    server: &mut Server,
+    thread: &str,
+    deadline: Option<Instant>,
+) -> Result<Value, String> {
+    let start = server.received_end;
+    let result = server.request_until("thread/goal/get", json!({"threadId":thread}), deadline)?;
+    let goal = goal_snapshot(&result, thread)?;
+    let mut pending = server.pending.clone();
+    while let Some(Event::Protocol(event, frame)) =
+        logged_event(&mut server.event_log, &mut pending)?
+    {
+        if frame.start >= start
+            && event["params"]["threadId"] == thread
+            && matches!(
+                event["method"].as_str(),
+                Some("thread/goal/updated" | "thread/goal/cleared")
+            )
+        {
+            let observed = if event["method"] == "thread/goal/cleared" {
+                Value::Null
+            } else {
+                goal_snapshot(&event["params"], thread)?
+            };
+            // The native ACK may precede its own confirming notification. A
+            // matching read is current evidence, not a stale pre-mutation view.
+            if observed != goal {
+                return Err("native goal changed during state read; stale snapshot discarded; no admission/mutation from this read".into());
+            }
+        }
+    }
+    Ok(goal)
+}
+
+fn finish_goal_control(
+    server: &mut Server,
+    pending: &mut super::goal::Pending,
+    run: &Path,
+    manifest: &mut Value,
+    generation: u64,
+    observation: u64,
+) -> Value {
+    loop {
+        let event = match server.events.try_recv() {
+            Ok(event) => Some(event),
+            Err(_) if Instant::now() < pending.deadline => server
+                .events
+                .recv_timeout(
+                    pending
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100)),
+                )
+                .ok(),
+            Err(_) => None,
+        };
+        match event {
+            Some(Event::Protocol(value, _)) if value["id"].as_u64() == Some(pending.id) => {
+                let receipt = match pending.receive(
+                    server,
+                    &value,
+                    manifest["thread_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned()
+                        .as_str(),
+                    "",
+                    generation,
+                    observation,
+                    true,
+                    run,
+                    manifest,
+                ) {
+                    Ok(Some(receipt)) => receipt,
+                    Ok(None) => {
+                        pending.failure("goal mutation not sent during final control drain".into())
+                    }
+                    Err(error) => pending.failure(error),
+                };
+                return super::goal::retain(run, manifest, receipt);
+            }
+            Some(Event::Closed(_)) => break,
+            _ if Instant::now() >= pending.deadline => break,
+            _ => {}
+        }
+    }
+    let receipt = pending.failure("sent native goal acknowledgement unavailable at bounded owner settlement; outcome unknown; do not replay".into());
+    super::goal::retain(run, manifest, receipt)
 }

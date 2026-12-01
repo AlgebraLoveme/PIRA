@@ -54,7 +54,7 @@ class WorkerDefaultsTests(unittest.TestCase):
         self.assertEqual(report["path"], str(self.store / "worker_defaults.json"))
         self.assertEqual(report["overrides"], {})
         self.assertEqual(report["bundled"]["mappings"]["gpt-6-astra"],
-                         {"model": "gpt-6.1-sol", "effort": "high"})
+                         {"model": "gpt-6.2-sol", "effort": "high"})
         self.assertFalse(self.store.exists())
         self.set_profile("main", "worker", "low")
         other = self.root / "other-store"
@@ -77,7 +77,7 @@ class WorkerDefaultsTests(unittest.TestCase):
         self.assertEqual(self.config("reset", "--main", "not-present")["overrides"], report["overrides"])
         self.config("reset", "--main", "GPT-6-ASTRA")
         self.assertEqual(self.profile(self.launch()),
-                         ("gpt-6.1-sol", "high", {"model": "mapping", "effort": "mapping"}))
+                         ("gpt-6.2-sol", "high", {"model": "mapping", "effort": "mapping"}))
 
     def test_launch_config_and_per_field_explicit_precedence(self) -> None:
         self.set_profile("gpt-6-astra", "configured-worker", "low")

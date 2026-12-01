@@ -72,6 +72,46 @@ EXIT STATUS
   0  Report delivered, including needs_decision/incomplete. Inspect status/handoff.
   1  Invalid arguments or operation failure; inspect stderr and retained diagnostics.
 
+# goal
+pira_team goal — explicitly control a retained native Codex goal
+
+USAGE
+  pira_team goal RUN set OBJECTIVE [--store DIR]
+  pira_team goal RUN edit OBJECTIVE [--store DIR]
+  pira_team goal RUN pause [--store DIR]
+  pira_team goal RUN resume [--store DIR]
+  pira_team goal RUN clear [--store DIR]
+
+RUN is a retained handle or @bookmark, including an authenticated remote route.
+Quote OBJECTIVE as one argument. Use -- before a dash-prefixed objective and
+place --store DIR before --, for example: goal RUN set --store DIR -- '--help'.
+Use the original store and current matching caller permissions. These actions
+change only the native goal, not the assignment, gate, profile, or conversation.
+On a settled run, set requires no goal and edit requires an existing goal. On a
+live run, both submit the objective through the native operation, which can create
+or update a goal. Report Codex’s resulting status and accounting; no atomic
+existence check is available live. Pause/resume leave the objective and budget
+unchanged. Clear removes only the goal; it does not delete or interrupt the run.
+Pause and clear stop future automatic goal turns; an admitted turn may finish.
+
+Live controls go through the existing owner. Settled set/resume that start work
+retain exclusive supervised ownership and native continuation, with no extra
+turn/start. Non-starting actions, including supported stopped-child changes, use
+no model turn and do not replace a settled handoff.
+Ordinary Team resume is unchanged and does not implicitly reactivate a goal.
+Unsupported native APIs/backends fail explicitly before mutation. Remote controls
+require explicit goal capability negotiation and signed owner/attempt binding;
+uncertain delivery retains the same operation and never creates a new replay.
+
+EXAMPLES
+  pira_team goal RUN_ID set 'Finish the assigned validation'
+  pira_team goal @review pause
+  pira_team goal RUN_ID resume --store /path/to/original/store
+
+EXIT STATUS
+  0  Native operation acknowledged; inspect the structured result.
+  1  Invalid arguments, unsupported capability/backend, or failed/unknown operation.
+
 # resume
 pira_team resume — continue a retained conversation
 
@@ -415,7 +455,7 @@ authentication, and launches no worker. Backend-specific effort restrictions are
 validated on set. Invalid config fails visibly without overwriting it; use explicit
 reset --all recovery or restore the file. Fully explicit run profiles do not read defaults.
 
-For new runs, gpt-6-astra maps to gpt-6.1-sol/high. Recognized gpt-6.1-sol,
+For new runs, gpt-6-astra and gpt-6.2-astra map to gpt-6.2-sol/high. Recognized gpt-6.1-sol,
 gpt-6-sol, gpt-6-luna, gpt-5.6-sol, and all claude-* callers inherit model/effort. Unknown or missing
 caller model identity falls back to gpt-6.1-sol/high. Exact config overrides take
 precedence over bundled defaults. Explicit run --model and --effort independently
