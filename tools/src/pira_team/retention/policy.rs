@@ -10,6 +10,7 @@ pub(super) const DEFAULT_TARGET_GB: u64 = 50;
 const MAX_AGE_DAYS: u64 = 36_500;
 const MAX_TARGET_GB: u64 = 1_000_000;
 const FILE_NAME: &str = "retention_policy.json";
+const SOURCE_FILE: &str = ".remote-retention-source.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Policy {
@@ -81,8 +82,54 @@ fn overrides(root: &Path) -> Result<Value, String> {
     })
 }
 
+fn source_path(value: &Value) -> Result<&Path, String> {
+    value
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "expected absolute default Team store path".into())
+}
+
+fn source(root: &Path) -> Result<Option<PathBuf>, String> {
+    let value = managed::load_config(root, SOURCE_FILE, "retention source", |value| {
+        source_path(value).map(|_| ())
+    })?;
+    if value == json!({}) {
+        return Ok(None);
+    }
+    Ok(Some(source_path(&value)?.to_owned()))
+}
+
+/// Called under the server's setup lock, only for its generated runs store.
+pub(crate) fn bind_remote_default(root: &Path, default_store: &Path) -> Result<(), String> {
+    let root = managed::create_root(root)?;
+    if source(&root)?.is_none() {
+        let value = json!(
+            default_store
+                .to_str()
+                .ok_or("default Team store requires UTF-8")?
+        );
+        source_path(&value)?;
+        managed::persist_config(&root, SOURCE_FILE, "retention source", &value)?;
+    }
+    Ok(())
+}
+
+fn inherited(root: &Path) -> Result<Policy, String> {
+    match source(root)? {
+        // One hop to the default store's saved settings. Never follow another source record.
+        Some(source) => Policy::parse(&overrides(&source)?),
+        None => Ok(Policy::default()),
+    }
+}
+
 pub(super) fn load(root: &Path) -> Result<Policy, String> {
-    Policy::parse(&overrides(root)?)
+    let settings = overrides(root)?;
+    if settings == json!({}) {
+        inherited(root)
+    } else {
+        Policy::parse(&settings)
+    }
 }
 
 fn set(root: &Path, age: Option<u64>, target: Option<u64>) -> Result<Policy, String> {
@@ -106,12 +153,13 @@ fn reset(root: &Path) -> Result<Policy, String> {
     let _lock = managed::lock_config(&root, "retention_policy.lock", "retention policy")?;
     match std::fs::symlink_metadata(root.join(FILE_NAME)) {
         Ok(metadata) => managed::inspect_managed_file(&metadata, "retention policy")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Policy::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return inherited(&root),
         Err(error) => return Err(format!("inspect retention policy: {error}")),
     }
     // Explicit reset can recover malformed contents, never a symlink/unsafe file.
+    let policy = inherited(&root)?;
     managed::persist_config(&root, FILE_NAME, "retention policy", &json!({}))?;
-    Ok(Policy::default())
+    Ok(policy)
 }
 
 fn number(value: Option<String>, maximum: u64, name: &str) -> Result<Option<u64>, String> {

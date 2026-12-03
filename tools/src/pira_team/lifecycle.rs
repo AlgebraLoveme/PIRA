@@ -237,13 +237,14 @@ pub(super) fn launch_at(mut options: Options, run: PathBuf) -> Result<(), String
 }
 
 pub fn existing(args: &[String]) -> Result<(), String> {
-    existing_inner(args, None, None).map(|_| ())
+    existing_inner(args, None, None, None).map(|_| ())
 }
 
 fn existing_inner(
     args: &[String],
     goal_action: Option<&goal::Action>,
     goal_target: Option<&Value>,
+    publish_goal: Option<&goal::ReceiptPublisher<'_>>,
 ) -> Result<Option<Value>, String> {
     let op = args[0].as_str();
     let mut root = None;
@@ -594,7 +595,15 @@ fn existing_inner(
         + 1;
     manifest["revision"] = json!(next);
     let outcome = if let Some(action) = goal_action {
-        goal::continue_goal(&mut options, &run, &mut manifest, &_owner, action).map(Some)
+        goal::continue_goal(
+            &mut options,
+            &run,
+            &mut manifest,
+            &_owner,
+            action,
+            publish_goal,
+        )
+        .map(Some)
     } else {
         admitted_revision(&mut options, &run, &mut manifest, &_owner).map(|_| None)
     };
@@ -1422,13 +1431,23 @@ mod tests {
         let root = dir.0.canonicalize().unwrap();
         let child = root.join("child");
         private_dir(&child).unwrap();
-        assert_eq!(decision_workspace(&child).unwrap(), child);
+        // Before installing our nested marker, respect any Git workspace
+        // containing the host's temporary directory.
+        let unmarked_scope = root
+            .ancestors()
+            .skip(1)
+            .find(|path| path.join(".git").exists())
+            .unwrap_or(&child);
         assert_eq!(
-            retained_dec_workspace(&json!({"dec_workspace":child})).unwrap(),
-            Some(child.clone())
+            decision_workspace_for(&child, None).unwrap().as_path(),
+            unmarked_scope
+        );
+        assert_eq!(
+            retained_dec_workspace(&json!({"dec_workspace":unmarked_scope})).unwrap(),
+            Some(unmarked_scope.to_owned())
         );
         private_dir(&root.join(".git")).unwrap();
-        assert_eq!(decision_workspace(&child).unwrap(), root);
+        assert_eq!(decision_workspace_for(&child, None).unwrap(), root);
         assert_eq!(
             retained_dec_workspace(&json!({"dec_workspace":root})).unwrap(),
             Some(root)
@@ -1464,7 +1483,7 @@ mod tests {
         let other = root.join("other");
         private_dir(&original).unwrap();
         private_dir(&other).unwrap();
-        let manifest = json!({"dec_workspace":decision_workspace(&original).unwrap()});
+        let manifest = json!({"dec_workspace":original});
         fs::remove_dir(&original).unwrap();
         std::os::unix::fs::symlink(&other, &original).unwrap();
         assert!(retained_dec_workspace(&manifest).is_err());

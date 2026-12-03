@@ -1,5 +1,6 @@
 //! Canonical goal command parsing and retained-run selection.
 use super::*;
+use std::cell::RefCell;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
@@ -14,11 +15,61 @@ pub(crate) enum Action {
 #[derive(Clone, Copy)]
 pub(crate) enum Continuation<'a> {
     Ordinary,
-    Goal(&'a Action),
+    Goal(&'a GoalContinuation<'a>),
 }
 impl Continuation<'_> {
     pub(crate) fn native_only(self) -> bool {
         matches!(self, Self::Goal(_))
+    }
+}
+
+pub(crate) type ReceiptPublisher<'a> = dyn Fn(&Value) + 'a;
+
+/// Receipt for this invocation only; the manifest's last receipt is shared with live controls.
+pub(crate) struct GoalContinuation<'a> {
+    pub action: &'a Action,
+    receipt: RefCell<Option<Value>>,
+    publish: Option<&'a ReceiptPublisher<'a>>,
+}
+
+impl GoalContinuation<'_> {
+    pub(crate) fn acknowledge(&self, receipt: Value) {
+        if receipt["status"] == "accepted"
+            && let Some(publish) = self.publish
+        {
+            publish(&receipt);
+        }
+        self.receipt.replace(Some(receipt));
+    }
+
+    pub(crate) fn observe(&self, goal: &Value) {
+        if let Some(receipt) = self.receipt.borrow_mut().as_mut()
+            && receipt["goal"] != *goal
+        {
+            receipt["observed_goal"] = goal.clone();
+        }
+    }
+
+    /// Shutdown recovery can refine an unknown ACK only for this exact RPC.
+    pub(crate) fn recover(&self, recovered: &Value) {
+        let exact = self.receipt.borrow().as_ref().is_some_and(|receipt| {
+            receipt["status"] == "unknown"
+                && receipt["request_id"].is_u64()
+                && recovered["recovered"] == true
+                && [
+                    "action",
+                    "run_id",
+                    "revision",
+                    "request_id",
+                    "logs",
+                    "events_offset",
+                ]
+                .into_iter()
+                .all(|key| receipt[key] == recovered[key])
+        });
+        if exact {
+            self.acknowledge(recovered.clone());
+        }
     }
 }
 
@@ -87,15 +138,23 @@ fn parse(args: &[String]) -> Result<(String, Action, PathBuf), String> {
 
 /// Apply a canonical goal command and return its native acknowledgement without printing.
 pub(crate) fn goal_result(args: &[String]) -> Result<Value, String> {
-    goal_result_using(args, None)
+    goal_result_using(args, None, None)
 }
 
 /// Apply a signed retained target without crossing a revision/endpoint/turn epoch.
-pub(crate) fn goal_result_bound(args: &[String], expected: &Value) -> Result<Value, String> {
-    goal_result_using(args, Some(expected))
+pub(crate) fn goal_result_bound(
+    args: &[String],
+    expected: &Value,
+    publish: &ReceiptPublisher<'_>,
+) -> Result<Value, String> {
+    goal_result_using(args, Some(expected), Some(publish))
 }
 
-fn goal_result_using(args: &[String], expected: Option<&Value>) -> Result<Value, String> {
+fn goal_result_using(
+    args: &[String],
+    expected: Option<&Value>,
+    publish: Option<&ReceiptPublisher<'_>>,
+) -> Result<Value, String> {
     let (handle, action, root) = parse(args)?;
     crate::subteam::authorize(args)?;
     let session = profile::caller_session()?;
@@ -138,6 +197,7 @@ fn goal_result_using(args: &[String], expected: Option<&Value>) -> Result<Value,
         ],
         Some(&action),
         expected,
+        publish,
     )?
     .ok_or_else(|| "missing goal outcome".into())
 }
@@ -239,17 +299,23 @@ pub(super) fn continue_goal(
     manifest: &mut Value,
     owner: &Owner,
     action: &Action,
+    publish: Option<&ReceiptPublisher<'_>>,
 ) -> Result<Value, String> {
     let mut admission = crate::subteam::admit_goal(run, manifest, owner)?;
+    let goal = GoalContinuation {
+        action,
+        receipt: RefCell::new(None),
+        publish,
+    };
     let execution = revision(
         options,
         run,
         manifest,
         &mut admission,
-        Continuation::Goal(action),
+        Continuation::Goal(&goal),
     );
     let cleanup = admission.undo_unpublished();
-    let mut receipt = match manifest.get("goal_control_receipt").cloned() {
+    let mut receipt = match goal.receipt.into_inner() {
         Some(receipt) => receipt,
         None => {
             let error = execution
@@ -261,15 +327,12 @@ pub(super) fn continue_goal(
             };
         }
     };
-    receipt["run_id"] = manifest["run_id"].clone();
     match read_json(&run.join("manifest.json")) {
-        Ok(retained) => {
-            receipt["revision"] = retained["revision"].clone();
-            receipt["continuation_status"] = if retained["revision"] == manifest["revision"] {
-                retained["status"].clone()
-            } else {
-                json!("not_started")
-            };
+        Ok(retained) if retained["revision"] == receipt["revision"] => {
+            receipt["continuation_status"] = retained["status"].clone();
+        }
+        Ok(_) => {
+            receipt["continuation_status"] = json!("not_started");
         }
         Err(error) => {
             receipt["continuation_status"] = json!("unknown");

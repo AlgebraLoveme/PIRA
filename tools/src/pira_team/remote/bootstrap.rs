@@ -373,8 +373,18 @@ fn setup(request: Value) -> Result<Value, String> {
             &json!({"issuer":issuer,"public":public,"exe":exe,"endpoint_id":id}),
         )?;
     }
-    let store = request["store"]
-        .as_str()
+    let store = setup_store(&dir, request["store"].as_str(), || {
+        storage::configured_root("PIRA_TEAM_DIR", "team")
+    })?;
+    Ok(json!({"endpoint_id":id,"exe":exe,"user":user,"backend":backend,"store":store}))
+}
+
+fn setup_store(
+    dir: &Path,
+    selected: Option<&str>,
+    default_store: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let store = selected
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("runs"));
     absolute(store.to_str().ok_or("remote store requires UTF-8")?)?;
@@ -384,7 +394,10 @@ fn setup(request: Value) -> Result<Value, String> {
     } else {
         store.parent().ok_or("missing store parent")?
     })?;
-    Ok(json!({"endpoint_id":id,"exe":exe,"user":user,"backend":backend,"store":store}))
+    if selected.is_none() {
+        crate::retention::policy::bind_remote_default(&store, &default_store()?)?;
+    }
+    Ok(store)
 }
 pub(super) fn serve_setup() -> Result<(), String> {
     let result = match input().and_then(setup) {
@@ -399,6 +412,49 @@ pub(super) fn serve_setup() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_the_generated_store_is_provisioned_for_retention() {
+        let root = crate::tests::temp_path("remote-retention");
+        crate::private_dir(&root).unwrap();
+        let endpoint = root.join("endpoint");
+        directory(&endpoint).unwrap();
+        let runs = endpoint.join("runs");
+
+        // Even a path with the generated layout isn't evidence of automatic selection.
+        let explicit = setup_store(&endpoint, runs.to_str(), || panic!("explicit store")).unwrap();
+        assert_eq!(explicit, runs);
+        assert!(!runs.exists());
+
+        let default = root.join("default");
+        for _ in 0..2 {
+            assert_eq!(
+                setup_store(&endpoint, None, || Ok(default.clone())).unwrap(),
+                runs
+            );
+            assert!(runs.is_dir());
+            assert!(!default.exists());
+        }
+        crate::private_dir(&default).unwrap();
+        fs::write(
+            default.join("retention_policy.json"),
+            br#"{"max_age_days":365,"target_gb":500}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::retention::background(&[
+                "__cleanup".into(),
+                "--store".into(),
+                runs.to_str().unwrap().into(),
+            ]),
+            0
+        );
+        let report = read(&runs.join(".cleanup-report.json")).unwrap();
+        assert_eq!(report["effective_policy"]["max_age_days"], 365);
+        assert_eq!(report["effective_policy"]["target_gb"], 500);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn managed_codex_is_found_without_shell_activation_and_selection_beats_path() {
         let root = std::env::temp_dir()

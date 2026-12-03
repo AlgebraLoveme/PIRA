@@ -46,9 +46,10 @@ Live controls use the existing owner; settled set/resume retain exclusive superv
 native continuation with no extra turn/start. Non-starting actions do not generate
 work or replace a settled handoff, including supported stopped-child changes.
 Native schema support, matching current policy,
-and signed remote goal capability/owner/attempt checks are required. Remote unknown
-delivery retains the same signed operation: repeat its exact goal command to
-reconcile; never replace it with a new mutation. See help goal for focused usage.
+and signed remote goal capability/owner/attempt checks are required for submission.
+Team checks an unresolved remote goal's receipt before any new mutation. An exact
+retry with matching execution context can resend only the retained request and
+only when the remote endpoint confirms absence. See help goal for focused usage.
 
 Workers always receive main guidance including ctx/nav/dec.
 Select only optional guidance directly required by the assigned task; never blanket-inject all policies. Keep applicable quality requirements intact.

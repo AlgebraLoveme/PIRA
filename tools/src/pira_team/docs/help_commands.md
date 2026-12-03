@@ -99,9 +99,13 @@ retain exclusive supervised ownership and native continuation, with no extra
 turn/start. Non-starting actions, including supported stopped-child changes, use
 no model turn and do not replace a settled handoff.
 Ordinary Team resume is unchanged and does not implicitly reactivate a goal.
-Unsupported native APIs/backends fail explicitly before mutation. Remote controls
-require explicit goal capability negotiation and signed owner/attempt binding;
-uncertain delivery retains the same operation and never creates a new replay.
+Unsupported native APIs/backends fail explicitly before mutation. Remote goal
+submission requires capability negotiation and signed owner/attempt binding.
+If a prior remote goal is unresolved, Team checks its receipt first and reports
+it as a prior request. It does not submit a different goal in that call. Inspect
+the receipt before issuing a new goal. If the remote endpoint confirms the prior
+request was never accepted, only its exact command and signed execution context
+can retry the retained request.
 
 EXAMPLES
   pira_team goal RUN_ID set 'Finish the assigned validation'
@@ -109,8 +113,9 @@ EXAMPLES
   pira_team goal RUN_ID resume --store /path/to/original/store
 
 EXIT STATUS
-  0  Native operation acknowledged; inspect the structured result.
-  1  Invalid arguments, unsupported capability/backend, or failed/unknown operation.
+  0  Requested native goal acknowledged, including an accepted matching prior goal.
+  1  Invalid arguments, unsupported capability/backend, failed/unknown operation,
+     or a different prior goal was reconciled without submitting the requested goal.
 
 # resume
 pira_team resume — continue a retained conversation
@@ -481,10 +486,16 @@ USAGE
 
 DAYS is an integer in 1..36500, each day exactly 24 hours. GB is an integer in
 1..1000000, each GB exactly 1,000,000,000 bytes (not GiB). Bundled defaults are
-30 days and a 50 GB soft target. Set requires at least one threshold and preserves
-the other. Reset restores both bundled defaults, including recovery from malformed
-contents of a safe regular config file. Store in retention_policy.json is managed
-by this CLI; no hand-editing is required. Options take separate values, once each.
+30 days and a 50 GB soft target. Set requires at least one threshold and saves
+both, preserving the other effective threshold. Reset clears the store override,
+including recovery from malformed contents of a safe regular config file.
+Options take separate values, once each. No hand-editing is required.
+
+When remote setup chooses its own runs store, that store inherits the server's
+default Team store policy unless it has a saved override. Changes to that default
+apply to subsequent cleanups; reset returns the runs store to inheritance.
+Explicit custom stores remain independent. Older automatic stores start inheriting
+the next time they are bootstrapped without a custom store, unless overridden.
 
 All actions print JSON with path, bundled policy, and effective policy, including
 millisecond/byte conversions. Show is read-only and does not create a store.
@@ -492,8 +503,9 @@ Changes are locked and atomic, require no backend/session, and NEVER trigger cle
 Automatic cleanup and explicit cleanup (including --dry-run) snapshot the same saved
 policy at startup; changes apply to subsequent cleanups, not an in-progress plan.
 Cleanup text/JSON and automatic reports expose effective thresholds. Invalid config
-blocks all cleanup before mutation; use reset to restore defaults. Pending retirement
-journals retain their existing recovery semantics. See help cleanup for safety rules.
+blocks all cleanup before mutation; reset malformed settings at their source.
+Pending retirement journals retain their existing recovery semantics. See help
+cleanup for safety rules.
 
 # resolve
 pira_team resolve — recover an ordinary handle from a remote request ID

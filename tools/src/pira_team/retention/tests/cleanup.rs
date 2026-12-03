@@ -150,6 +150,125 @@ fn malformed_policy_blocks_manual_and_background_cleanup_before_any_mutation() {
 }
 
 #[test]
+fn automatic_store_tracks_default_changes_in_preview_and_background_cleanup() {
+    let server = Store::new();
+    let automatic = Store::new();
+    let custom = Store::new();
+    let run = automatic.run("old", Some(now_ms().unwrap() - 90 * policy::DAY_MS));
+    policy::bind_remote_default(&automatic.0, &server.0).unwrap();
+    assert_eq!(
+        policy::load(&automatic.0).unwrap(),
+        policy::Policy::default()
+    );
+
+    let cleaner = [
+        "__cleanup".into(),
+        "--store".into(),
+        automatic.0.to_str().unwrap().into(),
+    ];
+    for (age, gb, selected) in [("365", "500", 0), ("60", "100", 1)] {
+        config(
+            &server.0,
+            &["set", "--max-age-days", age, "--target-gb", gb],
+        )
+        .unwrap();
+        let effective = policy::load(&automatic.0).unwrap().value();
+        assert_eq!(effective["max_age_days"], age.parse::<u64>().unwrap());
+        assert_eq!(effective["target_gb"], gb.parse::<u64>().unwrap());
+        let preview = execute(&automatic.0, true).unwrap();
+        assert_eq!(preview["effective_policy"], effective);
+        assert_eq!(preview["summary"]["selected_units"], selected);
+        assert!(run.exists());
+
+        assert_eq!(background(&cleaner), 0);
+        let report = read(&automatic.0.join(".cleanup-report.json")).unwrap();
+        assert_eq!(report["effective_policy"], effective);
+        assert_eq!(report["execution_summary"]["deleted_units"], selected);
+        assert_eq!(run.exists(), selected == 0);
+    }
+    assert_eq!(policy::load(&custom.0).unwrap(), policy::Policy::default());
+    assert!(!automatic.0.join("retention_policy.json").exists());
+}
+
+#[test]
+fn automatic_store_preserves_explicit_policy_until_reset() {
+    let server = Store::new();
+    let automatic = Store::new();
+    config(
+        &automatic.0,
+        &["set", "--max-age-days", "180", "--target-gb", "250"],
+    )
+    .unwrap();
+    let saved = automatic.0.join("retention_policy.json");
+    let original = fs::read(&saved).unwrap();
+    policy::bind_remote_default(&automatic.0, &server.0).unwrap();
+    config(
+        &server.0,
+        &["set", "--max-age-days", "365", "--target-gb", "500"],
+    )
+    .unwrap();
+    let explicit = policy::load(&automatic.0).unwrap().value();
+    assert_eq!(explicit["max_age_days"], 180);
+    assert_eq!(explicit["target_gb"], 250);
+    assert_eq!(fs::read(&saved).unwrap(), original);
+
+    config(&automatic.0, &["reset"]).unwrap();
+    assert_eq!(
+        policy::load(&automatic.0).unwrap(),
+        policy::load(&server.0).unwrap()
+    );
+    config(&automatic.0, &["set", "--target-gb", "250"]).unwrap();
+    config(&server.0, &["set", "--max-age-days", "60"]).unwrap();
+    let explicit = policy::load(&automatic.0).unwrap().value();
+    assert_eq!(explicit["max_age_days"], 365);
+    assert_eq!(explicit["target_gb"], 250);
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_inheritance_blocks_cleanup_before_mutation() {
+    let server = Store::new();
+    let automatic = Store::new();
+    let run = automatic.run("old", Some(now_ms().unwrap() - 90 * policy::DAY_MS));
+    policy::bind_remote_default(&automatic.0, &server.0).unwrap();
+    let path = server.0.join("retention_policy.json");
+    let before = fingerprint(&automatic.0);
+    fs::write(&path, "{").unwrap();
+    assert!(
+        execute(&automatic.0, false)
+            .unwrap_err()
+            .contains("invalid retention policy")
+    );
+    assert_eq!(fingerprint(&automatic.0), before);
+
+    let target = server.0.join("other.json");
+    fs::write(&target, "{}").unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(
+        execute(&automatic.0, false)
+            .unwrap_err()
+            .contains("not symlinks")
+    );
+    assert_eq!(fingerprint(&automatic.0), before);
+    assert!(run.exists());
+
+    fs::remove_file(&path).unwrap();
+    fs::write(
+        automatic.0.join(".remote-retention-source.json"),
+        "\"relative\"",
+    )
+    .unwrap();
+    assert!(
+        execute(&automatic.0, false)
+            .unwrap_err()
+            .contains("expected absolute")
+    );
+    assert!(run.exists());
+    assert!(!automatic.0.join(".cleanup.lock").exists());
+}
+
+#[test]
 fn invalid_cli_thresholds_do_not_create_or_replace_configuration() {
     let store = Store::new();
     let absent = store.0.join("absent");

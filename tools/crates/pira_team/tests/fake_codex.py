@@ -458,7 +458,9 @@ while True:
                 }],
             }]
         if os.environ.get("TEAM_BAD_PERMISSION"):
-            result["sandbox"]["type"] = "dangerFullAccess"
+            result["sandbox"]["type"] = (
+                "readOnly" if result["sandbox"]["type"] == "dangerFullAccess" else "dangerFullAccess"
+            )
         state_path.write_text(json.dumps(state))
         if os.environ.get("TEAM_SUBTEAM_FIXTURE"):
             sessions = home / "sessions"

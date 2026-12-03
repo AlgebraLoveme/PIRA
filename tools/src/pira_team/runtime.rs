@@ -616,6 +616,10 @@ fn send_control(
 
 /// Public epoch only: never expose the native control capability to remote grants.
 pub(super) fn control_target(run: &Path) -> Result<Value, String> {
+    control_target_snapshot(run).map(|(target, _)| target)
+}
+
+pub(super) fn control_target_snapshot(run: &Path) -> Result<(Value, bool), String> {
     let manifest = lifecycle::read_json(&run.join("manifest.json"))?;
     let endpoint = match std::fs::symlink_metadata(run.join("control.json")) {
         Ok(_) => lifecycle::read_json(&run.join("control.json"))?,
@@ -627,7 +631,8 @@ pub(super) fn control_target(run: &Path) -> Result<Value, String> {
     if endpoint["control_generation"].is_u64() {
         target["control_generation"] = endpoint["control_generation"].clone();
     }
-    Ok(target)
+    let ready = endpoint["goal_control"] == true && endpoint["revision"] == manifest["revision"];
+    Ok((target, ready))
 }
 
 pub(super) fn require_control_target(run: &Path, expected: &Value) -> Result<(), String> {

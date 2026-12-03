@@ -128,6 +128,26 @@ class GoalControlTests(unittest.TestCase):
         self.assertEqual(interrupted.returncode, 0, interrupted.stderr)
         owner.communicate(timeout=8)
 
+    def test_cold_resume_receipt_survives_later_live_edit(self):
+        run = self.completed_goal()
+        self.goal(run, "pause")
+        self.f.env["TEAM_GOAL_HOLD_SUCCESSOR"] = "1"
+        owner = self.start_cli(run, "goal", run.name, "resume")
+        self.f.wait_stderr_notice(owner, "pira_team native continuation:")
+        edit = self.goal(run, "edit", "later live objective")
+        self.assertEqual(edit["action"], "edit")
+        self.assertIsNone(owner.poll(), "local cold goal command still owns the continuation")
+        self.assertEqual(self.manifest(run)["goal_control_receipt"]["action"], "edit")
+        self.assertEqual(self.f.access("interrupt", run.name).returncode, 0)
+        stdout, stderr = owner.communicate(timeout=10)
+        self.assertEqual(owner.returncode, 0, stderr)
+        resume = json.loads(stdout)
+        self.assertEqual(resume["action"], "resume")
+        self.assertEqual(resume["status"], "accepted")
+        self.assertEqual(resume["revision"], edit["revision"])
+        self.assertEqual(resume["goal"]["objective"], "new objective")
+        self.assertEqual(resume["continuation_status"], "interrupted")
+
     def test_live_stale_and_changed_policy_controls_do_not_send_mutations(self):
         owner, run, endpoint = self.f.start_control_fixture()
         address, port = endpoint["address"].rsplit(":", 1)

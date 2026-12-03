@@ -80,7 +80,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 restore_resume_context(run, manifest)?;
                 return Err("unsupported Codex Goal resume: thread/goal/get unavailable; no model work started".into());
             }
-            if let lifecycle::goal::Continuation::Goal(action) = continuation {
+            if let lifecycle::goal::Continuation::Goal(control) = continuation {
                 mutation_capability.as_ref().map_err(|e| {
                     format!("unsupported native goal control: {e}; no mutation sent")
                 })?;
@@ -90,7 +90,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 server.start_pending = Some(server.received_end);
                 let receipt = super::goal::apply(
                     &mut server,
-                    action,
+                    control.action,
                     &goal,
                     id,
                     run,
@@ -98,11 +98,15 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     Instant::now() + super::goal::RPC_TIMEOUT,
                 )?;
                 let receipt = super::goal::retain(run, manifest, receipt);
-                if receipt["status"] != "accepted" {
-                    return Err(receipt["error"]
+                let error = (receipt["status"] != "accepted").then(|| {
+                    receipt["error"]
                         .as_str()
                         .unwrap_or("native goal mutation not applied")
-                        .to_owned());
+                        .to_owned()
+                });
+                control.acknowledge(receipt);
+                if let Some(error) = error {
+                    return Err(error);
                 }
                 // Recheck the actual persisted goal after mutation, never infer a
                 // native kickoff from our request or fall back to ordinary work.
@@ -111,6 +115,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     id,
                     Some(Instant::now() + super::goal::RPC_TIMEOUT),
                 )?;
+                control.observe(&goal);
                 manifest["native_goal"] = goal.clone();
                 if manifest["goal_control_receipt"]["goal"] != goal {
                     manifest["goal_control_receipt"]["observed_goal"] = goal.clone();
@@ -818,6 +823,9 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
     // Reconcile it, including a partial-writer failure, without resending anything.
     if manifest.get("goal_control_pending").is_some() {
         super::goal::recover(run, manifest)?;
+        if let lifecycle::goal::Continuation::Goal(control) = continuation {
+            control.recover(&manifest["goal_control_receipt"]);
+        }
     }
     let (status, mut error) = match outcome {
         Ok(outcome) => outcome,

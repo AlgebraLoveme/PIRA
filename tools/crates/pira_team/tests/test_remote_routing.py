@@ -40,6 +40,9 @@ trace = Path(os.environ["TEAM_REMOTE_TRACE"])
 with trace.open("a", encoding="utf-8") as out:
     out.write(json.dumps({"argv":sys.argv[1:], "wire":wire}) + "\n")
 op = grant["op"]
+if op == "read" and grant["args"] == ["goal-target"] and os.environ.get("TEAM_ROUTING_GOAL_TARGET_ENOENT"):
+    print(json.dumps({"version":2, "ok":False, "error":"No such file or directory (os error 2)"}))
+    sys.exit(0)
 drop = os.environ.get("TEAM_ROUTING_DROP", "")
 marker = trace.with_name("drop-" + drop)
 if op == "submit" and os.environ.get("TEAM_ROUTING_BARRIER"):
@@ -73,7 +76,8 @@ else:
     value, ok = None, True
     if op == "read" and grant["args"] == ["capabilities"]:
         value = {"protocol":2, "scope":"root-main-host-pinned", "capabilities":[
-            "signed-delegation", "host-pinned-subteam", "durable-submit", "read", "resume", "steer", "interrupt"]}
+            "signed-delegation", "host-pinned-subteam", "durable-submit", "read", "resume", "steer", "interrupt",
+            "goal-control-v1", "goal-target-generation-v1"]}
     elif op == "read" and grant["args"][0] == "search":
         from datetime import datetime, timezone
         _, selector, pattern, limit, batch = grant["args"]
@@ -577,6 +581,30 @@ stdout = json.dumps(reply)
         self.assertEqual(self.success(result)["revision"], 2)
         self.assertEqual(result.stderr.count(banner), 1, result.stderr)
         self.assertEqual(len(self.submissions()), before)
+
+    def test_goal_identifies_original_target_observation_enoent_without_submission(self):
+        self.f.env["TEAM_ROUTING_MODE"] = "fake"
+        run = self.receipt(self.launch("goal diagnostic fixture"))["run_id"]
+        before = self.f.grants()
+        original = self.submissions()[-1]
+        path = self.route_path(run)
+        route = path.read_bytes()
+
+        self.f.env["TEAM_ROUTING_GOAL_TARGET_ENOENT"] = "1"
+        result = self.ordinary("goal", run, "resume")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("remote goal original target observation: No such file or directory (os error 2)",
+                      result.stderr)
+        grants = self.f.grants()[len(before):]
+        self.assertEqual([(g["op"], g["args"]) for g in grants],
+                         [("read", ["capabilities"]), ("read", ["goal-target"])])
+        for grant in grants:
+            for field in ("request_id", "issuer", "endpoint"):
+                self.assertEqual(grant[field], original[field])
+            self.assertIsNone(grant["context"])
+        self.assertEqual(path.read_bytes(), route)
+        self.assertFalse(path.with_name("pending-goal.json").exists())
 
     def test_local_bookmark_routes_read_resume_steer_and_interrupt(self):
         run = self.started("steerable", "--label", "remote λ")

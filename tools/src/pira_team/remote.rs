@@ -1776,8 +1776,14 @@ fn record_run(record: &Value, anchor: &Path) -> Result<PathBuf, String> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("invalid retained run ID")?)?;
-    canonical_path(&run, true)?;
-    existing(&run, true)?;
+    canonical_path(&run, true)
+        .and_then(|()| existing(&run, true))
+        .map_err(|error| {
+            format!(
+                "accepted request's retained run directory {}: {error}",
+                run.display()
+            )
+        })?;
     if run.join("manifest.json").exists() {
         let manifest = read(&run.join("manifest.json"))?;
         if manifest["creator_main_session_id"] != original["issuer"]
@@ -2145,15 +2151,86 @@ fn supervise_goal_using(
     dir: &Path,
     run: &Path,
     grant: &Value,
-    effect: impl FnOnce(&[String], &Value) -> Result<Value, String>,
+    effect: impl FnOnce(
+        &[String],
+        &Value,
+        &lifecycle::goal::ReceiptPublisher<'_>,
+    ) -> Result<Value, String>,
 ) -> Result<(), String> {
     let args = invocation(grant, Some(run))?;
+    let run_id = run
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("missing retained goal run ID")?;
+    let publication = RefCell::new(None);
+    let publish = |receipt: &Value| {
+        let revision = (|| -> Result<u64, String> {
+            check_goal_receipt(run_id, grant, receipt)?;
+            let revision = receipt["revision"]
+                .as_u64()
+                .ok_or("missing goal ACK revision")?;
+            if !matches!(grant["args"][1].as_str(), Some("set" | "resume"))
+                || grant["target"]["revision"]
+                    .as_u64()
+                    .and_then(|old| old.checked_add(1))
+                    != Some(revision)
+                || !receipt["request_id"].is_u64()
+                || receipt["status"] != "accepted"
+            {
+                return Err(
+                    "native goal ACK differs from signed continuation; delivery unknown".into(),
+                );
+            }
+            publish_goal_record(
+                &dir.join("result.json"),
+                &json!({
+                    "ok":true, "revision":revision, "receipt":receipt, "continuation_revision":revision
+                }),
+                sync_dir,
+            )?;
+            Ok(revision)
+        })();
+        publication.replace(Some(revision));
+    };
     let receipt = match require_goal_run_target(run, &grant["target"]) {
-        Ok(()) => effect(&args, &grant["target"]),
+        Ok(()) => effect(&args, &grant["target"], &publish),
         // This check precedes lifecycle dispatch, so no mutation was sent.
         // Errors after dispatch remain unknown, never inferred from their text.
         Err(error) => Ok(rejected_goal(grant, error)),
     };
+    if let Some(revision) = publication.into_inner() {
+        // Never retry an uncertain publication or replace a delivered mutation receipt.
+        let revision = revision?;
+        let mut continuation = json!({"revision":revision,"status":"unknown"});
+        match receipt {
+            Ok(receipt) if receipt["revision"] == revision => {
+                if !receipt["continuation_status"].is_null()
+                    && receipt["continuation_status"] != "running"
+                {
+                    continuation["status"] = receipt["continuation_status"].clone();
+                }
+                for (key, field) in [
+                    ("error", "continuation_error"),
+                    ("admission_warning", "admission_warning"),
+                    ("diagnostic_warning", "diagnostic_warning"),
+                ] {
+                    if let Some(value) = receipt.get(field) {
+                        continuation[key] = value.clone();
+                    }
+                }
+            }
+            Ok(_) => {
+                continuation["error"] = json!("continuation outcome differs from admitted revision")
+            }
+            Err(error) => continuation["error"] = json!(error),
+        }
+        return publish_goal_record(&dir.join("continuation.json"), &continuation, sync_dir);
+    }
+
+    let receipt = receipt.and_then(|receipt| {
+        check_goal_receipt(run_id, grant, &receipt)?;
+        Ok(receipt)
+    });
     let outcome = match &receipt {
         Ok(receipt) if receipt["status"] == "accepted" => Ok(()),
         Ok(receipt) => Err(receipt["error"]
@@ -2162,9 +2239,15 @@ fn supervise_goal_using(
             .to_owned()),
         Err(error) => Err(error.clone()),
     };
-    let revision = read(&run.join("manifest.json"))
+    let revision = receipt
+        .as_ref()
         .ok()
-        .map(|m| m["revision"].clone());
+        .and_then(|receipt| receipt.get("revision").cloned())
+        .or_else(|| {
+            read(&run.join("manifest.json"))
+                .ok()
+                .map(|m| m["revision"].clone())
+        });
     let mut result = match &outcome {
         Ok(()) => json!({"ok":true,"revision":revision}),
         Err(error) => json!({"ok":false,"error":error,"revision":revision}),
@@ -2173,6 +2256,37 @@ fn supervise_goal_using(
         result["receipt"] = receipt;
     }
     write_new(&dir.join("result.json"), &result)?;
+    outcome
+}
+
+fn check_goal_receipt(run_id: &str, grant: &Value, receipt: &Value) -> Result<(), String> {
+    if (!receipt["action"].is_null() && receipt["action"] != grant["args"][1])
+        || (receipt["status"] == "accepted"
+            && (receipt["operation"] != "goal"
+                || receipt["action"] != grant["args"][1]
+                || receipt["run_id"] != run_id
+                || !receipt["revision"].is_u64()
+                || (matches!(grant["args"][1].as_str(), Some("set" | "edit"))
+                    && receipt["goal"]["objective"].as_str()
+                        != grant["args"][2].as_str().map(str::trim))))
+    {
+        return Err("native goal receipt differs from signed request; delivery unknown".into());
+    }
+    Ok(())
+}
+
+/// Publish a complete, synced record without replacing any existing result.
+fn publish_goal_record(
+    path: &Path,
+    record: &Value,
+    sync: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let staged = path.with_extension("staged");
+    write_new(&staged, record)?;
+    let outcome = fs::hard_link(&staged, path)
+        .map_err(|error| format!("publish remote goal record: {error}"))
+        .and_then(|()| sync(path.parent().ok_or("missing goal record parent")?));
+    let _ = fs::remove_file(&staged);
     outcome
 }
 
@@ -2248,13 +2362,36 @@ fn handoff_revision(
     Ok((artifact.as_deref() == Some(relative)).then_some((source, number)))
 }
 
-fn view(dir: &Path, record: &Value, request: &Value, anchor: &Path) -> Result<Value, String> {
-    let run = record_run(record, anchor)?;
+fn observe_operation_records(
+    dir: &Path,
+    mut sync: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(Value, Option<Value>), String> {
     let result = if dir.join("result.json").exists() {
         read(&dir.join("result.json"))?
     } else {
         Value::Null
     };
+    let continuation = if result["continuation_revision"].is_u64() {
+        // The file was synced before linking, but a concurrent or failed writer
+        // may not have synced the directory entry. Confirm it after reading.
+        sync(dir).map_err(|error| {
+            format!("confirm durable remote goal receipt: {error}; delivery unknown")
+        })?;
+        // Verify the continuation's own entry after reading it. An unconfirmed
+        // continuation must not hide an already durable mutation receipt.
+        read(&dir.join("continuation.json"))
+            .ok()
+            .filter(|value| value["revision"] == result["continuation_revision"])
+            .filter(|_| sync(dir).is_ok())
+    } else {
+        None
+    };
+    Ok((result, continuation))
+}
+
+fn view(dir: &Path, record: &Value, request: &Value, anchor: &Path) -> Result<Value, String> {
+    let run = record_run(record, anchor)?;
+    let (result, continuation) = observe_operation_records(dir, sync_dir)?;
     let owner = if dir.join("supervisor.lock").exists() {
         existing(&dir.join("supervisor.lock"), false)?;
         let file = OpenOptions::new()
@@ -2277,16 +2414,22 @@ fn view(dir: &Path, record: &Value, request: &Value, anchor: &Path) -> Result<Va
     if manifest["allow_subteam"] == true {
         manifest["descendants"] = crate::subteam::summary(&run)?;
     }
-    let accounting_gap = owner == "unknown" && result.is_null();
-    let (target, target_error) = match crate::runtime::control_target(&run) {
-        Ok(target) => (Some(target), None),
-        Err(error) => (None, Some(error)),
+    let accounting_gap = owner == "unknown"
+        && (result.is_null()
+            || (result["continuation_revision"].is_u64() && continuation.is_none()));
+    let (target, goal_ready, target_error) = match crate::runtime::control_target_snapshot(&run) {
+        Ok((target, ready)) => (Some(target), ready, None),
+        Err(error) => (None, false, Some(error)),
     };
     let mut view = json!({"request_id":record["envelope"]["grant"]["request_id"],"run_id":run.file_name().unwrap().to_string_lossy(),
         "accepted":true,"supervisor":owner,"operation_result":result,"manifest":manifest,
         "control_target":target.as_ref().map(legacy_control_target),"control_target_error":target_error,"accounting_may_be_incomplete":accounting_gap});
     if request["args"][0] == "goal-target" {
         view["goal_target"] = target.unwrap_or(Value::Null);
+        view["goal_ready"] = json!(goal_ready);
+    }
+    if let Some(continuation) = continuation {
+        view["continuation_result"] = continuation;
     }
     if request["artifact"] == true || request["file"].is_string() {
         let relative = if request["artifact"] == true {
@@ -2413,17 +2556,24 @@ fn require_goal_target(expected: &Value, observed: &Value) -> Result<(), String>
         if generation != current_generation {
             return Err("stale signed goal control_generation; no mutation submitted".into());
         }
+        if observed["goal_ready"] == false {
+            return Err(
+                "live goal owner is not ready for goal control; no mutation submitted".into(),
+            );
+        }
     }
     Ok(())
 }
 
 // Preflight only: goal_result_bound must repeat admission checks atomically.
 fn require_goal_run_target(run: &Path, expected: &Value) -> Result<(), String> {
+    let (target, ready) = crate::runtime::control_target_snapshot(run)?;
     require_goal_target(
         expected,
         &json!({
             "manifest":read(&run.join("manifest.json"))?,
-            "goal_target":crate::runtime::control_target(run)?,
+            "goal_target":target,
+            "goal_ready":ready,
         }),
     )
 }
@@ -2616,7 +2766,7 @@ mod tests {
         )
         .unwrap();
         lifecycle::save_json(&run.join("control.json"),&json!({"revision":revision,"remote_epoch":format!("epoch-{revision}"),
-            "turn_id":format!("turn-{revision}"),"token":"fixture-native-token-never-returned","address":"127.0.0.1:1"})).unwrap();
+            "goal_control":true,"turn_id":format!("turn-{revision}"),"token":"fixture-native-token-never-returned","address":"127.0.0.1:1"})).unwrap();
     }
     #[test]
     fn remote_posix_paths_and_host_quoting_are_not_local_path_authority() {
@@ -3248,6 +3398,99 @@ mod tests {
         assert!(validate_grant(&no_target).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn goal_reports_missing_accepted_original_run_directory_without_claiming() {
+        let f = Fixture::signing();
+        let (original, _, _, record) = f.accepted();
+        let run = record_run(&record, &f.anchor).unwrap();
+        fs::remove_dir(&run).unwrap();
+        assert!(!unaccepted(&original).unwrap());
+
+        let mut goal = original.clone();
+        goal["request_id"] = json!("goal-with-missing-run");
+        goal["run_request"] = original["request_id"].clone();
+        goal["cwd"] = Value::Null;
+        goal["args"] = json!(["goal", "clear"]);
+        goal["target"] =
+            json!({"revision":1,"subtree_epoch":0,"control_epoch":null,"turn_id":null});
+        let envelope = sign_with(&goal, &f.authority).unwrap();
+        let error = submit_using(envelope, &goal, &f.anchor, |_| {
+            panic!("a missing accepted run must not start work")
+        })
+        .unwrap_err();
+        assert!(
+            error.starts_with(&format!(
+                "accepted request's retained run directory {}:",
+                run.display()
+            )),
+            "{error}"
+        );
+        assert!(!request_dir(&goal).unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_goal_records_require_observer_directory_sync() {
+        let f = Fixture::new();
+        let result = json!({"ok":true,"receipt":{"status":"accepted"},"continuation_revision":2});
+        let continuation = json!({"revision":2,"status":"failed"});
+        for (name, record, failure_at) in [
+            ("result.json", &result, 1),
+            ("continuation.json", &continuation, 2),
+        ] {
+            let path = f.root.join(name);
+            let (linked_tx, linked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let publisher_path = &path;
+                let publisher = scope.spawn(move || {
+                    publish_goal_record(publisher_path, record, |_| {
+                        linked_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Err("synthetic publisher directory sync failure".into())
+                    })
+                });
+                linked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(&read(&path).unwrap(), record, "linked but not confirmed");
+
+                let mut syncs = 0;
+                let observed = observe_operation_records(&f.root, |dir| {
+                    assert_eq!(dir, f.root);
+                    syncs += 1;
+                    if syncs == failure_at {
+                        Err("synthetic observer directory sync failure".into())
+                    } else {
+                        sync_dir(dir)
+                    }
+                });
+                assert_eq!(syncs, failure_at);
+                if failure_at == 1 {
+                    assert!(observed.unwrap_err().contains("delivery unknown"));
+                } else {
+                    assert_eq!(observed.unwrap(), (result.clone(), None));
+                }
+
+                release_tx.send(()).unwrap();
+                assert!(
+                    publisher
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .contains("publisher directory sync failure")
+                );
+            });
+            let expected = (failure_at == 2).then(|| continuation.clone());
+            assert_eq!(
+                observe_operation_records(&f.root, sync_dir).unwrap(),
+                (result.clone(), expected),
+                "an observer can durably confirm what the publisher could not"
+            );
+            assert!(publish_goal_record(&path, &json!({}), sync_dir).is_err());
+            assert_eq!(&read(&path).unwrap(), record);
+        }
+    }
+
     #[test]
     fn interrupt_delivery_loss_is_unknown_before_and_after_effect_but_reads_are_no_effect() {
         let f = Fixture::new();
@@ -3303,7 +3546,7 @@ mod tests {
         let native = json!({"status":"rejected","operation":"goal","action":"pause","effect_sent":false,
             "goal":null,"run_id":run.file_name().unwrap().to_str().unwrap(),"revision":1,
             "error":"synthetic arbitrary text is not the refusal discriminator"});
-        supervise_goal_using(&dir, &run, &grant, |args, expected| {
+        supervise_goal_using(&dir, &run, &grant, |args, expected, _| {
             assert_eq!(args[2], "pause");
             assert_eq!(expected, &grant["target"]);
             Ok(native.clone())
@@ -3608,7 +3851,7 @@ mod tests {
                 lifecycle::save_json(&run.join("control.json"), &endpoint).unwrap();
             }
             let mut dispatches = 0;
-            let error = supervise_goal_using(&dir, &run, &grant, |_, _| {
+            let error = supervise_goal_using(&dir, &run, &grant, |_, _, _| {
                 dispatches += 1;
                 Err("synthetic stale-looking error after dispatch; delivery unknown".into())
             })
