@@ -1752,7 +1752,11 @@ mod tests {
         let (result, exact, _) = goal_using(&route, &args, &context, &mut exchange).unwrap();
         drop(exchange);
         assert_eq!(submissions, 1);
-        assert_eq!(Some(exact.clone()), fenced);
+        let fenced = fenced.expect("server received the signed goal request");
+        // Delivery re-signs the intent with current validity timestamps.
+        // The durable receipt must still bind the same operation and target.
+        assert_eq!(logical(&fenced), logical(&exact));
+        assert_eq!(fenced["nonce"], exact["nonce"]);
         assert_eq!(
             exact["target"]["control_generation"], 1,
             "never retarget the immutable intent"
@@ -1762,7 +1766,7 @@ mod tests {
         let (dir, record) = owned(&exact, &anchor).unwrap();
         assert_eq!(
             read(&dir.join("request.json")).unwrap()["envelope"]["grant"],
-            exact
+            fenced
         );
         assert_eq!(
             view(&dir, &record, &json!({}), &anchor).unwrap()["operation_result"]["receipt"]["status"],
