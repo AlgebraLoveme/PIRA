@@ -94,10 +94,21 @@ fn same_client_request_rejects_overlap_and_changed_binding_then_reuses_exact_env
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut changed = grant.clone();
         changed["args"] = json!(["run", "conflicting task"]);
-        let conflict = persist_submission(&state, &changed, |_| panic!("overlap must not sign"));
+        let (done, completion) = mpsc::channel();
+        let state = &state;
+        scope.spawn(move || {
+            let conflict = persist_submission(state, &changed, |_| panic!("overlap must not sign"));
+            let _ = done.send(conflict);
+        });
+        let conflict = completion.recv_timeout(Duration::from_secs(2));
         release.send(()).unwrap();
         let first = first.join().unwrap().unwrap().0;
-        assert!(conflict.unwrap_err().contains("live owner"));
+        assert!(
+            conflict
+                .expect("live request did not return before owner release")
+                .unwrap_err()
+                .contains("live owner")
+        );
         first
     });
     for category in ["payload", "caller", "policy", "endpoint"] {

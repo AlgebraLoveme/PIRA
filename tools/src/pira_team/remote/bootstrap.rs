@@ -2,6 +2,59 @@
 //! while all subsequent work still requires the existing bounded signed grants.
 use super::*;
 
+const SETUP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const SETUP_LOCK_POLL: Duration = Duration::from_millis(25);
+
+fn setup_cancelled() -> bool {
+    crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn setup_lock(
+    path: &Path,
+    location: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<crate::native::FileLock, String> {
+    let context = |error| format!("{location} lock at {}: {error}", path.display());
+    let file = open_lock(path).map_err(context)?;
+    wait_for_setup_lock(SETUP_LOCK_TIMEOUT, &cancelled, || file.try_lock())
+        .map_err(|error| context(error.to_string()))?;
+    let guard = crate::native::FileLock(file);
+    if cancelled() {
+        return Err(context("cancelled before using acquired lock".into()));
+    }
+    Ok(guard)
+}
+
+fn wait_for_setup_lock(
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+    mut try_lock: impl FnMut() -> Result<(), fs::TryLockError>,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled before acquiring lock",
+            ));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        match try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(SETUP_LOCK_POLL));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "timed out waiting for another setup process",
+    ))
+}
+
 fn option(args: &[String], name: &str) -> Result<Option<String>, String> {
     let mut value = None;
     for token in cli::tokens(args.get(1..).unwrap_or_default()) {
@@ -84,7 +137,12 @@ pub(super) fn prepare(
         directory(&base)?;
         let owned = base.join(issuer);
         directory(&owned)?;
-        let _lock = lock(&owned.join("bootstrap.lock"))?;
+        let _lock = setup_lock(
+            &owned.join("bootstrap.lock"),
+            "local bootstrap",
+            setup_cancelled,
+        )
+        .map_err(|error| format!("{error}; no worker submitted"))?;
         let authority = owned.join("key/authority");
         if !authority.exists() {
             // Generate in a disposable directory, then publish the complete key bundle.
@@ -313,7 +371,7 @@ fn setup(request: Value) -> Result<Value, String> {
     signing_support()?;
     let backend = backend(request["backend"].as_str())?;
     let root = create_state()?;
-    let _lock = lock(&root.join("setup.lock"))?;
+    let _lock = setup_lock(&root.join("setup.lock"), "server setup", setup_cancelled)?;
     // This hash is an index only, never authority: exact binding and signatures
     // are checked independently; even a collision fails closed.
     use std::hash::{Hash, Hasher};
@@ -411,7 +469,140 @@ pub(super) fn serve_setup() -> Result<(), String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn setup_lock_checks_cancellation_before_attempting_or_retrying() {
+        for initially_cancelled in [false, true] {
+            let cancelled = Cell::new(initially_cancelled);
+            let mut attempts = 0;
+            let error = wait_for_setup_lock(
+                SETUP_LOCK_TIMEOUT,
+                || cancelled.get(),
+                || {
+                    attempts += 1;
+                    // Cancel as the in-flight acquisition reports contention.
+                    cancelled.set(true);
+                    Err(fs::TryLockError::WouldBlock)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+            assert_eq!(error.to_string(), "cancelled before acquiring lock");
+            assert_eq!(attempts, usize::from(!initially_cancelled));
+        }
+    }
+
+    #[test]
+    fn setup_lock_releases_acquired_guard_on_cancellation_before_handover() {
+        let root = crate::tests::temp_path("remote-setup-cancel");
+        crate::private_dir(&root).unwrap();
+        let path = root.join("bootstrap.lock");
+        let probe = open_lock(&path).unwrap();
+        let checked_before_attempt = Cell::new(false);
+        let error = setup_lock(&path, "local bootstrap", || {
+            if !checked_before_attempt.replace(true) {
+                return false;
+            }
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            true
+        })
+        .err()
+        .expect("cancelled setup must not receive an acquired guard");
+        assert_eq!(
+            error,
+            format!(
+                "local bootstrap lock at {}: cancelled before using acquired lock",
+                path.display()
+            )
+        );
+        assert!(lock(&path).is_ok(), "cancelled setup left the lock held");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_lock_retries_after_observed_contention_and_release() {
+        use std::sync::mpsc;
+        let root = crate::tests::temp_path("remote-setup-release");
+        crate::private_dir(&root).unwrap();
+        let path = root.join("setup.lock");
+        let owner = lock(&path).unwrap();
+        let file = open_lock(&path).unwrap();
+        let (contended, seen) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let watchdog = Duration::from_secs(2);
+        let guard = std::thread::scope(|scope| {
+            let waiter = scope.spawn(move || {
+                let mut first = true;
+                wait_for_setup_lock(
+                    SETUP_LOCK_TIMEOUT,
+                    || false,
+                    || {
+                        let result = file.try_lock();
+                        if first {
+                            first = false;
+                            assert!(matches!(result, Err(fs::TryLockError::WouldBlock)));
+                            contended.send(()).unwrap();
+                            released.recv_timeout(watchdog).unwrap();
+                        }
+                        result
+                    },
+                )
+                .unwrap();
+                crate::native::FileLock(file)
+            });
+            let observed = seen.recv_timeout(watchdog);
+            drop(owner);
+            let _ = release.send(());
+            observed.expect("waiter never observed the held lock");
+            waiter.join().unwrap()
+        });
+        drop(guard);
+        assert!(lock(&path).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_lock_times_out_while_still_held() {
+        let root = crate::tests::temp_path("remote-setup-timeout");
+        crate::private_dir(&root).unwrap();
+        let path = root.join("setup.lock");
+        let owner = lock(&path).unwrap();
+        let file = open_lock(&path).unwrap();
+        let timeout = Duration::from_millis(60);
+        let start = Instant::now();
+        let error = wait_for_setup_lock(timeout, || false, || file.try_lock()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= timeout);
+        assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(owner);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_lock_does_not_retry_other_lock_errors() {
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            let mut attempts = 0;
+            let error = wait_for_setup_lock(
+                SETUP_LOCK_TIMEOUT,
+                || false,
+                || {
+                    attempts += 1;
+                    Err(fs::TryLockError::Error(kind.into()))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, 1);
+        }
+    }
 
     #[test]
     fn only_the_generated_store_is_provisioned_for_retention() {

@@ -342,7 +342,7 @@ fn write_new(path: &Path, value: &Value) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     sync_dir(path.parent().ok_or("missing record parent")?)
 }
-fn lock(path: &Path) -> Result<crate::native::FileLock, String> {
+fn open_lock(path: &Path) -> Result<File, String> {
     if fs::symlink_metadata(path).is_ok() {
         existing(path, false)?;
     }
@@ -353,7 +353,10 @@ fn lock(path: &Path) -> Result<crate::native::FileLock, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(path).map_err(|e| e.to_string())?;
+    options.open(path).map_err(|e| e.to_string())
+}
+fn lock(path: &Path) -> Result<crate::native::FileLock, String> {
+    let file = open_lock(path)?;
     file.try_lock()
         .map_err(|_| "remote request has a live owner; retry reconciliation")?;
     Ok(crate::native::FileLock(file))

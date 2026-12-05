@@ -62,6 +62,22 @@ class InstalledDiscoveryTests(unittest.TestCase):
   discovery=exchanges[0]["argv"][-1]
   self.assertIn("command -v pira_team",discovery)
   self.assertIn('$HOME/.local/bin/pira_team',discovery)
+ def test_local_bootstrap_lock_timeout_does_not_submit(self):
+  import fcntl
+  owned=Path(self.f.env["PIRA_TEAM_DIR"])/".remote-bootstrap"/self.f.env["CODEX_THREAD_ID"]
+  owned.mkdir(mode=0o700,parents=True)
+  path=owned/"bootstrap.lock"
+  with path.open("w") as owner:
+   path.chmod(0o600)
+   fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   result=self.launch()
+  self.assertNotEqual(result.returncode,0)
+  self.assertIn("local bootstrap lock",result.stderr)
+  self.assertIn(str(path),result.stderr)
+  self.assertIn("timed out",result.stderr)
+  self.assertIn("no worker submitted",result.stderr)
+  self.assertEqual(list(owned.iterdir()),[path])
+  self.assertEqual([entry["argv"][-1].split()[-1] for entry in self.f.exchanges()],["__remote-info"])
  def test_successful_discovery_setup_and_signed_requests_share_diagnostics(self):
   banner="fixture login diagnostic\n"
   self.f.env["TEAM_BOOTSTRAP_STDERR"]=banner
@@ -141,6 +157,19 @@ class InstalledMetadataTests(unittest.TestCase):
   data.update(overrides)
   result=subprocess.run([str(self.server),"__remote-setup"],input=json.dumps(data),env=self.f.env,capture_output=True,text=True,timeout=15)
   self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
+ def test_server_setup_lock_timeout_does_not_enroll(self):
+  import fcntl
+  root=Path(self.f.env["XDG_DATA_HOME"])/"pira-team-control-v2"
+  root.mkdir(mode=0o700)
+  path=root/"setup.lock"
+  with path.open("w") as owner:
+   path.chmod(0o600)
+   fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   error=self.setup()["error"]
+  self.assertIn("server setup lock",error)
+  self.assertIn(str(path),error)
+  self.assertIn("timed out",error)
+  self.assertEqual(list(root.iterdir()),[path])
  def test_metadata_is_idempotent_and_old_public_enrollment_is_untouched(self):
   old=Path(str(self.server)+".allowed-signers");old.write_text("unrelated old enrollment\n")
   before=self.server.read_bytes()
