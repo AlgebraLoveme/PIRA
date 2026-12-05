@@ -21,8 +21,8 @@ mode,ready=sys.argv[1:]
 if mode == 'interrupt-before': sys.exit(7)
 if mode.startswith('early-'):
     os.close(0)
-    Path(ready).touch()
     if mode == 'early-late':
+        Path(ready).touch()
         limit = time.monotonic() + 4
         while not Path(ready).with_name('emit').exists() and time.monotonic() < limit:
             time.sleep(0.002)
@@ -34,7 +34,9 @@ if mode.startswith('early-'):
         print('partial reply', flush=True)
     if mode != 'early-unknown':
         print('Connection to 192.0.2.1 closed by remote host.', file=sys.stderr, flush=True)
-    time.sleep(3 if mode == 'early-live' else 0.025)
+    Path(ready).touch()
+    if mode == 'early-live':
+        time.sleep(3) # bounded fail-safe; the fixture expects local cleanup
     sys.exit(255)
 if mode == 'diagnostics': sys.stderr.buffer.write(b'd'*(128*1024)); sys.stderr.buffer.flush()
 if mode == 'write': sys.stdin.buffer.read(1)
@@ -281,6 +283,15 @@ fn ssh_early_broken_pipe_requires_natural_exit_and_complete_link_evidence() {
             assert!(Instant::now() < limit, "peer did not close stdin: {mode}");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Closing stdin does not mean the peer has exited. Establish the
+        // required exit evidence without depending on the SSH grace period.
+        if mode != "early-live" {
+            let exit = wait(&mut peer.child, &mut |stage| {
+                check(&|| false, Some(limit), stage)
+            })
+            .unwrap_or_else(|error| panic!("{mode}: fixture did not exit: {error}"));
+            assert_eq!(exit.code(), Some(255), "{mode}: fixture exit {exit}");
+        }
         let error = exchange_until(
             &mut peer.child,
             b"fixture input",
@@ -292,7 +303,11 @@ fn ssh_early_broken_pipe_requires_natural_exit_and_complete_link_evidence() {
         .unwrap_err();
         assert_eq!(error.transient, transient, "{mode}: {error:?}");
         let exit = peer.child.try_wait().unwrap().expect("SSH child reaped");
-        assert_eq!(exit.code() == Some(255), mode != "early-live");
+        assert_eq!(
+            exit.code() == Some(255),
+            mode != "early-live",
+            "{mode}: {exit}"
+        );
     }
 }
 
