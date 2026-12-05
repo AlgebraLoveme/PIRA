@@ -1,8 +1,10 @@
 //! Cancellable I/O for one owned local SSH process, never a remote-work signal.
+use super::ExchangeError;
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout},
-    time::Duration,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus},
+    time::{Duration, Instant},
 };
 
 /// One logical command's successful SSH diagnostics, never persisted or shared between invocations.
@@ -14,6 +16,47 @@ pub(super) struct Diagnostics {
 // PIRA: coalesce only complete diagnostics up to 64 KiB. Larger streams pass
 // through unchanged instead of truncating output or growing the cache.
 const DIAGNOSTIC_CACHE: usize = 64 * 1024;
+
+/// Keep the latest diagnostic bytes without writing to the caller while SSH is running.
+#[derive(Default)]
+pub(super) struct DeferredDiagnostics {
+    tail: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl DeferredDiagnostics {
+    pub(super) fn emit(mut self) {
+        if self.tail.is_empty() {
+            return;
+        }
+        let mut output = io::stderr().lock();
+        if self.truncated {
+            let _ = writeln!(output, "[SSH diagnostics truncated; showing last 64 KiB]");
+        }
+        let _ = output.write_all(self.tail.make_contiguous());
+    }
+}
+
+impl Write for DeferredDiagnostics {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let skip = bytes.len().saturating_sub(DIAGNOSTIC_CACHE);
+        let remove = (self.tail.len() + (bytes.len() - skip)).saturating_sub(DIAGNOSTIC_CACHE);
+        self.truncated |= skip != 0 || remove != 0;
+        self.tail.drain(..remove);
+        self.tail.extend(&bytes[skip..]);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) enum ExchangeMode<'a> {
+    Streaming(&'a mut dyn Write),
+    BufferedWait(&'a mut DeferredDiagnostics),
+    ReconnectEligible(&'a mut DeferredDiagnostics),
+}
 
 struct DiagnosticOutput<'a, W> {
     previous: &'a [u8],
@@ -71,11 +114,20 @@ impl<'a, W: Write> DiagnosticOutput<'a, W> {
     }
 }
 
-fn check(cancelled: &impl Fn() -> bool, stage: &str) -> io::Result<()> {
+pub(super) fn check(
+    cancelled: &impl Fn() -> bool,
+    deadline: Option<Instant>,
+    stage: &str,
+) -> io::Result<()> {
     if cancelled() {
         Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             format!("SSH exchange cancelled during {stage}"),
+        ))
+    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("SSH reconnect deadline exceeded during {stage}"),
         ))
     } else {
         Ok(())
@@ -181,7 +233,7 @@ mod windows {
     }
 }
 #[cfg(windows)]
-use windows::configure;
+use windows::{configure, read};
 #[cfg(windows)]
 fn available(pipe: &ChildStderr) -> io::Result<usize> {
     windows::available(pipe).map(Option::unwrap_or_default)
@@ -210,11 +262,7 @@ fn drain(
     let mut buffer = [0; 16384];
     while remaining > 0 {
         let size = remaining.min(buffer.len());
-        #[cfg(windows)]
-        let result = windows::read(stderr, &mut buffer[..size]);
-        #[cfg(not(windows))]
-        let result = stderr.read(&mut buffer[..size]);
-        match result {
+        match read(stderr, &mut buffer[..size]) {
             Ok(0) => break,
             Ok(count) => {
                 output.accept(&buffer[..count]);
@@ -228,22 +276,16 @@ fn drain(
     Ok(())
 }
 
-fn read(output: &mut ChildStdout, buffer: &mut [u8]) -> io::Result<usize> {
-    #[cfg(windows)]
-    {
-        windows::read(output, buffer)
-    }
-    #[cfg(not(windows))]
-    {
-        output.read(buffer)
-    }
+#[cfg(not(windows))]
+fn read(output: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    output.read(buffer)
 }
 
 fn write_request(
     input: &mut ChildStdin,
     mut request: &[u8],
     progress: &mut impl FnMut(&str) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<io::Error>> {
     while !request.is_empty() {
         progress("write")?;
         match input.write(request) {
@@ -262,23 +304,90 @@ fn write_request(
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(Some(error)),
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-fn wait(child: &mut Child, progress: &mut impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+fn wait(
+    child: &mut Child,
+    progress: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<ExitStatus> {
     loop {
         progress("wait")?;
         if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other("SSH process failed"))
-            };
+            return Ok(status);
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_after_broken_pipe(
+    child: &mut Child,
+    progress: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<Option<ExitStatus>> {
+    // SSH may close stdin just before exiting. Give it a bounded chance to exit
+    // by itself; a child killed by our cleanup never corroborates a link failure.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < deadline {
+        progress("early exit")?;
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(None)
+}
+
+fn transient_diagnostic(stderr: &[u8]) -> bool {
+    // PIRA: only an isolated, complete OpenSSH diagnostic is evidence.
+    // Localized, mixed, proxy-specific, and otherwise unknown failures stay hard.
+    let Ok(line) = std::str::from_utf8(stderr) else {
+        return false;
+    };
+    let Some(line) = line.strip_suffix('\n') else {
+        return false;
+    };
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.bytes().any(|byte| byte.is_ascii_control()) {
+        return false;
+    }
+    let timeout = |reason| matches!(reason, "Connection timed out" | "Operation timed out");
+    let link_error = |reason| reason == "Connection reset by peer" || timeout(reason);
+    let host = |host: &str| !host.is_empty() && !host.contains(char::is_whitespace);
+    let host_port = |target: &str| {
+        target
+            .rsplit_once(" port ")
+            .is_some_and(|(name, port)| host(name) && port.parse::<u16>().is_ok())
+    };
+    if let Some(reason) = line.strip_prefix("client_loop: send disconnect: ") {
+        link_error(reason)
+    } else if let Some((name, reason)) = line
+        .strip_prefix("Read from remote host ")
+        .and_then(|tail| tail.rsplit_once(": "))
+    {
+        host(name) && link_error(reason)
+    } else if let Some((target, reason)) = line
+        .strip_prefix("ssh: connect to host ")
+        .and_then(|tail| tail.rsplit_once(": "))
+    {
+        host_port(target) && timeout(reason)
+    } else if let Some(name) = line
+        .strip_prefix("Connection to ")
+        .and_then(|tail| tail.strip_suffix(" closed by remote host."))
+        .or_else(|| {
+            line.strip_prefix("Timeout, server ")
+                .and_then(|tail| tail.strip_suffix(" not responding."))
+        })
+    {
+        host(name)
+    } else {
+        // OpenSSH's bare closure reports loss of its transport, not why it closed.
+        line.strip_prefix("Connection reset by ")
+            .or_else(|| line.strip_prefix("Connection closed by "))
+            .is_some_and(host_port)
     }
 }
 
@@ -288,10 +397,35 @@ pub(super) fn exchange(
     cancelled: impl Fn() -> bool,
     diagnostics: &mut Diagnostics,
 ) -> Result<Vec<u8>, String> {
+    exchange_until(
+        child,
+        request,
+        cancelled,
+        None,
+        diagnostics,
+        ExchangeMode::Streaming(&mut io::stderr()),
+    )
+    .map_err(|error| error.message)
+}
+
+pub(super) fn exchange_until(
+    child: &mut Child,
+    request: &[u8],
+    cancelled: impl Fn() -> bool,
+    deadline: Option<Instant>,
+    diagnostics: &mut Diagnostics,
+    mode: ExchangeMode<'_>,
+) -> Result<Vec<u8>, ExchangeError> {
+    let corroborate_broken_pipe = matches!(&mode, ExchangeMode::ReconnectEligible(_));
+    let output: &mut dyn Write = match mode {
+        ExchangeMode::Streaming(output) => output,
+        ExchangeMode::BufferedWait(output) | ExchangeMode::ReconnectEligible(output) => output,
+    };
     let mut stderr = child.stderr.take();
-    let mut diagnostic_output = DiagnosticOutput::new(&diagnostics.previous, io::stderr());
+    let mut diagnostic_output = DiagnosticOutput::new(&diagnostics.previous, output);
     let mut configured = false;
-    let outcome = (|| -> io::Result<Vec<u8>> {
+    let mut early_write_error = None;
+    let outcome = (|| -> io::Result<(Vec<u8>, ExitStatus)> {
         let mut input = child
             .stdin
             .take()
@@ -306,11 +440,24 @@ pub(super) fn exchange(
         configure(&input, &output, stderr)?;
         configured = true;
         let mut progress = |stage: &str| {
-            check(&cancelled, stage)?;
+            check(&cancelled, deadline, stage)?;
             drain(stderr, &mut diagnostic_output, DIAGNOSTIC_CACHE)
         };
-        write_request(&mut input, request, &mut progress)?;
+        let broken_pipe = write_request(&mut input, request, &mut progress)?;
         drop(input);
+        if let Some(error) = broken_pipe {
+            // Streaming progress can block forwarding diagnostics. Preserve
+            // immediate cleanup unless this buffered poll can use the evidence.
+            if corroborate_broken_pipe
+                && let Some(status) = wait_after_broken_pipe(child, &mut progress)?
+                && status.code() == Some(255)
+                && matches!(read(&mut output, &mut [0]), Ok(0))
+            {
+                early_write_error = Some(error);
+                return Ok((Vec::new(), status));
+            }
+            return Err(error);
+        }
         let mut bytes = Vec::new();
         let mut buffer = [0; 16384];
         loop {
@@ -335,18 +482,25 @@ pub(super) fn exchange(
                 Err(error) => return Err(error),
             }
         }
-        wait(child, &mut progress)?;
+        let status = wait(child, &mut progress)?;
         progress("completion")?;
-        Ok(bytes)
+        Ok((bytes, status))
     })();
-    let mut result = match outcome {
-        Ok(bytes) => Ok(bytes),
+    let mut empty_ssh_failure = false;
+    let mut result: Result<Vec<u8>, ExchangeError> = match outcome {
+        Ok((bytes, status)) if status.success() => Ok(bytes),
+        Ok((bytes, status)) => {
+            empty_ssh_failure = bytes.is_empty() && status.code() == Some(255);
+            Err(early_write_error
+                .map_or_else(|| "SSH process failed".into(), |error| error.to_string())
+                .into())
+        }
         Err(error) => {
             // This handle is the spawned local SSH, not a retained PID/group or remote job.
             let _ = child.kill();
             match child.wait() {
-                Ok(_) => Err(error.to_string()),
-                Err(reap) => Err(format!("{error}; reap owned local SSH: {reap}")),
+                Ok(_) => Err(error.to_string().into()),
+                Err(reap) => Err(format!("{error}; reap owned local SSH: {reap}").into()),
             }
         }
     };
@@ -355,8 +509,23 @@ pub(super) fn exchange(
     {
         result = Err(match result {
             Ok(_) => format!("read SSH diagnostics: {error}"),
-            Err(original) => format!("{original}; read SSH diagnostics: {error}"),
-        });
+            Err(original) => format!("{}; read SSH diagnostics: {error}", original.message),
+        }
+        .into());
+    } else if empty_ssh_failure
+        && let Err(error) = &mut result
+        && diagnostic_output
+            .current
+            .as_deref()
+            .is_some_and(transient_diagnostic)
+    {
+        // A proxy can still hold this pipe. Retry only at EOF, never on a prefix.
+        let mut extra = [0];
+        match read(stderr.as_mut().unwrap(), &mut extra) {
+            Ok(0) => error.transient = true,
+            Ok(_) => diagnostic_output.accept(&extra),
+            Err(_) => {}
+        }
     }
     diagnostics.previous = diagnostic_output.finish(result.is_ok());
     result

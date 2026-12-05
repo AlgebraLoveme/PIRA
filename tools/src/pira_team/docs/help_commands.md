@@ -302,7 +302,8 @@ OPTIONS
 Waits while retained status is running, then prints a JSON receipt. Inspect its
 status for the outcome. Stopping the waiting client does not interrupt the worker.
 Local wait requires verified session ownership; remote wait uses the retained
-route. For uncertain delivery, see help recovery.
+route. After a recognized transient SSH failure during an active wait, Team may
+make one read-only reconnect attempt. For uncertain delivery, see help recovery.
 
 EXAMPLES
   pira_team wait @parser

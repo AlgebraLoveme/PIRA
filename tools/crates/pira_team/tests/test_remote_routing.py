@@ -40,6 +40,46 @@ trace = Path(os.environ["TEAM_REMOTE_TRACE"])
 with trace.open("a", encoding="utf-8") as out:
     out.write(json.dumps({"argv":sys.argv[1:], "wire":wire}) + "\n")
 op = grant["op"]
+observation = None
+steps = trace.with_suffix(".wait.json")
+if op == "read" and grant["args"] == ["read"] and steps.exists():
+    observation, *remaining = json.loads(steps.read_text())
+    if remaining:
+        steps.write_text(json.dumps(remaining))
+    else:
+        steps.unlink()
+    if observation in ("reset", "closed", "remote-close", "keepalive", "timeout", "partial", "host-key"):
+        if observation == "partial":
+            sys.stdout.write('{"version":2')
+        sys.stderr.write({
+            "reset": "Read from remote host fixture-alias: Connection reset by peer\n",
+            "closed": "Connection closed by fixture-alias port 22\n",
+            "remote-close": "Connection to fixture-alias closed by remote host.\n",
+            "keepalive": "Timeout, server fixture-alias not responding.\n",
+            "timeout": "ssh: connect to host fixture-alias port 22: Operation timed out\n",
+            "partial": "Connection closed by fixture-alias port 22\n",
+            "host-key": "Host key verification failed.\n",
+        }[observation])
+        sys.exit(255)
+    if observation == "protocol":
+        print('{"version":1,"ok":true}')
+        sys.exit(0)
+    if observation == "freshness":
+        print(json.dumps({"version":2, "ok":False, "error":"signed grant is expired/not yet valid"}))
+        sys.exit(0)
+    if observation == "slow-settled":
+        import time
+        time.sleep(4)
+    if observation == "noisy-stall":
+        import time
+        ready = trace.with_suffix(".retry-pid")
+        marker = ready.with_suffix(".tmp")
+        marker.write_text(str(os.getpid()))
+        marker.replace(ready)
+        sys.stderr.write("noisy SSH\n" * 16384 + "last actionable SSH diagnostic\n")
+        sys.stderr.flush()
+        time.sleep(20)  # fail-safe if the retry deadline regresses
+        sys.exit(255)
 if op == "read" and grant["args"] == ["goal-target"] and os.environ.get("TEAM_ROUTING_GOAL_TARGET_ENOENT"):
     print(json.dumps({"version":2, "ok":False, "error":"No such file or directory (os error 2)"}))
     sys.exit(0)
@@ -156,6 +196,12 @@ else:
     state_path.write_text(json.dumps(state), encoding="utf-8")
     stdout = json.dumps({"version":2, "ok":ok, "result" if ok else "error":value})
     stderr, code = "", 0
+if observation == "running":
+    reply = json.loads(stdout)
+    result = reply["result"]
+    result["manifest"]["status"] = "running"
+    result["operation_result"] = None
+    stdout = json.dumps(reply)
 accepted = code == 0 and json.loads(stdout).get("ok") is True
 if accepted and drop == op + "-after" and not marker.exists():
     marker.touch()
@@ -507,6 +553,154 @@ class RemoteRoutingTests(unittest.TestCase):
                 self.assertEqual(receipt["status"], "completed")
         self.assertEqual(len(self.submissions()), before)
         self.assertEqual(self.success(self.ordinary("read", run, "manifest.json"))["revision"], 1)
+
+    def script_wait(self, *steps):
+        self.f.trace.with_suffix(".wait.json").write_text(json.dumps(steps))
+        return len(self.f.exchanges())
+
+    def assert_wait_frames(self, start, selected, observations):
+        frames = self.f.exchanges()[start:]
+        envelopes = [json.loads(frame["wire"]) for frame in frames]
+        grants = [envelope["grant"] for envelope in envelopes]
+        self.assertEqual([grant["args"] for grant in grants],
+                         [["capabilities"]] + [["read"]] * observations)
+        self.assertEqual(len({tuple(frame["argv"]) for frame in frames}), 1)
+        self.assertEqual(len({envelope["signature"] for envelope in envelopes}), len(frames))
+        self.assertEqual(len({grant["nonce"] for grant in grants}), len(frames))
+        for grant in grants:
+            self.assertRegex(grant["nonce"], r"^[0-9a-f]{64}$")
+            self.assertNotEqual(grant["nonce"], selected["nonce"])
+            self.assertEqual(grant["op"], "read")
+            for field in ("request_id", "endpoint", "issuer"):
+                self.assertEqual(grant[field], selected[field])
+            for field in ("context", "run_request", "operation_id", "file", "cwd", "target"):
+                self.assertIsNone(grant[field])
+            self.assertFalse(grant["artifact"])
+
+    def test_wait_reconnects_to_same_signed_request_including_accepted_pending_resume(self):
+        run = self.started()
+        initial = self.submissions()[0]["request_id"]
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                if pending:
+                    self.f.env["TEAM_ROUTING_DROP"] = "submit-after"
+                    result = self.ordinary("resume", run, "--detach", "--task", "accepted next turn",
+                                           "--completion-gate", "Deliver next fixture")
+                    self.f.env.pop("TEAM_ROUTING_DROP")
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    resumed = self.submissions()[-1]
+                    self.assertEqual(resumed["args"][0], "resume", result.stderr)
+                    self.assertNotEqual(resumed["request_id"], initial)
+                    self.settled(resumed["request_id"])
+                selected = self.submissions()[-1]
+                fault = "timeout" if pending else "closed"
+                start = self.script_wait("running", fault, "settled")
+                result = self.ordinary("wait", run)
+                receipt = self.receipt(result)
+                self.assertEqual((receipt["run_id"], receipt["status"]), (run, "completed"))
+                self.assertIsNone(receipt["run_root"])
+                self.assertIsNone(receipt["handoff_path"])
+                self.assertIn("attempted one SSH reconnect", result.stderr)
+                self.assert_wait_frames(start, selected, 3)
+
+    def test_wait_reconnects_again_after_a_valid_running_observation(self):
+        run = self.started()
+        selected = self.submissions()[-1]
+        start = self.script_wait("running", "remote-close", "running", "keepalive", "slow-settled")
+        result = self.ordinary("wait", run)
+        receipt = self.receipt(result)
+        self.assertEqual((receipt["run_id"], receipt["status"]), (run, "completed"))
+        self.assertIsNone(receipt["run_root"])
+        self.assertIsNone(receipt["handoff_path"])
+        self.assertEqual(result.stderr.count("attempted one SSH reconnect"), 2)
+        self.assert_wait_frames(start, selected, 5)
+
+    def test_wait_stops_on_consecutive_drops_or_hard_failure(self):
+        run = self.started()
+        selected = self.submissions()[-1]
+        for steps, message, reconnect in (
+            (("running", "reset", "timeout"), "SSH reconnect failed: SSH process failed", True),
+            (("running", "partial"), "SSH process failed", False),
+            (("running", "host-key"), "Host key verification failed", False),
+            (("running", "protocol"), "remote protocol version mismatch", False),
+            (("running", "freshness"), "signed grant is expired/not yet valid", False),
+            (("reset",), "SSH process failed", False),  # acceptance not yet observed
+        ):
+            with self.subTest(steps=steps):
+                start = self.script_wait(*steps, "settled")
+                result = self.ordinary("wait", run)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+                self.assertIn(run, result.stderr)
+                self.assertEqual(result.stderr.count("attempted one SSH reconnect"), int(reconnect))
+                self.assert_wait_frames(start, selected, len(steps))
+
+        start = self.script_wait("reset", "settled")
+        result = self.ordinary("read", run, "manifest.json")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("attempted one SSH reconnect", result.stderr)
+        self.assert_wait_frames(start, selected, 1)
+
+    def test_wait_reaps_noisy_reconnect_before_draining_a_full_stderr_pipe(self):
+        run = self.started()
+        start = self.script_wait("running", "reset", "noisy-stall")
+        marker = self.f.trace.with_suffix(".retry-pid")
+        args = [self.f.bin, "wait", run, "--store", self.local_store]
+
+        def await_condition(predicate, seconds, error):
+            deadline = time.monotonic() + seconds
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline, error)
+                time.sleep(0.02)
+
+        reader, writer = os.pipe()
+        try:
+            os.set_blocking(writer, False)
+            for block in (b"x" * 4096, b"x"):
+                try:
+                    while True:
+                        os.write(writer, block)
+                except BlockingIOError:
+                    pass
+            os.set_blocking(writer, True)
+            process = subprocess.Popen(args, env=self.f.env, stdout=subprocess.PIPE, stderr=writer)
+        except BaseException:
+            os.close(reader)
+            raise
+        finally:
+            os.close(writer)
+        try:
+            await_condition(marker.exists, 6, "full stderr prevented reconnect launch")
+            pid = int(marker.read_text())
+
+            def reaped():
+                try:
+                    os.kill(pid, 0)  # Check only the test peer's liveness; send no signal.
+                except ProcessLookupError:
+                    return True
+                return False
+
+            await_condition(reaped, 14, "full stderr prevented timed SSH cleanup")
+            # Only now release the caller's diagnostic backpressure.
+            stderr = bytearray()
+            while select.select([reader], [], [], 5)[0]:
+                chunk = os.read(reader, 65536)
+                if not chunk:
+                    break
+                stderr.extend(chunk)
+            stdout, _ = process.communicate(timeout=5)
+        finally:
+            os.close(reader)
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 1, stderr[-512:])
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"SSH reconnect deadline exceeded", stderr)
+        self.assertIn(b"SSH diagnostics truncated", stderr)
+        self.assertIn(b"last actionable SSH diagnostic", stderr)
+        self.assert_wait_frames(start, self.submissions()[-1], 3)
 
     def test_repeated_ssh_diagnostics_are_concise_but_failures_remain_visible(self):
         self.f.env["TEAM_ROUTING_MODE"] = "fake"

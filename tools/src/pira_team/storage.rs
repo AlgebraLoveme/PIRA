@@ -275,10 +275,14 @@ pub(crate) fn original_creator_session(run: &Path, current: &Value) -> Result<St
                 .write(true)
                 .open(lock)
                 .map_err(|_| UNAVAILABLE)?;
-            if !matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)) {
-                return Err(UNAVAILABLE.into());
+            match file.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => current.clone(),
+                Ok(()) => {
+                    drop(crate::native::FileLock(file));
+                    return Err(UNAVAILABLE.into());
+                }
+                Err(_) => return Err(UNAVAILABLE.into()),
             }
-            current.clone()
         }
         Err(_) => return Err(UNAVAILABLE.into()),
     };

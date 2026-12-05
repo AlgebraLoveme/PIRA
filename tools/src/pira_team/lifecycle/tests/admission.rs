@@ -1,3 +1,31 @@
+#[cfg(unix)]
+#[test]
+fn run_lock_releases_while_duplicate_is_still_open() {
+    let dir = TestDir::new();
+    let run = dir.0.join("run");
+    private_dir(&run).unwrap();
+    let first = owner(&run).unwrap();
+    // Like a child paused before exec, this holds a reference to the same open file.
+    let inherited = first._lock.0.try_clone().unwrap();
+    let contender = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(run.join("run.lock"))
+        .unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+
+    drop(first);
+    let _next = owner(&run).expect("a retained descriptor must not delay the next owner");
+    drop(inherited);
+    assert!(matches!(
+        contender.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+}
+
 fn resume_fixture() -> (TestDir, PathBuf, Value, Value) {
     let dir = TestDir::new();
     let run = dir.0.join("run");

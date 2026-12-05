@@ -19,6 +19,23 @@ import os,sys,time
 from pathlib import Path
 mode,ready=sys.argv[1:]
 if mode == 'interrupt-before': sys.exit(7)
+if mode.startswith('early-'):
+    os.close(0)
+    Path(ready).touch()
+    if mode == 'early-late':
+        limit = time.monotonic() + 4
+        while not Path(ready).with_name('emit').exists() and time.monotonic() < limit:
+            time.sleep(0.002)
+        print('late SSH diagnostic', file=sys.stderr, flush=True)
+        Path(ready).with_name('emitted').touch()
+        time.sleep(4)
+        sys.exit(255)
+    if mode == 'early-partial':
+        print('partial reply', flush=True)
+    if mode != 'early-unknown':
+        print('Connection to 192.0.2.1 closed by remote host.', file=sys.stderr, flush=True)
+    time.sleep(3 if mode == 'early-live' else 0.025)
+    sys.exit(255)
 if mode == 'diagnostics': sys.stderr.buffer.write(b'd'*(128*1024)); sys.stderr.buffer.flush()
 if mode == 'write': sys.stdin.buffer.read(1)
 else: sys.stdin.buffer.read()
@@ -28,6 +45,11 @@ elif mode == 'interrupt-after':
     sys.exit(7) # reply lost after fake effect
 elif mode == 'limit': sys.stdout.buffer.write(b'x'*(16*1024*1024+1))
 elif mode == 'failed': sys.exit(7)
+elif mode in ('reset', 'mixed', 'wrong-exit'):
+    verb = 'reset' if mode == 'reset' else 'closed'
+    print(f'Connection {verb} by 192.0.2.1 port 22', file=sys.stderr)
+    if mode == 'mixed': print('Host key verification failed.', file=sys.stderr)
+    sys.exit(7 if mode == 'wrong-exit' else 255)
 else:
     if mode == 'wait': os.close(1)
     Path(ready).write_text('ready')
@@ -103,7 +125,7 @@ fn ssh_cancel_during_child_wait_is_observed() {
     let ready = peer.root.join("ready");
     let start = Instant::now();
     let error = wait(&mut peer.child, &mut |stage| {
-        check(&|| ready.exists(), stage)
+        check(&|| ready.exists(), None, stage)
     })
     .unwrap_err();
     assert!(error.to_string().contains("cancelled during wait"));
@@ -155,6 +177,149 @@ fn ssh_failed_peer_is_reaped_without_claiming_success() {
     .unwrap_err();
     assert!(error.contains("SSH process failed"));
     assert!(peer.child.try_wait().unwrap().is_some());
+}
+
+#[test]
+fn ssh_transient_requires_both_openssh_failure_status_and_isolated_link_diagnostic() {
+    for (mode, transient) in [("reset", true), ("mixed", false), ("wrong-exit", false)] {
+        let mut peer = Peer::start(mode);
+        let error = exchange_until(
+            &mut peer.child,
+            b"fixture input",
+            || false,
+            None,
+            &mut Diagnostics::default(),
+            ExchangeMode::ReconnectEligible(&mut DeferredDiagnostics::default()),
+        )
+        .unwrap_err();
+        assert_eq!(error.transient, transient, "{mode}: {error:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_broken_pipe_reaps_before_late_diagnostics_can_block_cleanup() {
+    use std::{cell::Cell, os::fd::AsRawFd, sync::mpsc};
+
+    let mut peer = Peer::start("early-late");
+    let await_marker = |name: &str| {
+        let limit = Instant::now() + Duration::from_secs(2);
+        while !peer.root.join(name).exists() {
+            assert!(Instant::now() < limit, "missing peer marker: {name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    await_marker("ready");
+    let (reader, mut writer) = io::pipe().unwrap();
+    nonblocking(&writer).unwrap();
+    for bytes in [&[b'x'; 4096][..], &[b'x'][..]] {
+        loop {
+            match writer.write(bytes) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill diagnostic pipe: {error}"),
+            }
+        }
+    }
+    let fd = writer.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert_ne!(flags, -1);
+    assert_ne!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) },
+        -1
+    );
+
+    let (done, completion) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let root = &peer.root;
+        let child = &mut peer.child;
+        scope.spawn(move || {
+            let checked_write = Cell::new(false);
+            let error = exchange_until(
+                child,
+                b"fixture input",
+                || {
+                    // Release the late diagnostic only on post-write progress,
+                    // never during the initial diagnostic drain before EPIPE.
+                    if checked_write.replace(true) && !root.join("emit").exists() {
+                        std::fs::File::create(root.join("emit")).unwrap();
+                        await_marker("emitted");
+                    }
+                    false
+                },
+                None,
+                &mut Diagnostics::default(),
+                ExchangeMode::Streaming(&mut writer),
+            )
+            .unwrap_err();
+            done.send((error, child.try_wait().unwrap())).unwrap();
+        });
+        let before_release = completion.recv_timeout(Duration::from_secs(2));
+        drop(reader); // Unblock the writer even if the regression is present.
+        let (error, exit) = before_release.expect("stderr backpressure prevented SSH cleanup");
+        assert_eq!(
+            error.message,
+            io::Error::from_raw_os_error(libc::EPIPE).to_string()
+        );
+        assert!(!error.transient);
+        assert!(!exit.expect("local SSH child reaped").success());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_early_broken_pipe_requires_natural_exit_and_complete_link_evidence() {
+    for (mode, transient) in [
+        ("early-closed", true),
+        ("early-unknown", false),
+        ("early-partial", false),
+        ("early-live", false),
+    ] {
+        let mut peer = Peer::start(mode);
+        let limit = Instant::now() + Duration::from_secs(2);
+        while !peer.root.join("ready").exists() {
+            assert!(Instant::now() < limit, "peer did not close stdin: {mode}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = exchange_until(
+            &mut peer.child,
+            b"fixture input",
+            || false,
+            None,
+            &mut Diagnostics::default(),
+            ExchangeMode::ReconnectEligible(&mut DeferredDiagnostics::default()),
+        )
+        .unwrap_err();
+        assert_eq!(error.transient, transient, "{mode}: {error:?}");
+        let exit = peer.child.try_wait().unwrap().expect("SSH child reaped");
+        assert_eq!(exit.code() == Some(255), mode != "early-live");
+    }
+}
+
+#[test]
+fn ssh_reconnect_deadline_reaps_only_owned_peer() {
+    let mut peer = Peer::start("read");
+    let unrelated = Peer::start("read");
+    let start = Instant::now();
+    let error = exchange_until(
+        &mut peer.child,
+        b"fixture input",
+        || false,
+        Some(start + Duration::from_millis(250)),
+        &mut Diagnostics::default(),
+        ExchangeMode::BufferedWait(&mut DeferredDiagnostics::default()),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("SSH reconnect deadline exceeded during read")
+    );
+    assert!(!error.transient);
+    assert!(peer.child.try_wait().unwrap().is_some());
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let mut unrelated = unrelated;
+    assert!(unrelated.child.try_wait().unwrap().is_none());
 }
 
 #[test]

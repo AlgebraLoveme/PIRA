@@ -1,7 +1,7 @@
 //! Durable run ownership and immutable revision outputs.
 pub(crate) mod goal;
 mod temp;
-use crate::{Options, artifact, create, private_dir, profile, runtime, storage};
+use crate::{Options, artifact, create, native::FileLock, private_dir, profile, runtime, storage};
 pub(crate) use goal::{goal, goal_result, goal_result_bound};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
@@ -152,7 +152,7 @@ pub fn save_json(path: &Path, value: &Value) -> Result<(), String> {
 
 pub(super) struct Owner {
     run: PathBuf,
-    _lock: File,
+    _lock: FileLock,
 }
 impl Owner {
     pub(super) fn owns(&self, run: &Path) -> bool {
@@ -188,12 +188,13 @@ pub(super) fn owner(run: &Path) -> Result<Owner, String> {
         .map_err(|e| e.to_string())?;
     file.try_lock()
         .map_err(|_| "run already has an active owner")?;
+    let lock = FileLock(file);
     // Recheck after ownership: cleanup may have quarantined a previously opened path.
     private_path(run, true)?;
     crate::retention::available(run)?;
     Ok(Owner {
         run: run.to_owned(),
-        _lock: file,
+        _lock: lock,
     })
 }
 

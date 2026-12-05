@@ -2,6 +2,7 @@
 use crate::{
     CANCELLED,
     lifecycle::{read_json, save_json},
+    native::FileLock,
     profile,
 };
 use serde_json::{Value, json};
@@ -837,7 +838,7 @@ pub(super) fn terminal(status: &Value) -> bool {
 
 // Caller holds run.lock throughout. Match resume's run.lock -> tree.lock order;
 // never wait for an owner while holding tree.lock (its finalizer needs that lock).
-fn settle_stopped(run: &Path, revision: &Value, _owner: &File) -> Result<Value, String> {
+fn settle_stopped(run: &Path, revision: &Value, _owner: &FileLock) -> Result<Value, String> {
     let mut current = read_json(&run.join("manifest.json"))?;
     let number = current["revision"]
         .as_u64()
@@ -996,10 +997,10 @@ fn interrupt_expected(
                 // A missing endpoint is not exit evidence. The exclusive lock and
                 // both birth-bound native identities must independently prove it.
                 let recovery = (|| {
-                    let owner = owner_file(run)?;
-                    owner
-                        .try_lock()
+                    let file = owner_file(run)?;
+                    file.try_lock()
                         .map_err(|e| format!("owner lock unavailable: {e}"))?;
+                    let owner = FileLock(file);
                     if let Some(expected) = target {
                         crate::runtime::require_control_target(run, expected)?;
                     }
@@ -1034,16 +1035,16 @@ fn interrupt_expected(
             if root != run {
                 let _ = crate::runtime::control(&child, "interrupt", "", None);
             }
-            loop {
+            let owner = loop {
                 match file.try_lock() {
-                    Ok(()) => break,
+                    Ok(()) => break FileLock(file),
                     Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(20))
                     }
                     Err(e) => return Err(format!("owner did not confirm stopped: {e}")),
                 }
-            }
-            settle_stopped(&child, &revision, &file)
+            };
+            settle_stopped(&child, &revision, &owner)
         })();
         results.push(match result {
             Ok(result) => result,

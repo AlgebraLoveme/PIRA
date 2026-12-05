@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod bootstrap;
 pub(super) mod routing;
@@ -895,6 +895,21 @@ fn ssh_command(host: &str, user: Option<&str>, command: &str) -> Command {
 // One command can construct several clients while bootstrapping or reconciling.
 type SharedDiagnostics = Rc<RefCell<transport::Diagnostics>>;
 
+#[derive(Debug)]
+struct ExchangeError {
+    message: String,
+    transient: bool,
+}
+
+impl From<String> for ExchangeError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
+        }
+    }
+}
+
 struct Client {
     diagnostics: SharedDiagnostics,
     endpoint: Value,
@@ -1101,6 +1116,19 @@ impl Client {
         )
     }
     fn exchange(&self, envelope: &Value) -> Result<Value, String> {
+        self.exchange_with(
+            envelope,
+            None,
+            transport::ExchangeMode::Streaming(&mut std::io::stderr()),
+        )
+        .map_err(|error| error.message)
+    }
+    fn exchange_with(
+        &self,
+        envelope: &Value,
+        timeout: Option<Duration>,
+        mode: transport::ExchangeMode<'_>,
+    ) -> Result<Value, ExchangeError> {
         let mut ssh = ssh_command(
             text(&self.endpoint, "host")?,
             Some(text(&self.endpoint, "user")?),
@@ -1111,18 +1139,25 @@ impl Client {
         );
         let mut request = serde_json::to_vec(envelope).map_err(|e| e.to_string())?;
         request.push(b'\n');
+        let cancelled = || crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
+        if timeout.is_some() {
+            transport::check(&cancelled, None, "start").map_err(|e| e.to_string())?;
+        }
         let mut child = ssh.spawn().map_err(|e| format!("start SSH: {e}"))?;
-        let bytes = transport::exchange(
+        let bytes = transport::exchange_until(
             &mut child,
             &request,
-            || crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst),
+            cancelled,
+            timeout.map(|duration| Instant::now() + duration),
             &mut self.diagnostics.borrow_mut(),
+            mode,
         )
-        .map_err(|error| {
-            self.delivery_error(
-                &error,
+        .map_err(|mut error| {
+            error.message = self.delivery_error(
+                &error.message,
                 envelope["grant"]["op"].as_str().unwrap_or("unknown"),
-            )
+            );
+            error
         })?;
         let reply: Value = serde_json::from_slice(&bytes).map_err(|_| {
             self.delivery_error(
@@ -1131,13 +1166,16 @@ impl Client {
             )
         })?;
         if reply["version"] != VERSION {
-            return Err("remote protocol version mismatch; signed v2 required".into());
+            return Err("remote protocol version mismatch; signed v2 required"
+                .to_owned()
+                .into());
         }
         if reply["ok"] != true {
             return Err(reply["error"]
                 .as_str()
                 .unwrap_or("remote request failed")
-                .to_owned());
+                .to_owned()
+                .into());
         }
         Ok(reply["result"].clone())
     }
@@ -1186,6 +1224,9 @@ impl Client {
         self.observe_request(issuer, &self.id)
     }
     fn observe_request(&self, issuer: &str, request: &str) -> Result<Value, String> {
+        self.exchange(&self.signed_observation(issuer, request)?)
+    }
+    fn signed_observation(&self, issuer: &str, request: &str) -> Result<Value, String> {
         let mut grant = self.grant("read", issuer, None)?;
         grant["request_id"] = json!(request);
         grant["args"] = json!(["read"]);
@@ -1194,7 +1235,7 @@ impl Client {
         grant["operation_id"] = Value::Null;
         grant["file"] = Value::Null;
         grant["artifact"] = json!(false);
-        self.exchange(&sign(&grant, &self.authority)?)
+        sign(&grant, &self.authority)
     }
 }
 fn logical(grant: &Value) -> Value {

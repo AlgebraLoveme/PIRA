@@ -686,16 +686,28 @@ fn reconcile_submission(
 }
 
 fn wait(route: &Route, cli: &Client, issuer: &str, result: Value) -> Result<Value, String> {
-    wait_using(route, cli, result, || cli.observe(issuer))
+    wait_using(route, cli, result, |timeout, mode| {
+        cli.exchange_with(&cli.signed_observation(issuer, &cli.id)?, timeout, mode)
+    })
 }
 
 fn wait_using(
     route: &Route,
     cli: &Client,
     mut result: Value,
-    mut observe: impl FnMut() -> Result<Value, String>,
+    mut observe: impl FnMut(
+        Option<Duration>,
+        transport::ExchangeMode<'_>,
+    ) -> Result<Value, ExchangeError>,
 ) -> Result<Value, String> {
-    let startup = std::time::Instant::now();
+    let startup = Instant::now();
+    let cancelled = || crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
+    let disconnected = || {
+        recovery_error(
+            route,
+            "waiting client disconnected; server worker was not interrupted".into(),
+        )
+    };
     loop {
         validate_view(route, &result, &cli.id)?;
         let status = result["manifest"]["status"].as_str();
@@ -705,11 +717,8 @@ fn wait_using(
         if !result["operation_result"].is_null() && result["manifest"]["status"] != "running" {
             return Ok(result);
         }
-        if crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(recovery_error(
-                route,
-                "waiting client disconnected; server worker was not interrupted".into(),
-            ));
+        if cancelled() {
+            return Err(disconnected());
         }
         // A freshly accepted supervisor can be starting before its lock appears.
         // Do not mistake that race for completion or launch a replacement.
@@ -723,7 +732,45 @@ fn wait_using(
             ));
         }
         std::thread::sleep(Duration::from_secs(1));
-        result = observe().map_err(|e| recovery_error(route, e))?;
+        // Buffer even the failed poll: its diagnostics must not delay launching
+        // the reconnect. Only deliver output after any owned SSH child settles.
+        let mut diagnostics = transport::DeferredDiagnostics::default();
+        let mut attempted_reconnect = false;
+        let mode = if status == Some("running") {
+            transport::ExchangeMode::ReconnectEligible(&mut diagnostics)
+        } else {
+            transport::ExchangeMode::BufferedWait(&mut diagnostics)
+        };
+        let next = match observe(None, mode) {
+            Err(error) if error.transient && status == Some("running") => {
+                let retry_at = Instant::now() + Duration::from_millis(250);
+                while !cancelled() && Instant::now() < retry_at {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if cancelled() {
+                    Err(disconnected())
+                } else {
+                    attempted_reconnect = true;
+                    // A failed reconnect exits; a new validated running view permits another.
+                    observe(
+                        Some(Duration::from_secs(10)),
+                        transport::ExchangeMode::BufferedWait(&mut diagnostics),
+                    )
+                    .map_err(|error| {
+                        recovery_error(route, format!("SSH reconnect failed: {}", error.message))
+                    })
+                }
+            }
+            outcome => outcome.map_err(|error| recovery_error(route, error.message)),
+        };
+        diagnostics.emit();
+        if attempted_reconnect {
+            crate::notice(format_args!(
+                "attempted one SSH reconnect to observe retained run {}",
+                route.id
+            ));
+        }
+        result = next?;
     }
 }
 
@@ -1619,7 +1666,7 @@ mod tests {
             let result = json!({"accepted":true,"run_id":route.id,"request_id":cli.id,
                 "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":status},
                 "operation_result":{"ok":false,"error":"retained worker failure, not wait failure"}});
-            let settled = wait_using(&route, &cli, result, || {
+            let settled = wait_using(&route, &cli, result, |_, _| {
                 panic!("terminal wait is observation-only")
             })
             .unwrap();
@@ -1636,7 +1683,7 @@ mod tests {
                 "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":status},
                 "operation_result":{"ok":true}});
             assert!(
-                wait_using(&route, &cli, invalid.clone(), || panic!(
+                wait_using(&route, &cli, invalid.clone(), |_, _| panic!(
                     "invalid status must fail immediately"
                 ))
                 .is_err()
@@ -1646,8 +1693,8 @@ mod tests {
         let mut running = json!({"accepted":true,"run_id":route.id,"request_id":cli.id,
             "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":"running"},
             "operation_result":null});
-        let error = wait_using(&route, &cli, running.clone(), || {
-            Err("synthetic transport failure".into())
+        let error = wait_using(&route, &cli, running.clone(), |_, _| {
+            Err("synthetic transport failure".to_owned().into())
         })
         .unwrap_err();
         assert!(error.contains("synthetic transport failure"));
