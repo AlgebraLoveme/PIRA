@@ -875,23 +875,37 @@ fn output(
     result: &Value,
     mode: String,
 ) -> Result<(), String> {
-    if mode == "answer" && !result["operation_result"].is_null() {
-        print_bytes(&file_content(route, cli, issuer, None)?)?;
+    output_using(&route.id, result, &mode, &mut std::io::stdout(), || {
+        file_content(route, cli, issuer, None)
+    })
+}
+
+fn output_using(
+    run_id: &str,
+    result: &Value,
+    mode: &str,
+    out: &mut impl Write,
+    fetch_answer: impl FnOnce() -> Result<String, String>,
+) -> Result<(), String> {
+    let operation = &result["operation_result"];
+    // A rejected resume can leave the previous completed revision intact.
+    if operation["ok"] == false {
+        return Err(format!(
+            "remote operation failed for retained run {run_id}; use read {run_id} manifest.json to inspect run state"
+        ));
+    }
+    if mode == "answer" && !operation.is_null() {
+        out.write_all(fetch_answer()?.as_bytes())
     } else {
-        println!(
+        writeln!(
+            out,
             "{}",
-            json!({"run_id":route.id,"status":result["manifest"]["status"].as_str().unwrap_or("running"),
+            json!({"run_id":run_id,"status":result["manifest"]["status"].as_str().unwrap_or("running"),
             "run_root":null,"handoff_path":null})
-        );
-        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        )
     }
-    if result["operation_result"]["ok"] == false {
-        return Err(
-            "remote operation failed; inspect read RUN_ID manifest.json and retained diagnostics"
-                .into(),
-        );
-    }
-    Ok(())
+    .and_then(|()| out.flush())
+    .map_err(|e| e.to_string())
 }
 
 fn forwarded_args(args: &[String], target: usize) -> Result<(Vec<String>, bool), String> {
@@ -1645,6 +1659,74 @@ mod tests {
             );
             assert_eq!(pending["grant"]["target"], target);
             assert_eq!(result["manifest"], manifest);
+        }
+    }
+
+    #[test]
+    fn routed_output_rejects_failed_resume_before_fetch_or_write() {
+        let run_id = "remote-fixture";
+        let result = json!({
+            "manifest":{"status":"completed","revision":1,"output":"answer"},
+            "operation_result":{"ok":false,"revision":1,"error":"private backend detail"}
+        });
+        for mode in ["artifact", "answer"] {
+            let mut stdout = Vec::new();
+            let error = output_using(run_id, &result, mode, &mut stdout, || {
+                panic!("failed resume must not fetch the old handoff")
+            })
+            .unwrap_err();
+            assert!(
+                stdout.is_empty(),
+                "{mode} wrote {:?}",
+                String::from_utf8_lossy(&stdout)
+            );
+            assert_eq!(
+                error,
+                "remote operation failed for retained run remote-fixture; use read remote-fixture manifest.json to inspect run state"
+            );
+        }
+    }
+
+    #[test]
+    fn routed_output_preserves_delivered_answers_and_receipts() {
+        let run_id = "remote-fixture";
+        for status in ["completed", "incomplete", "needs_decision"] {
+            let result = json!({
+                "manifest":{"status":status,"revision":2},
+                "operation_result":{"ok":true,"revision":2}
+            });
+            let mut stdout = Vec::new();
+            output_using(run_id, &result, "answer", &mut stdout, || {
+                Ok("résumé\nsecond line".into())
+            })
+            .unwrap();
+            assert_eq!(stdout, "résumé\nsecond line".as_bytes(), "{status}");
+
+            stdout.clear();
+            output_using(run_id, &result, "artifact", &mut stdout, || {
+                panic!("artifact mode must not fetch the handoff")
+            })
+            .unwrap();
+            let expected = format!(
+                "{{\"handoff_path\":null,\"run_id\":\"remote-fixture\",\"run_root\":null,\"status\":\"{status}\"}}\n"
+            );
+            assert_eq!(stdout, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn routed_output_preserves_startup_receipt_without_fetch() {
+        let result = json!({"supervisor":"starting","operation_result":null});
+        for mode in ["artifact", "answer"] {
+            let mut stdout = Vec::new();
+            output_using("remote-fixture", &result, mode, &mut stdout, || {
+                panic!("startup must not fetch a handoff")
+            })
+            .unwrap();
+            assert_eq!(
+                stdout,
+                b"{\"handoff_path\":null,\"run_id\":\"remote-fixture\",\"run_root\":null,\"status\":\"running\"}\n"
+            );
         }
     }
 
