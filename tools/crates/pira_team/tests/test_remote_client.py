@@ -35,6 +35,38 @@ class RemoteClientTests(unittest.TestCase):
         return {str(p.relative_to(self.f.state)):(p.read_bytes(), p.stat().st_mtime_ns)
                 for p in self.f.state.rglob("*") if p.is_file()}
 
+    def test_message_only_steer_is_signed_literal_input_without_new_submission(self):
+        self.require_success(self.run_remote())
+        message = "Question λ: $(touch NEVER)\n--completion-gate is data"
+        result = self.f.invoke("steer", *self.f.client_options(), "--operation-id", "message-only",
+                               "--task", message)
+        self.require_success(result)
+        frame, = self.f.grants("steer")
+        self.assertEqual(frame["args"], ["steer", "--task", message])
+        self.assertEqual(frame["target"]["turn_id"], "fixture-turn")
+        self.assertEqual(len(self.f.grants("submit")), 1)
+        self.assertNotIn(message, " ".join(self.f.exchanges()[-1]["argv"]))
+        rejected = self.f.invoke("steer", *self.f.client_options(), "--operation-id", "empty-gate",
+                                 "--task", "valid text", "--completion-gate", "")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("nonempty --completion-gate", rejected.stderr)
+        self.assertEqual(len(self.f.grants("steer")), 1)
+
+    def test_older_peer_rejects_message_only_steer_before_effect(self):
+        self.require_success(self.run_remote())
+        # Only the generated peer's capability inventory is downgraded.
+        path = self.f.env["TEAM_REMOTE_REPLY"]
+        from pathlib import Path
+        path = Path(path)
+        response = json.loads(path.read_text())
+        response["result"]["capabilities"].remove("message-steer-v1")
+        path.write_text(json.dumps(response))
+        result = self.f.invoke("steer", *self.f.client_options(), "--operation-id", "old-peer",
+                               "--task", "valid question")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported remote peer: no message-only steering", result.stderr)
+        self.assertEqual(self.f.grants("steer"), [])
+
     def test_domain_and_unicode_account_names_remain_single_ssh_arguments(self):
         for index,user in enumerate(("user@example.org",r"DOMAIN\user","user+tag","研究者")):
             with self.subTest(user=user):
@@ -218,6 +250,44 @@ class RemoteClientTests(unittest.TestCase):
                                  "--task", "unauthorized change", "--completion-gate", "unused")
         self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(len(self.f.exchanges()), count)
+        self.assertEqual(self.state_snapshot(), before)
+
+    def test_tightened_attach_delivers_pending_notifications_without_controller_writes(self):
+        self.require_success(self.run_remote())
+        reply = json.loads(self.f.reply.read_text())
+        reply["result"]["manifest"] = {"run_id":"fixture-run", "revision":1,
+            "creator_main_session_id":"parent-session", "parent_run_id":None, "status":"completed"}
+        records = [{"sequence":1, "run_id":"fixture-run", "revision":1,
+            "manager_session_id":"parent-session", "parent_run_id":None,
+            "worker_supplied":True, "text":"pending attach question"}]
+        reply["result"]["notifications"] = records
+        self.f.reply.write_text(json.dumps(reply))
+        for policy in (self.f.local.permission_context()["sandbox_policy"], {"type":"read-only"}):
+            self.f.local.parent([{"sandbox_policy":policy}])
+            before = self.state_snapshot()
+            for _ in range(2):
+                result = self.f.invoke("attach", *self.f.client_options())
+                self.assertEqual(self.require_success(result)["manifest"]["status"], "completed")
+                self.assertEqual(result.stderr.count("pending attach question"), 1)
+                self.assertEqual(self.state_snapshot(), before)
+        # Full access still commits acknowledgements and avoids ordinary replay.
+        self.f.local.parent([{"sandbox_policy":{"type":"danger-full-access"}}])
+        result = self.f.invoke("attach", *self.f.client_options())
+        self.require_success(result)
+        self.assertIn("pending attach question", result.stderr)
+        cursor = self.f.state / "notifications-fixture-run.json"
+        self.assertEqual(json.loads(cursor.read_text()), 1)
+        result = self.f.invoke("attach", *self.f.client_options())
+        self.require_success(result)
+        self.assertNotIn("pending attach question", result.stderr)
+        records.append({**records[0], "sequence":2, "text":"new attach update"})
+        self.f.reply.write_text(json.dumps(reply))
+        self.f.local.parent([{"sandbox_policy":{"type":"read-only"}}])
+        before = self.state_snapshot()
+        result = self.f.invoke("attach", *self.f.client_options())
+        self.require_success(result)
+        self.assertIn("new attach update", result.stderr)
+        self.assertNotIn("pending attach question", result.stderr)
         self.assertEqual(self.state_snapshot(), before)
 
     def test_changed_caller_cannot_reuse_authority_key(self):

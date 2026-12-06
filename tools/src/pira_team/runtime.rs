@@ -232,6 +232,8 @@ impl Endpoint {
         let goal_ready = Arc::new(AtomicBool::new(false));
         let goal_admitted = goal_ready.clone();
         let revision = revision.clone();
+        let notification_run = run.to_owned();
+        let notification_manifest = manifest.clone();
         let thread = std::thread::spawn({
             let token = token.clone();
             let revision = revision.clone();
@@ -281,6 +283,20 @@ impl Endpoint {
                         // interruption locally, including while native schema generation waits.
                         let _gate = cancellation_gate.lock()?;
                         let turn = current_turn.lock().unwrap();
+                        if request["operation"] == "notify" {
+                            if turn.is_none() || request["turn_id"].as_str() != turn.as_deref() {
+                                return Err("notify requires a matching live worker turn".into());
+                            }
+                            crate::notifications::retain(
+                                &notification_run,
+                                &notification_manifest,
+                                request["task"]
+                                    .as_str()
+                                    .ok_or("missing notification text")?,
+                            )?;
+                            let _ = reply.send(json!({"status":"accepted","operation":"notify"}));
+                            return Ok(receiver);
+                        }
                         if request["operation"]
                             .as_str()
                             .is_some_and(|op| op.starts_with("goal/"))
@@ -371,6 +387,7 @@ impl Endpoint {
             &self.path,
             &json!({"address":self.address.to_string(),"token":self.token,"turn_id":turn,
                 "remote_epoch":self.epoch,"revision":self.revision,"tier_control":true,
+                "worker_notifications":true,"message_steer":true,
                 "goal_control":self.goal_ready.load(Ordering::SeqCst),
                 "control_generation":self.generation.load(Ordering::SeqCst),
                 "goal_metadata_program":self.goal_program,
@@ -542,6 +559,12 @@ fn send_control(
     task: &str,
     gate: Option<&str>,
 ) -> Result<Value, String> {
+    if operation == "notify" && endpoint["worker_notifications"] != true {
+        return Err("unsupported active owner: no worker notifications; update Team".into());
+    }
+    if operation == "steer" && gate.is_none() && endpoint["message_steer"] != true {
+        return Err("unsupported active owner: no message-only steering; update Team".into());
+    }
     if operation.starts_with("goal/")
         && (endpoint["goal_control"] != true || !endpoint["control_generation"].is_u64())
     {

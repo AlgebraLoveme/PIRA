@@ -625,11 +625,16 @@ while True:
         if os.environ.get("TEAM_STALL_STEER"):
             os.write(int(os.environ["TEAM_STEER_READY_FD"]), b"1")
             continue
-        task, gate = params["input"][0]["text"].rsplit("\n\nReplacement completion gate: ", 1)
-        assert gate.strip()
-        state["history"].append(task)
+        text = params["input"][0]["text"]
+        if "\n\nReplacement completion gate: " in text:
+            task, gate = text.rsplit("\n\nReplacement completion gate: ", 1)
+            assert gate.strip()
+            state["history"].append(task)
+            due = time.monotonic() + .02
+        else:
+            state.setdefault("messages", []).append(text)
+            state_path.write_text(json.dumps(state))
         result = {"turnId":active}
-        due = time.monotonic() + .02
     elif method == "turn/interrupt":
         assert params["turnId"] == active
         if os.environ.get("TEAM_IGNORE_INTERRUPT"): continue

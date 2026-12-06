@@ -107,7 +107,7 @@ else:
         run = runs[run_id]
         return {"request_id":request, "run_id":run_id, "accepted":True,
                 "supervisor":"unknown", "operation_result":{"ok":True},
-                "manifest":run["manifest"], "control_target":{
+                "manifest":run["manifest"], "notifications":run.get("notifications", []), "control_target":{
                     "revision":run["manifest"]["revision"], "subtree_epoch":0,
                     "control_epoch":"fixture-epoch", "turn_id":"fixture-turn"},
                 "accounting_may_be_incomplete":False}
@@ -117,7 +117,7 @@ else:
     if op == "read" and grant["args"] == ["capabilities"]:
         value = {"protocol":2, "scope":"root-main-host-pinned", "capabilities":[
             "signed-delegation", "host-pinned-subteam", "durable-submit", "read", "resume", "steer", "interrupt",
-            "goal-control-v1", "goal-target-generation-v1"]}
+            "goal-control-v1", "goal-target-generation-v1", "worker-notifications-v1", "message-steer-v1"]}
     elif op == "read" and grant["args"][0] == "search":
         from datetime import datetime, timezone
         _, selector, pattern, limit, batch = grant["args"]
@@ -186,10 +186,10 @@ else:
         else:
             controls[operation] = value
             run_id = requests[request]["run_id"]
-            if op == "steer":
+            if op == "steer" and any(a.startswith("--completion-gate") for a in grant["args"]):
                 runs[run_id]["manifest"]["task"] = task(grant["args"])
                 runs[run_id]["handoff"] = "ANSWER " + task(grant["args"])
-            else:
+            elif op == "interrupt":
                 runs[run_id]["manifest"]["status"] = "interrupted"
     else:
         raise AssertionError("unexpected fixture operation: " + op)
@@ -542,6 +542,101 @@ class RemoteRoutingTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertRegex(result.stderr.lower(), r"remote.*(path|local)|(path|local).*remote")
         self.assertEqual(len(self.submissions()), before)
+
+    def test_notification_wait_streams_before_settlement_and_reconnect_does_not_duplicate(self):
+        run = self.started("notification fixture")
+        records = [{"sequence":1, "run_id":run, "revision":1,
+                    "manager_session_id":"parent-session", "parent_run_id":None,
+                    "worker_supplied":True, "text":"remote pending question λ"}]
+        if self.proxy:
+            (self.f.store / run / "notifications.json").write_text(json.dumps(records))
+        else:
+            path = self.f.trace.with_suffix(".server.json")
+            state = json.loads(path.read_text())
+            state["runs"][run]["notifications"] = records
+            path.write_text(json.dumps(state))
+        before = len(self.submissions())
+        self.script_wait("running", "reset", "running", "completed")
+        owner = subprocess.Popen([str(self.f.bin), "wait", run, "--store", str(self.local_store)],
+                                 env=self.f.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        def close_client():
+            if owner.poll() is None:
+                owner.terminate()
+            try:
+                owner.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                owner.kill()
+                owner.communicate(timeout=5)
+        self.addCleanup(close_client)
+        line = self.f.local.wait_stderr_notice(owner, "pira_team notification (worker-supplied data):")
+        self.assertIn("remote pending question λ", line)
+        self.assertIsNone(owner.poll())
+        self.assertFalse(select.select([owner.stdout], [], [], 0)[0])
+        stdout, stderr = owner.communicate(timeout=20)
+        self.assertEqual(owner.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout)["status"], "completed")
+        self.assertNotIn("remote pending question", stderr)
+        self.assertIn("attempted one SSH reconnect", stderr)
+        self.assertNotIn("pira_team notification", self.ordinary("wait", run).stderr)
+        # Output may have reached a prior client before its cursor was committed.
+        route = self.route_path(run).parent
+        (route / f"notifications-{run}.json").write_text("0")
+        replay = self.ordinary("wait", run)
+        self.assertEqual(self.receipt(replay)["status"], "completed")
+        self.assertIn("remote pending question", replay.stderr)
+        self.assertEqual(len(self.submissions()), before)
+
+    def test_tightened_wait_delivers_pending_notifications_without_controller_writes(self):
+        run = self.started("restricted wait fixture")
+        records = [{"sequence":1, "run_id":run, "revision":1,
+                    "manager_session_id":"parent-session", "parent_run_id":None,
+                    "worker_supplied":True, "text":"pending routed wait question"}]
+        def retain():
+            if self.proxy:
+                (self.f.store / run / "notifications.json").write_text(json.dumps(records))
+            else:
+                path = self.f.trace.with_suffix(".server.json")
+                state = json.loads(path.read_text())
+                state["runs"][run]["notifications"] = records
+                path.write_text(json.dumps(state))
+        def snapshot():
+            return {str(p.relative_to(self.local_store)):
+                    (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in self.local_store.rglob("*")}
+        retain()
+        submissions = len(self.submissions())
+        for policy in (self.f.local.permission_context()["sandbox_policy"], {"type":"read-only"}):
+            self.f.local.parent([{"sandbox_policy":policy}])
+            before = snapshot()
+            for _ in range(2):
+                # Repeated live observations within one wait must not duplicate.
+                self.script_wait("running", "running", "completed")
+                result = self.ordinary("wait", run)
+                self.assertEqual(self.receipt(result)["status"], "completed")
+                self.assertEqual(result.stderr.count("pending routed wait question"), 1)
+                self.assertEqual(snapshot(), before)
+                manifest = self.success(self.ordinary("read", run, "manifest.json"))
+                self.assertEqual(manifest["revision"], 1)
+                self.assertEqual(snapshot(), before)
+        self.f.local.parent([{"sandbox_policy":{"type":"danger-full-access"}}])
+        result = self.ordinary("wait", run)
+        self.receipt(result)
+        self.assertIn("pending routed wait question", result.stderr)
+        cursor = self.route_path(run).parent / f"notifications-{run}.json"
+        self.assertEqual(json.loads(cursor.read_text()), 1)
+        result = self.ordinary("wait", run)
+        self.receipt(result)
+        self.assertNotIn("pending routed wait question", result.stderr)
+        records.append({**records[0], "sequence":2, "text":"new routed wait update"})
+        retain()
+        self.f.local.parent([{"sandbox_policy":{"type":"read-only"}}])
+        before = snapshot()
+        result = self.ordinary("wait", run)
+        self.receipt(result)
+        self.assertIn("new routed wait update", result.stderr)
+        self.assertNotIn("pending routed wait question", result.stderr)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(len(self.submissions()), submissions)
 
     def test_wait_by_run_id_and_bookmark_observes_without_new_turn(self):
         run = self.started("wait fixture", "--label", "wait-remote")

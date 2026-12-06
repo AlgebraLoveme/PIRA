@@ -245,7 +245,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
 
         let mut pending_controls: HashMap<
             u64,
-            (String, String, String, String, mpsc::Sender<Value>),
+            (String, String, Option<String>, String, mpsc::Sender<Value>),
         > = HashMap::new();
         let mut pending_tier: Option<(
             u64,
@@ -453,15 +453,18 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                         continue;
                     }
                     let task = request["task"].as_str().unwrap_or("");
-                    let gate = request["completion_gate"].as_str().unwrap_or("");
+                    let gate = request["completion_gate"].as_str();
                     if request["turn_id"] != turn_id
                         || stopping.is_some()
                         || !["steer", "interrupt"].contains(&op)
                         || (op == "steer"
                             && (repair
                                 || task.trim().is_empty()
-                                || gate.trim().is_empty()
-                                || gate.contains('\0')))
+                                || crate::notifications::validate_text(task).is_err()
+                                    && gate.is_none()
+                                || gate.is_some_and(|gate| {
+                                    gate.trim().is_empty() || gate.contains('\0')
+                                })))
                     {
                         let _ = reply.send(json!({"status":"rejected","error":"stale/inactive turn, or steering unavailable during repair"}));
                         continue;
@@ -469,7 +472,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     let (method, params) = if op == "steer" {
                         (
                             "turn/steer",
-                            json!({"threadId":thread_id,"expectedTurnId":turn_id,"input":[{"type":"text","text":format!("{task}\n\nReplacement completion gate: {gate}")}]}),
+                            json!({"threadId":thread_id,"expectedTurnId":turn_id,"input":[{"type":"text","text":gate.map_or_else(|| task.to_owned(), |gate| format!("{task}\n\nReplacement completion gate: {gate}"))}]}),
                         )
                     } else {
                         (
@@ -490,7 +493,13 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     writeln!(controls,"{}",json!({"request_id":id,"operation":op,"task":task,"turn_id":turn_id,"status":"sent"})).map_err(|e|e.to_string())?;
                     pending_controls.insert(
                         id,
-                        (op.into(), task.into(), gate.into(), turn_id.clone(), reply),
+                        (
+                            op.into(),
+                            task.into(),
+                            gate.map(str::to_owned),
+                            turn_id.clone(),
+                            reply,
+                        ),
                     );
                 }
                 Event::Protocol(value, frame) => {
@@ -640,7 +649,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             } else if op == "steer" && value["result"]["turnId"] != turn_id {
                                 json!({"status":"rejected","error":"steer acknowledgement has wrong turn ID"})
                             } else {
-                                if op == "steer" {
+                                if op == "steer" && gate.is_some() {
                                     manifest["task"] = json!(task);
                                     manifest["completion_gate"] = json!(gate);
                                     lifecycle::save_json(&run.join("manifest.json"), manifest)?;

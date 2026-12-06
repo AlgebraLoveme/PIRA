@@ -686,15 +686,20 @@ fn reconcile_submission(
 }
 
 fn wait(route: &Route, cli: &Client, issuer: &str, result: Value) -> Result<Value, String> {
-    wait_using(route, cli, result, |timeout, mode| {
-        cli.exchange_with(&cli.signed_observation(issuer, &cli.id)?, timeout, mode)
-    })
+    wait_using(
+        route,
+        cli,
+        result,
+        notification_acknowledgement(issuer),
+        |timeout, mode| cli.exchange_with(&cli.signed_observation(issuer, &cli.id)?, timeout, mode),
+    )
 }
 
 fn wait_using(
     route: &Route,
     cli: &Client,
     mut result: Value,
+    mut acknowledgement: crate::notifications::Acknowledgement,
     mut observe: impl FnMut(
         Option<Duration>,
         transport::ExchangeMode<'_>,
@@ -708,8 +713,18 @@ fn wait_using(
             "waiting client disconnected; server worker was not interrupted".into(),
         )
     };
+    let mut delivery_failed = false;
     loop {
         validate_view(route, &result, &cli.id)?;
+        if !delivery_failed
+            && let Err(error) =
+                crate::notifications::remote(&cli.state, &result, &mut acknowledgement)
+        {
+            crate::notice(format_args!(
+                "pira_team: notification delivery deferred: {error}"
+            ));
+            delivery_failed = true;
+        }
         let status = result["manifest"]["status"].as_str();
         if !result["manifest"].is_null() && status != Some("running") {
             terminal_status(&result)?;
@@ -1748,9 +1763,13 @@ mod tests {
             let result = json!({"accepted":true,"run_id":route.id,"request_id":cli.id,
                 "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":status},
                 "operation_result":{"ok":false,"error":"retained worker failure, not wait failure"}});
-            let settled = wait_using(&route, &cli, result, |_, _| {
-                panic!("terminal wait is observation-only")
-            })
+            let settled = wait_using(
+                &route,
+                &cli,
+                result,
+                crate::notifications::Acknowledgement::Durable,
+                |_, _| panic!("terminal wait is observation-only"),
+            )
             .unwrap();
             let mut stdout = Vec::new();
             write_wait_result(&route, &settled, &mut stdout).unwrap();
@@ -1765,9 +1784,13 @@ mod tests {
                 "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":status},
                 "operation_result":{"ok":true}});
             assert!(
-                wait_using(&route, &cli, invalid.clone(), |_, _| panic!(
-                    "invalid status must fail immediately"
-                ))
+                wait_using(
+                    &route,
+                    &cli,
+                    invalid.clone(),
+                    crate::notifications::Acknowledgement::Durable,
+                    |_, _| panic!("invalid status must fail immediately")
+                )
                 .is_err()
             );
             assert!(write_wait_result(&route, &invalid, &mut Vec::new()).is_err());
@@ -1775,9 +1798,13 @@ mod tests {
         let mut running = json!({"accepted":true,"run_id":route.id,"request_id":cli.id,
             "manifest":{"run_id":route.id,"creator_main_session_id":"root","parent_run_id":null,"status":"running"},
             "operation_result":null});
-        let error = wait_using(&route, &cli, running.clone(), |_, _| {
-            Err("synthetic transport failure".to_owned().into())
-        })
+        let error = wait_using(
+            &route,
+            &cli,
+            running.clone(),
+            crate::notifications::Acknowledgement::Durable,
+            |_, _| Err("synthetic transport failure".to_owned().into()),
+        )
         .unwrap_err();
         assert!(error.contains("synthetic transport failure"));
         running["manifest"]["status"] = json!("incomplete");
@@ -2592,7 +2619,7 @@ mod tests {
         let (forwarded, _) = forwarded_args(&args, 1).unwrap();
         assert_eq!(
             control_task(&forwarded).unwrap(),
-            ("literal λ\n--detach".into(), "done".into())
+            ("literal λ\n--detach".into(), Some("done".into()))
         );
     }
 

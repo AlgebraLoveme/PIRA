@@ -34,6 +34,8 @@ const CAPABILITIES: &[&str] = &[
     "interrupt",
     "artifact-chunks",
     "retained-search",
+    "worker-notifications-v1",
+    "message-steer-v1",
 ];
 
 fn capability_metadata() -> Value {
@@ -52,8 +54,8 @@ fn require_capabilities(metadata: &Value, operation: &str, subteam: bool) -> Res
     }
     let mut required = vec!["signed-delegation", "read"];
     match operation {
-        "run" => required.push("durable-submit"),
-        "resume" => required.extend(["durable-submit", "resume"]),
+        "run" => required.extend(["durable-submit", "worker-notifications-v1"]),
+        "resume" => required.extend(["durable-submit", "resume", "worker-notifications-v1"]),
         "goal" => required.extend([
             "durable-submit",
             "resume",
@@ -384,6 +386,18 @@ fn execute_policy(context: &Value, issuer: &str) -> Result<(), String> {
     }
     Ok(())
 }
+// Observation needs only identity, but durable notification acknowledgement must
+// satisfy the same represented authority as other controller-state mutations.
+fn notification_acknowledgement(issuer: &str) -> crate::notifications::Acknowledgement {
+    if let Ok(context) = profile::load()
+        && execute_policy(&context, issuer).is_ok()
+    {
+        crate::notifications::Acknowledgement::Durable
+    } else {
+        crate::notifications::Acknowledgement::Observer(0)
+    }
+}
+
 fn authorize_root(args: &[String]) -> Result<(), String> {
     crate::subteam::authorize(args)?;
     if crate::subteam::caller_run()?.is_some() {
@@ -1212,7 +1226,17 @@ impl Client {
         Ok(metadata)
     }
     fn negotiate(&self, issuer: &str, operation: &str, subteam: bool) -> Result<(), String> {
-        require_capabilities(&self.metadata(issuer)?, operation, subteam)
+        let metadata = self.metadata(issuer)?;
+        require_capabilities(&metadata, operation, subteam)?;
+        if operation == "steer"
+            && control_task(&self.args)?.1.is_none()
+            && !metadata["capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == "message-steer-v1"))
+        {
+            return Err("unsupported remote peer: no message-only steering; update Team".into());
+        }
+        Ok(())
     }
     fn operation_receipt(&self, issuer: &str) -> Result<Value, String> {
         let mut grant = self.grant("read", issuer, None)?;
@@ -1366,7 +1390,18 @@ fn client(args: &[String]) -> Result<(), String> {
         println!("{result}");
         return Ok(());
     }
+    let mut acknowledgement = notification_acknowledgement(issuer);
+    let mut delivery_failed = false;
     loop {
+        if !delivery_failed
+            && let Err(error) =
+                crate::notifications::remote(&cli.state, &result, &mut acknowledgement)
+        {
+            crate::notice(format_args!(
+                "pira_team: notification delivery deferred: {error}"
+            ));
+            delivery_failed = true;
+        }
         if crate::CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("attach disconnected; remote worker was not interrupted; attach again with SAME request ID".into());
         }
@@ -1470,7 +1505,7 @@ fn invocation(grant: &Value, run: Option<&Path>) -> Result<Vec<String>, String> 
     result.extend(args.into_iter().skip(1));
     Ok(result)
 }
-fn control_task(args: &[String]) -> Result<(String, String), String> {
+fn control_task(args: &[String]) -> Result<(String, Option<String>), String> {
     if args.first().map(String::as_str) != Some("steer") {
         return Err("control argv mismatch".into());
     }
@@ -1506,13 +1541,17 @@ fn control_task(args: &[String]) -> Result<(String, String), String> {
                 "gate",
             )?;
         } else {
-            return Err("steer requires --task and --completion-gate".into());
+            return Err("steer accepts TEXT or --task TEXT with optional --completion-gate".into());
         }
     }
-    Ok((
-        crate::task_input(task, None, None)?,
-        crate::completion_gate(gate)?,
-    ))
+    let task = crate::task_input(task, None, None)?;
+    let gate = gate
+        .map(|gate| crate::completion_gate(Some(gate)))
+        .transpose()?;
+    if gate.is_none() {
+        crate::notifications::validate_text(&task)?;
+    }
+    Ok((task, gate))
 }
 fn canonical_path(path: &Path, present: bool) -> Result<(), String> {
     let physical = if present || path.exists() {
@@ -1746,7 +1785,7 @@ fn endpoint(envelope: Value) -> Result<Value, String> {
             control_using(&dir, &record, envelope, &grant, &anchor, |run, target| {
                 if grant["op"] == "steer" {
                     let (task, gate) = control_task(&strings(&grant["args"])?)?;
-                    crate::runtime::control_bound(run, "steer", &task, Some(&gate), target)
+                    crate::runtime::control_bound(run, "steer", &task, gate.as_deref(), target)
                 } else {
                     crate::subteam::interrupt_bound(
                         run,
@@ -2468,6 +2507,11 @@ fn view(dir: &Path, record: &Value, request: &Value, anchor: &Path) -> Result<Va
     let mut view = json!({"request_id":record["envelope"]["grant"]["request_id"],"run_id":run.file_name().unwrap().to_string_lossy(),
         "accepted":true,"supervisor":owner,"operation_result":result,"manifest":manifest,
         "control_target":target.as_ref().map(legacy_control_target),"control_target_error":target_error,"accounting_may_be_incomplete":accounting_gap});
+    // Retained data is read-only here. SSH observation never acknowledges delivery.
+    match crate::notifications::history(&run) {
+        Ok(records) => view["notifications"] = records,
+        Err(error) => view["notification_error"] = json!(error),
+    }
     if request["args"][0] == "goal-target" {
         view["goal_target"] = target.unwrap_or(Value::Null);
         view["goal_ready"] = json!(goal_ready);

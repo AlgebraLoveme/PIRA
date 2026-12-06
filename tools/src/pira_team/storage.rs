@@ -180,9 +180,11 @@ pub fn wait(args: &[String]) -> Result<(), String> {
         &root,
         &reference.ok_or("expected wait RUN_ID [--store DIR]")?,
     )?;
+    let updates = crate::notifications::Delivery::start(&run);
     loop {
         let manifest = crate::lifecycle::read_json(&run.join("manifest.json"))?;
         if manifest["status"] != "running" {
+            drop(updates);
             println!(
                 "{}",
                 serde_json::json!({"run_id":manifest["run_id"],"status":manifest["status"],

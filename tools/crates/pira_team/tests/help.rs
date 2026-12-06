@@ -56,6 +56,7 @@ fn supported_commands_have_focused_help_in_each_explicit_form() {
         "run",
         "resume",
         "steer",
+        "notify",
         "interrupt",
         "tier",
         "read",
@@ -245,4 +246,33 @@ fn remote_read_help_distinguishes_retained_handoff_and_diagnostic_bounds() {
     assert!(help.contains("handoffs up to 8 MiB"));
     assert!(help.contains("retained historical revision handoffs"));
     assert!(help.contains("other managed files remain limited to 2 MiB"));
+}
+
+#[test]
+fn communication_help_explains_wait_reattach_and_read_only_replay() {
+    let wait = success(&["wait", "--help"]);
+    for needle in [
+        "automatically on stderr",
+        "reattaches with no model",
+        "no cursor or lock state",
+    ] {
+        assert!(wait.contains(needle), "{needle}");
+    }
+    let notify = success(&["notify", "--help"]);
+    for needle in [
+        "ordinary wait RUN_ID",
+        "without a model turn",
+        "may replay",
+        "Full-access",
+    ] {
+        assert!(notify.contains(needle), "{needle}");
+    }
+    let attach = success(&["attach", "--help"]);
+    for needle in [
+        "original request ID",
+        "notifications automatically on stderr",
+        "without creating/updating",
+    ] {
+        assert!(attach.contains(needle), "{needle}");
+    }
 }

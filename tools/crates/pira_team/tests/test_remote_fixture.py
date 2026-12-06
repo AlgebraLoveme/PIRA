@@ -213,7 +213,7 @@ class RemoteFixture:
     def completed_reply(self):
         self.respond({"protocol":2, "scope":"root-main-host-pinned",
                      "capabilities":["durable-submit", "read", "resume", "steer", "interrupt",
-                                     "signed-delegation", "host-pinned-subteam"],
+                                     "signed-delegation", "host-pinned-subteam", "worker-notifications-v1", "message-steer-v1"],
                      "request_id":"request-1", "run_id":"fixture-run", "accepted":True,
                      "supervisor":"unknown", "operation_result":{"ok":True},
                      "control_target":{"revision":1, "subtree_epoch":0,

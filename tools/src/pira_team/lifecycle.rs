@@ -370,7 +370,7 @@ fn existing_inner(
         crate::set_once(&mut task, legacy.clone(), "task")?;
     }
     let replacement = task.is_some() || task_file.is_some() || allow_fix.unwrap_or(false);
-    if (replacement || op == "steer") && gate.is_none() {
+    if op == "resume" && replacement && gate.is_none() {
         return Err("replacement task requires --completion-gate".into());
     }
     let gate = gate.map(|g| crate::completion_gate(Some(g))).transpose()?;
@@ -387,6 +387,9 @@ fn existing_inner(
             }),
         )?
     };
+    if op == "steer" && gate.is_none() {
+        crate::notifications::validate_text(&task)?;
+    }
     let root = root.map(Ok).unwrap_or_else(storage::default_root)?;
     let session = profile::caller_session()?;
     let run = storage::locate_for(&root, &positional[0], &session)?;
@@ -724,6 +727,7 @@ fn revision(
     continuation: goal::Continuation<'_>,
 ) -> Result<String, String> {
     let _watcher = crate::subteam::Watcher::start(run, manifest)?;
+    let _updates = crate::notifications::Delivery::start(run);
     let number = manifest["revision"].as_u64().ok_or("missing revision")?;
     let revisions = run.join("revisions");
     if number == 1 {

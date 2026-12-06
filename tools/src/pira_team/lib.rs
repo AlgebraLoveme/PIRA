@@ -5,6 +5,7 @@ mod cli;
 mod harness;
 mod lifecycle;
 mod native;
+mod notifications;
 mod profile;
 mod remote;
 mod retention;
@@ -381,6 +382,15 @@ pub fn run() -> i32 {
     }
     if args.first().map(String::as_str) == Some("__cleanup") {
         return retention::background(&args);
+    }
+    if args[0] == "notify" {
+        return match notifications::command(&args) {
+            Ok(()) => 0,
+            Err(error) => {
+                notice(format_args!("pira_team: {error}"));
+                1
+            }
+        };
     }
     if let Some(outcome) = remote::dispatch(&mut args) {
         return match outcome {

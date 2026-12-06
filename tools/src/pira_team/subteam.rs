@@ -105,6 +105,19 @@ fn current_caller(run: &Path) -> Result<Value, String> {
     Ok(manifest)
 }
 
+/// Ordinary children may notify only as their verified, current native session.
+pub(crate) fn notification_caller() -> Result<PathBuf, String> {
+    let run = caller_run()?.ok_or("notify requires a live Team worker context")?;
+    let manifest = current_caller(&run)?;
+    if manifest["status"] != "running"
+        || profile::native_caller_identity(&manifest).as_deref()
+            != Some(profile::caller_session()?.as_str())
+    {
+        return Err("notify requires the current worker native session".into());
+    }
+    Ok(run)
+}
+
 pub fn authorize(args: &[String]) -> Result<(), String> {
     let Some(run) = caller_run()? else {
         return Ok(());

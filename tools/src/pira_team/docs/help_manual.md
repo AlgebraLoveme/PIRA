@@ -4,7 +4,8 @@ Usage: pira_team run --task TASK --completion-gate TEXT [--inject-review] [--inj
        pira_team goal RUN set|edit OBJECTIVE [--store DIR]
        pira_team goal RUN pause|resume|clear [--store DIR]
        pira_team tier RUN_ID standard|fast [--store DIR]
-       pira_team steer RUN_ID --task TASK --completion-gate TEXT [--store DIR]
+       pira_team steer RUN_ID TEXT [--completion-gate TEXT] [--store DIR]
+       pira_team notify TEXT
        pira_team interrupt [-r|--recursive] RUN_ID [--store DIR]
        pira_team read|path RUN_ID [RELATIVE_FILE] [--store DIR]
        pira_team wait RUN_ID [--store DIR]
@@ -32,7 +33,7 @@ Only an applied acknowledgement updates run intent; failed persistence reports u
 Rejected/unconfirmed publication leaves future intent unchanged. Never blindly retry unknown delivery.
 No active turn or unsupported owner is an error; no migration or automatic next-turn fallback.
 Resume can override model/effort/output. Taskless resume retains the assignment's gate.
-A replacement task or steer requires its dedicated --completion-gate; no semantic gate
+A replacement task on resume requires its dedicated --completion-gate; no semantic gate
 validation is performed. Completed means the worker reports the gate satisfied.
 Needs_decision and incomplete are distinct outcomes, not accepted completion.
 
@@ -63,7 +64,7 @@ internal checkpoint; --inject-fig and --inject-write do not change these stages.
 Resume continues the retained stage; standalone runs do not retroactively become staged.
 Resume retains guidance and adds
 only missing selections without replacing the cached base prefix.
-`steer` changes only the active task and completion gate; it accepts no injection flags. To add required guidance during active work, interrupt, await the original invocation to finish, inspect partial work, then resume with the missing injection flags. Format repair retains selected guidance and accepts no new policy selection; steering is unavailable during repair. Native subagents and
+`steer` without a gate sends a live Codex message and preserves task/gate/goal/revision; Claude message-only steering fails without sending input because its stream-json input has no turn fence. An explicit valid gate retains task-and-gate replacement; it accepts no injection flags. To add required guidance during active work, interrupt, await the original invocation to finish, inspect partial work, then resume with the missing injection flags. Format repair retains selected guidance and accepts no new policy selection; steering is unavailable during repair. Native subagents and
 global/project PIRA loading are disabled. All phases inherit verified caller execution permissions; REVIEW assignments protect
 project artifacts, including tests, configuration, docs, lockfiles and expected outputs, by instruction.
 Build/test outputs, authorized cache updates, scratch and managed handoffs remain permitted;
@@ -492,7 +493,10 @@ OS user is not isolation from reading/modifying private stores or key material.
 Run/resume/steer require fresh full-access/approval-never; restricted filesystem
 policy translation is unsupported, never elevated. Verified same-root read, attach
 and interrupt remain available after caller policy tightening without local state
-writes. Steer must match the active execution policy. Only the root can grant
+writes, including notification cursor/lock state. Pending notifications still appear
+on stderr; observers remember delivery only within the invocation, so a later
+reattach may replay updates they could not acknowledge. Full-access observers
+retain durable acknowledgement. Steer must match the active execution policy. Only the root can grant
 --allow-subteam; children cannot inherit delegation authority for another level.
 
 Submission persists its request identity before acknowledgement. Retry the SAME
@@ -594,3 +598,16 @@ policy at startup; changes apply to subsequent cleanups, not an in-progress plan
 Cleanup text/JSON and automatic reports expose effective thresholds. Invalid config
 blocks all cleanup before mutation; use reset to restore defaults. Pending retirement
 journals retain their existing recovery semantics. See help cleanup for safety rules.
+
+Worker communication: notify TEXT accepts bounded worker-supplied data from the
+verified live context, durably retained for the direct manager only. It returns
+zero with empty stdout and never starts a model turn or waits for a reply.
+Normal run/resume/wait automatically deliver pending then live updates on stderr,
+including retained SSH observations and messages pending at disconnected settlement.
+Use ordinary wait RUN_ID in the original store/session after disconnection, not
+resume to create another turn. Compatibility attach uses the original request ID
+and endpoint options and also delivers notifications automatically.
+No subscription or agent-managed cursor. Output precedes durable acknowledgement,
+so a crash in between can replay an update (at-least-once). Sequence numbers identify
+replays. Updates never replace final receipts/status. Streaming requires the host
+to forward stderr live. See help notify for text/history bounds and older peers.

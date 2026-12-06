@@ -160,18 +160,26 @@ EXIT STATUS
   1  Invalid arguments or operation failure; inspect stderr and retained diagnostics.
 
 # steer
-pira_team steer — replace an active task and completion gate
+pira_team steer — send a live message or replace task and completion gate
 
 USAGE
+  pira_team steer RUN_ID TEXT [--store DIR]
   pira_team steer RUN_ID --task TASK --completion-gate TEXT [--store DIR]
   pira_team steer RUN_ID --task-file FILE --completion-gate TEXT [--store DIR]
 
 OPTIONS
   --task TEXT            Also --task=TEXT or second positional task.
   --task-file FILE       Mutually exclusive with task text.
-  --completion-gate TEXT Required nonempty gate; also --completion-gate=TEXT.
+  --completion-gate TEXT Explicit assignment replacement; nonempty, also =TEXT.
   --store DIR            Original Team store. RUN_ID may be @LABEL.
   --                    End options; remaining arguments are positional.
+
+Without --completion-gate, sends a message/question in the active Codex turn;
+task, gate, goal and revision stay unchanged. Text must be nonblank, NUL-free,
+and at most 8192 UTF-8 bytes. No interruption, restart or next-turn fallback.
+Claude stream-json lacks a turn-fenced live message API: message-only steering
+fails explicitly without sending input. Explicit task-and-gate steering retains
+its existing backend behavior. An explicitly empty gate is always an error.
 
 Steer accepts no injection flags and is unavailable during startup/format repair.
 It requires the same represented execution policy as the active endpoint. To
@@ -185,6 +193,45 @@ EXAMPLES
 EXIT STATUS
   0  Control receipt delivered. Inspect acceptance and settlement separately.
   1  Invalid arguments or operation failure; inspect stderr and retained diagnostics.
+
+# notify
+pira_team notify — worker notification to its direct manager
+
+USAGE
+  pira_team notify TEXT
+  pira_team notify -- TEXT
+
+Only a live verified Team worker may send. Sender, revision and direct manager
+come from the launch context, including ordinary children and remote workers.
+No sender, recipient or store options. Text is worker-supplied data, not launcher
+instructions: use a meaningful result, blocker, question or answer. Text must be
+nonblank, NUL-free and at most 8192 UTF-8 bytes. Acceptance durably retains the
+message, exits zero with empty stdout, and does not await a reply or start a turn.
+A run retains up to 1 MiB encoded notification history; further sends fail clearly.
+
+Managers receive pending records automatically before live updates/final receipts
+through normal streaming run/resume and ordinary wait, including SSH routes.
+Updates use stderr, never final stdout, and do not settle a worker. They go only
+to the direct manager, never recursively to its ancestors. No subscription or
+agent-managed cursor is needed. Retained records survive disconnection/settlement.
+Delivery is at least once: output and acknowledgement cannot be atomic; a crash
+after output but before durable acknowledgement may replay a sequence. A broken
+output leaves records pending. An uncertain send must not be blindly retried.
+After disconnect, use ordinary wait RUN_ID in the original store/session to
+reattach without a model turn, including if the worker has already settled.
+Restricted/read-only SSH observers display pending updates without cursor or lock
+writes; they remember delivery only within that invocation and may replay on a
+later reattach. Full-access observers retain durable acknowledgement.
+Older active owners/SSH peers require an update; there is no migration/fallback.
+Streaming display depends on the host forwarding stderr while the command runs.
+
+EXAMPLES
+  pira_team notify 'Parser rejects the boundary case; details in artifacts/repro.txt'
+  pira_team notify 'Question: should the compatibility mode remain supported?'
+
+EXIT STATUS
+  0  Notification durably accepted; stdout empty.
+  1  Invalid context/text, unsupported owner, full history or delivery failure.
 
 # interrupt
 pira_team interrupt — stop a target or settle its subtree
@@ -303,7 +350,11 @@ Waits while retained status is running, then prints a JSON receipt. Inspect its
 status for the outcome. Stopping the waiting client does not interrupt the worker.
 Local wait requires verified session ownership; remote wait uses the retained
 route. After a recognized transient SSH failure during an active wait, Team may
-make one read-only reconnect attempt. For uncertain delivery, see help recovery.
+make one read-only reconnect attempt. Notifications arrive automatically on stderr
+before the final receipt. After disconnect, wait RUN_ID reattaches with no model
+turn; it also recovers pending updates if the worker settled while disconnected.
+Restricted/read-only SSH observers create no cursor or lock state and may replay
+unacknowledged updates on later reattach. For uncertain delivery, see help recovery.
 
 EXAMPLES
   pira_team wait @parser
@@ -678,12 +729,16 @@ endpoint options plus --remote-state LOCAL_ABS --authority-key LOCAL_ABS and
 --request-id KEY. Local --cwd/--store/--schema/--label are rejected in this mode.
   run:          add --remote-cwd ABS --task TASK --completion-gate TEXT.
   resume:       NEW request ID plus --run-request ORIGINAL_REQUEST.
-  attach:       observe/wait without resuming or injecting a turn.
+  attach:       reattach and receive notifications automatically on stderr;
+                observe/wait without resuming or injecting a turn.
   read:         structured manifest; --artifact | --file RELATIVE_FILE |
                 --operation-id KEY select content or a control receipt.
   steer:        --operation-id KEY --task TASK --completion-gate TEXT.
   interrupt:    --operation-id KEY [-r|--recursive].
   remote-check: availability probe; runs backend --version, not a model/auth test.
+Attach uses the original request ID and endpoint options. Restricted/read-only
+attach and ordinary wait display pending notifications without creating/updating
+controller cursor or lock state; later reattach may replay unacknowledged updates.
 Retry the SAME request ID and payload to reconcile uncertain submission. Unknown
 controls require the SAME operation ID and intent. Read --operation-id observes
 without resending. Acceptance is not owner exit: inspect result.status and

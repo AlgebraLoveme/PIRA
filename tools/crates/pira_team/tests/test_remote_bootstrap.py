@@ -31,7 +31,7 @@ elif "__remote-setup" in sys.argv[-1]:
 else:
  grant=data["grant"]
  if grant["args"]==["capabilities"]:
-  result={"protocol":2,"scope":"root-main-host-pinned","capabilities":["signed-delegation","read","durable-submit"]}
+  result={"protocol":2,"scope":"root-main-host-pinned","capabilities":["signed-delegation","read","durable-submit","worker-notifications-v1"]}
  else:
   run="remote-"+grant["nonce"]
   result={"accepted":True,"request_id":grant["request_id"],"run_id":run,"supervisor":"unknown","manifest":{"run_id":run,"creator_main_session_id":grant["issuer"],"parent_run_id":None,"revision":1,"status":"completed"}}

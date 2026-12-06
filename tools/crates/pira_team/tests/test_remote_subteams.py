@@ -6,6 +6,8 @@ genuine root caller identity, real host authentication, or disconnect durability
 from __future__ import annotations
 
 import json
+import subprocess
+import select
 from pathlib import Path
 import sys
 import tempfile
@@ -92,6 +94,50 @@ class RemoteSubteamTests(unittest.TestCase):
 
     def manifest(self, request="request-1"):
         return self.success(self.invoke("read", request))["manifest"]
+
+    def test_real_remote_run_streams_native_worker_notify_and_live_message_preserves_task(self):
+        request = "streaming-notification"
+        args = [str(self.f.bin), "run", *map(str, self.options(request)),
+                "--remote-cwd", str(self.f.cwd), "--model", "test-model", "--effort", "high",
+                "--task", "subteam-service", "--completion-gate", "Deliver notification fixture"]
+        owner = subprocess.Popen(args, env=self.f.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        def close_client():
+            if owner.poll() is None:
+                owner.terminate()
+            try:
+                owner.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                owner.kill()
+                owner.communicate(timeout=5)
+        self.addCleanup(close_client)
+        self.submissions.append(request)
+        wait_for_file(self.f.store)
+        wait_for_file(self.f.store / ".remote-v2")
+        wait_for_file(self.f.store / ".remote-v2" / request)
+        self.active(request)
+        record = json.loads((self.f.store / ".remote-v2" / request / "request.json").read_text())
+        run = Path(record["run"]).name
+        wait_for_file(self.sockets / (run + ".sock"))
+        before = self.tree.manifest(run)
+        result = self.tree.command(run, "notify", "native remote question")
+        self.assertEqual(result, {"returncode":0,"stdout":"","stderr":""})
+        self.f.local.wait_stderr_notice(owner, "native remote question")
+        self.assertIsNone(owner.poll())
+        self.assertFalse(select.select([owner.stdout], [], [], 0)[0])
+        steer = self.invoke("steer", request, "--operation-id", "live-question", "--task", "manager answer")
+        self.assertEqual(steer.returncode, 0, steer.stderr)
+        after = self.tree.manifest(run)
+        for key in ("task", "completion_gate", "revision", "native_goal", "thread_id"):
+            self.assertEqual(after.get(key), before.get(key), key)
+        self.tree.finish(run)
+        stdout, stderr = owner.communicate(timeout=20)
+        self.assertEqual(owner.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout)["manifest"]["status"], "completed")
+        self.assertNotIn("native remote question", stderr)
+        self.settled(request)
+        requests = [json.loads(line) for line in (self.f.store / run / "requests.jsonl").read_text().splitlines()]
+        self.assertEqual(sum(r.get("method") == "turn/start" for r in requests), 1)
+        self.assertFalse(any(r.get("method") == "turn/interrupt" for r in requests))
 
     def test_lost_submission_ack_preserves_one_execution_artifact_and_read_only_attach(self):
         request = "artifact-worker"

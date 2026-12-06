@@ -10,7 +10,8 @@ COMMANDS
   run          Start an assignment with a task and completion gate.
   resume       Continue a retained conversation or replace its assignment.
   goal         Set, edit, pause, resume, or clear a retained native Codex goal.
-  steer        Replace an active task and gate.
+  steer        Send a live message, or explicitly replace task and gate.
+  notify       Worker: durably notify its direct manager.
   interrupt    Stop a target, or settle its subtree with --recursive.
   tier         Publish standard|fast for subsequent local captures.
   read | path  Retrieve managed content or a local path.
@@ -39,6 +40,7 @@ TOPICS
   all | manual Full reference, including remote trust and recovery details.
 
 Run/resume wait without an execution deadline. Default output is a JSON receipt.
+Worker notifications arrive automatically on stderr during run/resume/wait.
 Inspect its status and handoff: completed, needs_decision, and incomplete differ.
 Help and version need no caller session, store, backend, or authentication.
 Help routing uses only the explicit forms above, including -h in place of --help.

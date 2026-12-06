@@ -94,6 +94,10 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                         server.send(claude::request(&id, "interrupt"))?;
                         stopping = Some(Instant::now() + Duration::from_secs(5));
                         pending_interrupt = Some((id, reply));
+                    } else if operation == "steer" && request["completion_gate"].is_null() {
+                        // Stream-json user input can queue a successor turn. It has no
+                        // expected-turn fence equivalent to Codex turn/steer.
+                        let _ = reply.send(json!({"status":"rejected","error":"Claude stream-json has no supported turn-fenced live message API; no input sent, no new turn started"}));
                     } else if operation == "steer" && !repair && pending_steer.is_none() {
                         let task = request["task"].as_str().filter(|s| !s.trim().is_empty());
                         let gate = request["completion_gate"]
