@@ -102,8 +102,12 @@ impl BatchOutput {
         }
     }
 
+    pub fn remaining_bytes(&self) -> usize {
+        self.max_bytes - self.payload_bytes
+    }
+
     pub fn admit(&mut self, item: Vec<u8>, source_bytes: usize) {
-        if source_bytes > self.max_bytes.saturating_sub(self.payload_bytes) {
+        if source_bytes > self.remaining_bytes() {
             self.byte_limited += 1;
         } else {
             self.payload_bytes += source_bytes;

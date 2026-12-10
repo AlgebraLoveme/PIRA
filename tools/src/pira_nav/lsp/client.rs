@@ -309,16 +309,25 @@ impl LspClient {
         byte_column: usize,
     ) -> Result<Vec<LspLocation>, String> {
         self.require_capability(self.capabilities.definition, "definition")?;
-        let result = self.position_request(
+        self.with_document(path, language, source, |client, uri| {
+            client.open_definition(uri, source, row, byte_column)
+        })
+    }
+
+    pub(super) fn open_definition(
+        &mut self,
+        uri: &str,
+        source: &str,
+        row: usize,
+        byte_column: usize,
+    ) -> Result<Vec<LspLocation>, String> {
+        let position = self.document_position(uri, source, row, byte_column)?;
+        let result = self.request(
             "textDocument/definition",
-            DocumentPosition {
-                path,
-                language,
-                source,
-                row,
-                byte_column,
-            },
-            None,
+            json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": position.line, "character": position.character}
+            }),
         )?;
         parse_locations(&result, true, self.encoding)
     }
@@ -510,7 +519,7 @@ impl LspClient {
             .ok_or_else(|| format!("LSP server does not advertise {name}"))
     }
 
-    fn with_document<T>(
+    pub(super) fn with_document<T>(
         &mut self,
         path: &Path,
         language: Language,

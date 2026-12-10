@@ -12,7 +12,7 @@ use crate::util::absolute_lexical;
 use batch::{BatchOutput, ShowIdentity};
 use std::io::Write;
 use std::path::Path;
-use target::{ParsedFileCache, SourceTarget, resolve_symbol};
+use target::{SourceTarget, resolve_symbol};
 
 const DEFAULT_SHOW_MAX_ITEMS: usize = 20;
 const DEFAULT_SHOW_MAX_BYTES: usize = 32 * 1024;
@@ -33,7 +33,7 @@ pub(crate) fn execute_show(
     lsp: &LspOptions,
     output: &mut dyn Write,
 ) -> CommandResult {
-    let mut parsed_files = ParsedFileCache::new();
+    let mut last_file = None;
     let mut resolver = StructuralResolver::new(lsp, cwd)?;
     if let Some(window) = options.window {
         if options.targets.len() != 1 {
@@ -56,8 +56,16 @@ pub(crate) fn execute_show(
         let start = line.saturating_sub(window).max(1);
         let end = line.saturating_add(window);
         let mut item = Vec::new();
-        let source_bytes =
-            render::render_line_range(&path, start, end, cwd, options.glance, &mut item)?;
+        let source_bytes = render::render_line_range(
+            &path,
+            start,
+            end,
+            cwd,
+            options
+                .glance
+                .then_some(options.max_bytes.unwrap_or(usize::MAX)),
+            &mut item,
+        )?;
         return write_single(output, &item, source_bytes, options.max_bytes);
     }
     let single = options.targets.len() == 1;
@@ -76,24 +84,25 @@ pub(crate) fn execute_show(
                 return usage("show --max-items does not apply to a single FILE target");
             }
         }
+        let limit = if single {
+            options.max_bytes.unwrap_or(usize::MAX)
+        } else {
+            batch.remaining_bytes()
+        };
+        let glance_limit = options.glance.then_some(limit);
         let Some(identity) = ShowIdentity::before_resolution(target, &source) else {
             let direct = single && options.max_bytes.is_none();
-            let (parsed, symbol) = match resolve_symbol(
-                &target.value,
-                explicit,
-                cwd,
-                &mut parsed_files,
-                &mut resolver,
-            ) {
-                Ok(found) => found,
-                Err(error) if direct => return Err(error),
-                Err(error) => {
-                    batch.fail(&target.value, error);
-                    continue;
-                }
-            };
+            let (parsed, symbol) =
+                match resolve_symbol(&target.value, explicit, cwd, &mut last_file, &mut resolver) {
+                    Ok(found) => found,
+                    Err(error) if direct => return Err(error),
+                    Err(error) => {
+                        batch.fail(&target.value, error);
+                        continue;
+                    }
+                };
             let render = |output: &mut dyn Write| {
-                render::symbol(target, parsed, symbol, cwd, options.glance, output)
+                render::symbol(target, parsed, symbol, cwd, glance_limit, output)
             };
             if direct {
                 return render(output).map(|_| ());
@@ -111,17 +120,12 @@ pub(crate) fn execute_show(
         };
         let render = |item: &mut Vec<u8>| match source {
             SourceTarget::File { path, lines } => {
-                render::file(target, &path, lines, cwd, options.glance, item)
+                render::file(target, &path, lines, cwd, glance_limit, item)
             }
             SourceTarget::Symbol => {
-                let (parsed, symbol) = resolve_symbol(
-                    &target.value,
-                    explicit,
-                    cwd,
-                    &mut parsed_files,
-                    &mut resolver,
-                )?;
-                render::symbol(target, parsed, symbol, cwd, options.glance, item)
+                let (parsed, symbol) =
+                    resolve_symbol(&target.value, explicit, cwd, &mut last_file, &mut resolver)?;
+                render::symbol(target, parsed, symbol, cwd, glance_limit, item)
             }
         };
         if single {

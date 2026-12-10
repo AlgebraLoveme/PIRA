@@ -189,6 +189,28 @@ impl LspService {
             })
     }
 
+    /// Stream each dependency reply to its consumer before requesting the next position.
+    pub(crate) fn import_definitions<T>(
+        &mut self,
+        path: &Path,
+        language: Language,
+        source: &str,
+        requests: impl Iterator<Item = (usize, usize, T)>,
+        mut consume: impl FnMut(T, Vec<LspLocation>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut requests = requests.peekable();
+        if requests.peek().is_none() {
+            return Ok(());
+        }
+        self.client(language)?
+            .with_document(path, language, source, |client, uri| {
+                for (row, col, item) in requests {
+                    consume(item, client.open_definition(uri, source, row, col)?)?;
+                }
+                Ok(())
+            })
+    }
+
     pub fn definition(
         &mut self,
         path: &Path,

@@ -46,6 +46,15 @@ while True:
     if method == "textDocument/didOpen" and config.get("open_log"):
         with Path(config["open_log"]).open("a") as log:
             log.write(message["params"]["textDocument"]["uri"] + "\n")
+    if config.get("dependency_events") and method in (
+            "textDocument/didOpen", "textDocument/definition", "textDocument/didClose"):
+        params = message["params"]
+        path = Path(url2pathname(urlparse(params["textDocument"]["uri"]).path))
+        event = f"{method.split('/')[-1]} {path.name}"
+        if "position" in params:
+            event += f":{params['position']['line']}:{params['position']['character']}"
+        with (root / ".events").open("a") as log:
+            log.write(event + "\n")
     if "id" not in message:
         continue
     result = None

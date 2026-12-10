@@ -5,11 +5,11 @@ use tree_sitter::Node;
 
 use crate::command::{CommandError, input_error, lsp_error};
 use crate::language::Language;
-use crate::lsp::{LspService, file_path_from_uri};
+use crate::lsp::{LspLocation, LspService, file_path_from_uri};
 use crate::model::ImportEdge;
 use crate::parse::{ParsedSyntax, parse_syntax};
 use crate::util::{
-    absolute_lexical, display_path, one_line, read_source, reject_symlink_components,
+    display_path, local_disk_path, one_line, read_source, reject_symlink_components,
 };
 
 const MAX_IMPORT_REFERENCES: usize = 10_000;
@@ -165,60 +165,88 @@ pub fn imports_from_path(
     }
     let (source, references) = extract_imports(path, language).map_err(input_error)?;
     service.require_definitions(language).map_err(lsp_error)?;
-    let mut output = Vec::with_capacity(references.len());
-    for reference in references {
-        let mut edge = ImportEdge {
-            source: path.to_path_buf(),
-            line: reference.line,
-            text: reference.text,
-            target: None,
-            target_label: reference.unsupported.into(),
-            resolution: "unsupported",
-        };
-        if let Some((row, column)) = reference.position {
-            let locations = service
-                .definition(path, language, &source, row, column)
-                .map_err(lsp_error)?;
-            let mut targets = BTreeSet::new();
-            let mut unsupported = false;
-            let mut blocked = false;
-            for location in locations {
-                let Some(target) = file_path_from_uri(&location.uri).map_err(lsp_error)? else {
-                    unsupported = true;
-                    continue;
-                };
-                let target = absolute_lexical(&target, root);
-                if !target.starts_with(root) || reject_symlink_components(&target).is_err() {
-                    blocked = true;
-                } else if !target.is_file() || target == path {
-                    // A server can return an import alias itself, a directory or a generated URI.
-                    // None establishes a distinct file dependency.
-                    unsupported = true;
-                } else {
-                    targets.insert(target);
-                }
-            }
-            let (resolution, label) = if blocked {
-                ("blocked", "outside-root-or-symlink")
-            } else if unsupported {
-                ("unsupported", "non-file-missing-or-self-definition")
-            } else if targets.len() > 1 {
-                ("ambiguous", "multiple-definition-files")
-            } else if let Some(target) = targets.into_iter().next() {
-                edge.target_label = display_path(&target, root);
-                edge.target = Some(target);
-                ("lsp", "")
-            } else {
-                ("unresolved", "no-definition")
-            };
-            edge.resolution = resolution;
-            if edge.target.is_none() {
-                edge.target_label = label.into();
-            }
-        }
-        output.push(edge);
+    let (positions, mut edges): (Vec<_>, Vec<_>) = references
+        .into_iter()
+        .map(|reference| {
+            (
+                reference.position,
+                ImportEdge {
+                    source: path.to_path_buf(),
+                    line: reference.line,
+                    text: reference.text,
+                    target: None,
+                    target_label: reference.unsupported.into(),
+                    resolution: "unsupported",
+                },
+            )
+        })
+        .unzip();
+    let requests = positions
+        .into_iter()
+        .zip(&mut edges)
+        .filter_map(|(position, edge)| position.map(|(row, col)| (row, col, edge)));
+    service
+        .import_definitions(path, language, &source, requests, |edge, locations| {
+            resolve_import(edge, root, locations)
+        })
+        .map_err(lsp_error)?;
+    Ok(edges)
+}
+
+// Pure admission check: never inspect rejected server paths, even their prefixes.
+fn dependency_path_in_root(target: &Path, root: &Path) -> Option<PathBuf> {
+    if !target.is_absolute() || target.components().any(|part| part == Component::ParentDir) {
+        return None;
     }
-    Ok(output)
+    let relative = target.strip_prefix(local_disk_path(root).as_ref()).ok()?;
+    Some(root.join(relative.components().collect::<PathBuf>()))
+}
+
+fn resolve_import(
+    edge: &mut ImportEdge,
+    root: &Path,
+    locations: Vec<LspLocation>,
+) -> Result<(), String> {
+    let mut targets = BTreeSet::new();
+    let mut unsupported = false;
+    let mut blocked = false;
+    for location in locations {
+        let Some(target) = file_path_from_uri(&location.uri)? else {
+            unsupported = true;
+            continue;
+        };
+        let Some(target) = dependency_path_in_root(&target, root) else {
+            blocked = true;
+            continue;
+        };
+        if reject_symlink_components(&target).is_err() {
+            blocked = true;
+        } else if !target.is_file() || target == edge.source {
+            // A server can return an import alias itself, a directory or a generated URI.
+            // None establishes a distinct file dependency.
+            unsupported = true;
+        } else {
+            targets.insert(target);
+        }
+    }
+    let (resolution, label) = if blocked {
+        ("blocked", "outside-root-or-symlink")
+    } else if unsupported {
+        ("unsupported", "non-file-missing-or-self-definition")
+    } else if targets.len() > 1 {
+        ("ambiguous", "multiple-definition-files")
+    } else if let Some(target) = targets.into_iter().next() {
+        edge.target_label = display_path(&target, root);
+        edge.target = Some(target);
+        ("lsp", "")
+    } else {
+        ("unresolved", "no-definition")
+    };
+    edge.resolution = resolution;
+    if edge.target.is_none() {
+        edge.target_label = label.into();
+    }
+    Ok(())
 }
 
 fn extract_imports(
@@ -1003,6 +1031,21 @@ mod tests {
     use crate::language::Language;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn dependency_targets_require_lexical_membership_without_parent_components() {
+        let root = std::env::current_dir().unwrap().join("scope");
+        let local = root.join("pkg/item.rs");
+        assert_eq!(super::dependency_path_in_root(&local, &root), Some(local));
+        for path in [
+            root.with_file_name("scope-other").join("item.rs"),
+            root.join("pkg/../item.rs"),
+            root.join("../scope/item.rs"),
+            PathBuf::from("item.rs"),
+        ] {
+            assert_eq!(super::dependency_path_in_root(&path, &root), None);
+        }
+    }
 
     #[test]
     fn bundled_import_syntax_retains_references_or_explicit_unsupported_occurrences() {

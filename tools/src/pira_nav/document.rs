@@ -42,65 +42,50 @@ pub fn collect(tree: &Tree, language: Language, source: &str) -> DocumentSymbols
     }
 }
 
-#[derive(Clone)]
-struct MarkdownHeading {
+struct MarkdownHeading<'a> {
     level: usize,
-    title: String,
+    title: &'a str,
     start_byte: usize,
     heading_end_byte: usize,
     start_row: usize,
 }
 
 pub fn collect_markdown(source: &str) -> DocumentSymbols {
-    let headings = markdown_headings(source);
-    let mut truncated = headings.len() > MAX_DOCUMENT_SYMBOLS;
-    // Determine boundaries before applying the output inventory limit.
-    let mut ends = vec![source.len(); headings.len()];
+    let mut symbols = Vec::<Symbol>::new();
     let mut open = Vec::<usize>::new();
-    for (index, heading) in headings.iter().enumerate() {
+    let mut truncated = false;
+    let mut text_bytes = 0;
+    for heading in markdown_headings(source) {
         while open
             .last()
-            .is_some_and(|previous| headings[*previous].level >= heading.level)
+            .is_some_and(|i| symbols[*i].depth + 1 >= heading.level)
         {
-            ends[open.pop().unwrap()] = heading.start_byte;
+            close_section(
+                source,
+                &mut symbols[open.pop().unwrap()],
+                heading.start_byte,
+                heading.start_row,
+            );
         }
-        open.push(index);
-    }
-    let line_starts: Vec<_> = std::iter::once(0)
-        .chain(
-            source
-                .bytes()
-                .enumerate()
-                .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
-        )
-        .collect();
-    let mut hierarchy = Vec::<(usize, String)>::new();
-    let mut symbols = Vec::with_capacity(headings.len().min(MAX_DOCUMENT_SYMBOLS));
-    let mut text_bytes = 0usize;
-    for (index, heading) in headings.iter().take(MAX_DOCUMENT_SYMBOLS).enumerate() {
-        while hierarchy
-            .last()
-            .is_some_and(|(level, _)| *level >= heading.level)
-        {
-            hierarchy.pop();
-        }
-        hierarchy.push((heading.level, heading.title.clone()));
-        if hierarchy.iter().map(|(_, name)| name.len()).sum::<usize>()
-            > MAX_SYMBOL_TEXT_BYTES.saturating_sub(text_bytes)
-        {
+        if truncated || symbols.len() == MAX_DOCUMENT_SYMBOLS {
             truncated = true;
-            break;
+            if open.is_empty() {
+                break;
+            }
+            continue;
         }
-        let path = SymbolPath::from_names(hierarchy.iter().map(|(_, title)| title.clone()));
-        let qualified_name = path.canonical();
-        let legacy_qualified_name = hierarchy
+        let title = markdown_title(heading.title, heading.level);
+        let names = open
             .iter()
-            .map(|(_, title)| title.as_str())
-            .collect::<Vec<_>>()
-            .join(" > ");
-        let end_byte = trim_markdown_section_end(source, heading.heading_end_byte, ends[index]);
-        let end_row = line_starts.partition_point(|start| *start <= end_byte) - 1;
-        let end_column = end_byte - line_starts[end_row];
+            .map(|i| symbols[*i].signature.as_str())
+            .chain(std::iter::once(title.as_ref()));
+        if names.clone().map(str::len).sum::<usize>() > MAX_SYMBOL_TEXT_BYTES - text_bytes {
+            truncated = true;
+            continue;
+        }
+        let path = SymbolPath::from_names(names.clone().map(str::to_owned));
+        let qualified_name = path.canonical();
+        let legacy_qualified_name = names.collect::<Vec<_>>().join(" > ");
         let symbol = Symbol {
             kind: match heading.level {
                 1 => "heading1",
@@ -113,82 +98,102 @@ pub fn collect_markdown(source: &str) -> DocumentSymbols {
             path,
             qualified_name,
             legacy_qualified_name,
-            signature: heading.title.clone(),
+            signature: title.into_owned(),
             name_position: None,
             start_byte: heading.start_byte,
-            end_byte,
+            // Minimum end until closed by a peer, ancestor or EOF.
+            end_byte: heading.heading_end_byte,
             start_row: heading.start_row,
             start_column: 0,
-            end_row,
-            end_column,
+            end_row: 0,
+            end_column: 0,
             depth: heading.level - 1,
         };
-        if symbol.text_bytes() > MAX_SYMBOL_TEXT_BYTES.saturating_sub(text_bytes) {
+        if symbol.text_bytes() > MAX_SYMBOL_TEXT_BYTES - text_bytes {
             truncated = true;
-            break;
+            continue;
         }
         text_bytes += symbol.text_bytes();
+        open.push(symbols.len());
         symbols.push(symbol);
+    }
+    if !open.is_empty() {
+        let end_row = source.bytes().filter(|b| *b == b'\n').count();
+        for index in open {
+            close_section(source, &mut symbols[index], source.len(), end_row);
+        }
     }
     DocumentSymbols { symbols, truncated }
 }
 
-fn markdown_headings(source: &str) -> Vec<MarkdownHeading> {
-    let mut headings = Vec::new();
-    let mut fence = None::<(u8, usize)>;
-    let mut previous = None::<(usize, usize, String)>;
-    let mut offset = 0usize;
-    for (row, raw_line) in source.split_inclusive('\n').enumerate() {
-        let line = raw_line.trim_end_matches(['\n', '\r']);
-        let line_end = offset + raw_line.len();
-        let content_end = offset + line.len();
-        if let Some((marker, length, closing)) = markdown_fence(line) {
-            match fence {
-                Some((open_marker, open_length))
-                    if closing && marker == open_marker && length >= open_length =>
-                {
-                    fence = None;
-                }
-                None => fence = Some((marker, length)),
-                _ => {}
-            }
-            previous = None;
-            offset = line_end;
-            continue;
-        }
-        if fence.is_some() {
-            previous = None;
-            offset = line_end;
-            continue;
-        }
-        if let Some((level, title)) = markdown_atx_heading(line) {
-            headings.push(MarkdownHeading {
-                level,
-                title,
-                start_byte: offset,
-                heading_end_byte: content_end,
-                start_row: row,
-            });
-            previous = None;
-        } else if let Some(level) = markdown_setext_level(line) {
-            if let Some((start_byte, start_row, title)) = previous.take() {
-                headings.push(MarkdownHeading {
-                    level,
-                    title,
-                    start_byte,
-                    heading_end_byte: content_end,
-                    start_row,
-                });
-            }
-        } else {
-            previous = markdown_setext_candidate(line).map(|title| (offset, row, title));
-        }
-        offset = line_end;
-    }
-    headings
+fn close_section(source: &str, symbol: &mut Symbol, boundary: usize, row: usize) {
+    let end = trim_markdown_section_end(source, symbol.end_byte, boundary);
+    symbol.end_byte = end;
+    symbol.end_row = row
+        - source[end..boundary]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count();
+    symbol.end_column = source[..end].rsplit('\n').next().unwrap().len();
 }
 
-fn markdown_atx_heading(line: &str) -> Option<(usize, String)> {
+fn markdown_headings(source: &str) -> impl Iterator<Item = MarkdownHeading<'_>> {
+    let mut fence = None::<(u8, usize)>;
+    let mut previous = None::<(usize, usize, &str)>;
+    let mut offset = 0usize;
+    source
+        .split_inclusive('\n')
+        .enumerate()
+        .filter_map(move |(row, raw_line)| {
+            let line = raw_line.trim_end_matches(['\n', '\r']);
+            let line_end = offset + raw_line.len();
+            let content_end = offset + line.len();
+            let line_start = offset;
+            offset = line_end;
+            if let Some((marker, length, closing)) = markdown_fence(line) {
+                match fence {
+                    Some((open_marker, open_length))
+                        if closing && marker == open_marker && length >= open_length =>
+                    {
+                        fence = None;
+                    }
+                    None => fence = Some((marker, length)),
+                    _ => {}
+                }
+                previous = None;
+                return None;
+            }
+            if fence.is_some() {
+                previous = None;
+                return None;
+            }
+            if let Some((level, title)) = markdown_atx_heading(line) {
+                previous = None;
+                Some(MarkdownHeading {
+                    level,
+                    title,
+                    start_byte: line_start,
+                    heading_end_byte: content_end,
+                    start_row: row,
+                })
+            } else if let Some(level) = markdown_setext_level(line) {
+                previous
+                    .take()
+                    .map(|(start_byte, start_row, title)| MarkdownHeading {
+                        level,
+                        title,
+                        start_byte,
+                        heading_end_byte: content_end,
+                        start_row,
+                    })
+            } else {
+                previous = markdown_setext_candidate(line).map(|title| (line_start, row, title));
+                None
+            }
+        })
+}
+
+fn markdown_atx_heading(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim_start_matches(' ');
     if line.len().saturating_sub(trimmed.len()) > 3 {
         return None;
@@ -212,7 +217,7 @@ fn markdown_atx_heading(line: &str) -> Option<(usize, String)> {
     {
         title = without_hashes.trim_end();
     }
-    Some((level, markdown_title(title, level)))
+    Some((level, title))
 }
 
 fn markdown_setext_level(line: &str) -> Option<usize> {
@@ -234,21 +239,21 @@ fn markdown_setext_level(line: &str) -> Option<usize> {
     }
 }
 
-fn markdown_setext_candidate(line: &str) -> Option<String> {
+fn markdown_setext_candidate(line: &str) -> Option<&str> {
     let trimmed = line.trim();
     (!trimmed.is_empty()
         && line
             .len()
             .saturating_sub(line.trim_start_matches(' ').len())
             <= 3)
-        .then(|| trimmed.to_string())
+        .then_some(trimmed)
 }
 
-fn markdown_title(title: &str, level: usize) -> String {
+fn markdown_title(title: &str, level: usize) -> Cow<'_, str> {
     if title.is_empty() {
-        format!("(untitled h{level})")
+        Cow::Owned(format!("(untitled h{level})"))
     } else {
-        title.to_string()
+        Cow::Borrowed(title)
     }
 }
 
@@ -812,6 +817,30 @@ mod tests {
         assert_eq!(section.end_byte, boundary - 1);
         assert_eq!(section.end_row, MAX_DOCUMENT_SYMBOLS);
         assert!(!source[..section.end_byte].contains("UNRELATED"));
+    }
+
+    #[test]
+    fn markdown_accepts_exact_symbol_and_text_caps() {
+        let count = collect_markdown(&"# A\n".repeat(MAX_DOCUMENT_SYMBOLS));
+        assert!(!count.truncated);
+        assert_eq!(count.symbols.len(), MAX_DOCUMENT_SYMBOLS);
+
+        // A plain root title occupies four copies in the symbol record.
+        let mut source = format!(
+            "# {}\r\n",
+            "a".repeat(crate::model::MAX_SYMBOL_TEXT_BYTES / 4)
+        );
+        let exact = collect_markdown(&source);
+        assert_eq!(exact.symbols.len(), 1);
+        assert!(!exact.truncated);
+
+        source.push_str("## rejected\r\nbody α\r\n\r\nPeer\r\n====\r\n");
+        let clipped = collect_markdown(&source);
+        assert!(clipped.truncated);
+        assert_eq!(clipped.symbols.len(), 1);
+        let root = &clipped.symbols[0];
+        assert_eq!(root.end_byte, source.find("α").unwrap() + "α".len());
+        assert_eq!((root.end_row, root.end_column), (2, "body α".len()));
     }
 
     #[test]

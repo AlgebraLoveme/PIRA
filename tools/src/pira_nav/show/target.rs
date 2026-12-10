@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::command::{CommandError, input_error, language_for, parse_location};
@@ -10,8 +9,6 @@ use crate::structural::StructuralResolver;
 use crate::util::{
     PathExpectation, absolute_lexical, display_path, missing_path_message, quote_metadata,
 };
-
-pub(super) type ParsedFileCache = BTreeMap<(PathBuf, Language), Result<ParsedFile, (i32, String)>>;
 
 pub(super) enum SourceTarget {
     File {
@@ -46,7 +43,7 @@ pub(super) fn resolve_symbol<'a>(
     target: &str,
     explicit: Option<Language>,
     cwd: &Path,
-    parsed_files: &'a mut ParsedFileCache,
+    last_file: &'a mut Option<ParsedFile>,
     resolver: &mut StructuralResolver,
 ) -> Result<(&'a ParsedFile, &'a Symbol), CommandError> {
     let (path, language, selector) = if target.starts_with("pira://") {
@@ -85,48 +82,57 @@ pub(super) fn resolve_symbol<'a>(
         let language = language_for(&path, explicit)?;
         (path, language, None)
     };
-    let key = (path, language);
-    if !parsed_files.contains_key(&key) {
-        let parsed = resolver.resolve_path(&key.0, key.1);
-        parsed_files.insert(key.clone(), parsed);
-    }
-    let parsed = match parsed_files
-        .get(&key)
-        .expect("show parse was inserted before target resolution")
+    // Failed lookups do not consume a batch item. Keep only the last successful parse;
+    // returning to a file after parsing another one reads it again.
+    if !last_file
+        .as_ref()
+        .is_some_and(|file| file.path == path && file.language == language)
     {
-        Ok(parsed) => parsed,
-        Err(error) => return Err(error.clone()),
-    };
+        *last_file = Some(resolver.resolve_path(&path, language)?);
+    }
+    let parsed = last_file.as_ref().expect("current file was parsed");
     let symbol_index = if let Some(selector) = &selector {
-        parsed
-            .symbols
-            .iter()
-            .position(|symbol| {
-                selector.matches(
-                    symbol,
-                    Some(
-                        parsed
-                            .source
-                            .get(symbol.start_byte..symbol.end_byte)
-                            .unwrap_or_default(),
-                    ),
-                )
-            })
-            .ok_or_else(|| {
-                (
-                    4,
-                    format!(
-                        "stale selector: symbol or source version no longer exists: {}",
-                        selector.qualified
-                    ),
-                )
-            })?
+        let mut matches = parsed.symbols.iter().enumerate().filter(|(_, symbol)| {
+            selector.matches(
+                symbol,
+                parsed.source.get(symbol.start_byte..symbol.end_byte),
+            )
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err((
+                3,
+                format!(
+                    "ambiguous selector: multiple matching declarations of {}; use an exact line range (FILE:START-END)",
+                    selector.qualified
+                ),
+            ));
+        }
+        if parsed.symbols_truncated {
+            return Err((
+                3,
+                format!(
+                    "cannot resolve selector for {}: symbol inventory is truncated; use an exact line range (FILE:START-END)",
+                    selector.qualified
+                ),
+            ));
+        }
+        let (index, _) = first.ok_or_else(|| {
+            (
+                4,
+                format!(
+                    "stale selector: symbol or source version no longer exists: {}",
+                    selector.qualified
+                ),
+            )
+        })?;
+        index
     } else if let Some((_, qualified)) = split_existing_symbol_target(target, cwd) {
         if parsed.symbols_truncated {
             return Err((
                 3,
                 format!(
-                    "cannot establish uniqueness of {qualified}: symbol inventory is truncated; use an exact line range or a freshness-checked selector"
+                    "cannot establish uniqueness of {qualified}: symbol inventory is truncated; use an exact line range (FILE:START-END)"
                 ),
             ));
         }

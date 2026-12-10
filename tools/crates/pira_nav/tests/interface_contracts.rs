@@ -1698,3 +1698,110 @@ fn cpp_explicit_global_and_relative_anchors_preserve_distinct_identity_and_selec
         }
     }
 }
+
+#[test]
+fn identical_declarations_require_a_range_but_distinct_source_selectors_still_resolve() {
+    let s = Sandbox::new();
+    s.write("same.rs", "fn a() {}\nfn a() {}\nfn a() { return; }\n");
+    let outline = s.text(&["outline", "same.rs", "--selectors"]);
+    let selectors: Vec<_> = outline
+        .split_whitespace()
+        .filter_map(|s| s.strip_prefix("selector="))
+        .collect();
+    assert_eq!(selectors.len(), 3);
+    assert_eq!(selectors[0], selectors[1]);
+    let ambiguous = s.run(&["show", selectors[0]]);
+    assert_eq!(ambiguous.status.code(), Some(3));
+    let diagnostic = String::from_utf8(ambiguous.stderr).unwrap();
+    assert!(
+        diagnostic.contains("ambiguous selector") && diagnostic.contains("FILE:START-END"),
+        "{diagnostic}"
+    );
+    assert!(s.text(&["show", "same.rs:2-2"]).contains("range=L2-L2"));
+    assert!(s.text(&["show", selectors[2]]).contains("return;"));
+}
+
+#[test]
+fn truncated_inventory_cannot_prove_selector_uniqueness_or_staleness() {
+    let s = Sandbox::new();
+    s.write("cap.md", "# first\n# last\n");
+    let outline = s.text(&["outline", "cap.md", "--selectors"]);
+    let selectors: Vec<_> = outline
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("selector="))
+        .collect();
+    assert_eq!(selectors.len(), 2);
+    // The 20,000-heading cap retains the first match but not its identical duplicate or last.
+    s.write(
+        "cap.md",
+        &format!("# first\n{}# first\n# last\n", "# x\n".repeat(19_999)),
+    );
+    for target in [selectors[0], selectors[1], "cap.md::first"] {
+        let failed = s.run(&["show", target]);
+        assert_eq!(failed.status.code(), Some(3));
+        let diagnostic = String::from_utf8(failed.stderr).unwrap();
+        assert!(
+            diagnostic.contains("inventory is truncated") && diagnostic.contains("FILE:START-END"),
+            "{diagnostic}"
+        );
+    }
+    assert!(
+        s.text(&["show", "cap.md:20001-20002"])
+            .contains("# first\n# last\n")
+    );
+    s.write("cap.md", "# first\n");
+    assert!(s.text(&["show", selectors[0]]).contains("# first\n"));
+    assert_eq!(s.run(&["show", selectors[1]]).status.code(), Some(4));
+}
+
+#[test]
+fn ecmascript_unicode_line_continuations_join_method_names() {
+    let s = Sandbox::new();
+    for (sep, quote) in [('\u{2028}', '"'), ('\u{2029}', '\'')] {
+        s.write(
+            "names.js",
+            &format!("class C {{ {quote}be\\{sep}fore{quote}() {{}} }}"),
+        );
+        assert!(
+            s.text(&["show", "names.js::C::before", "--native"])
+                .contains("kind=method")
+        );
+    }
+}
+
+#[test]
+fn glance_uses_remaining_escaped_bytes_without_hiding_later_errors_or_empty_items() {
+    let s = Sandbox::new();
+    s.write("one.txt", "a\n");
+    s.write("esc.txt", "b\r!\n");
+    s.write("empty.txt", "");
+    // First glance costs 7 bytes; escaped second glance costs 13.
+    let args = [
+        "show",
+        "one.txt",
+        "esc.txt",
+        "esc.txt",
+        "one.txt:4-5",
+        "empty.txt",
+        "--glance",
+        "--max-bytes",
+    ];
+    let run = |limit| {
+        let mut a = args.to_vec();
+        a.push(limit);
+        s.text(&a)
+    };
+    let full = run("20");
+    assert!(
+        full.contains("shown=3 failed=1 complete=0 duplicates=1")
+            && full.contains("controls_escaped=1"),
+        "{full}"
+    );
+    let limited = run("19");
+    assert!(
+        limited.contains("shown=2 failed=1 complete=0 duplicates=1 omitted=1 byte_limited=1")
+            && limited.contains("range=empty")
+            && !limited.contains("controls_escaped"),
+        "{limited}"
+    );
+}

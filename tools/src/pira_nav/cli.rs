@@ -1,7 +1,7 @@
 #[cfg(test)]
 use crate::show::{
     ShowFileSlice, parse_show_options,
-    render::{GLANCE_LINE_PREFIX_BYTES, render_glance, select_line_range, source_line_count},
+    render::{select_line_range, source_line_count},
 };
 use crate::show::{command_show, render::render_text_range};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque};
@@ -1337,7 +1337,7 @@ fn command_symbols(
                     row.symbol.start_row + 1,
                     row.symbol.end_row + usize::from(row.symbol.end_column > 0),
                     cwd,
-                    false,
+                    None,
                     &mut source,
                 )?;
                 if source_bytes > SYMBOL_UNIQUE_MAX_BYTES
@@ -2883,11 +2883,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        DependencyTraversal, GLANCE_LINE_PREFIX_BYTES, ShowFileSlice, alternate_dependencies,
-        command_show, help_requested, outline_display_name, parse_dependency_options,
-        parse_import_options, parse_location, parse_map_options, parse_selector,
-        parse_show_options, parse_symbol_options, render_glance, select_line_range,
-        source_line_count,
+        DependencyTraversal, ShowFileSlice, alternate_dependencies, command_show, help_requested,
+        outline_display_name, parse_dependency_options, parse_import_options, parse_location,
+        parse_map_options, parse_selector, parse_show_options, parse_symbol_options,
+        select_line_range, source_line_count,
     };
     use crate::language::Language;
     use crate::lsp_options::LspOptions;
@@ -2923,17 +2922,6 @@ mod tests {
         let (rendered, count) = escape_untrusted_text("a\tb\n\u{1b}c\0");
         assert_eq!(rendered, "a\tb\n\\u{1b}c\\u{0}");
         assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn glance_bounds_physical_lines_at_utf8_boundaries() {
-        let source = format!("{}\nshort\r\n", "y".repeat(159) + "界tail");
-        let (rendered, clipped_lines) = render_glance(&source, 7, GLANCE_LINE_PREFIX_BYTES);
-        assert!(rendered.starts_with(&format!("L7 | {}", "y".repeat(159))));
-        assert!(!rendered.contains('界'));
-        assert!(rendered.contains("[clipped line_bytes=166]"));
-        assert!(rendered.ends_with("L8 | short\n"));
-        assert_eq!(clipped_lines, 1);
     }
 
     #[test]

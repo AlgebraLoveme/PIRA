@@ -359,6 +359,41 @@ fn structural_lsp_root_blocks_exposure_but_not_native_reads() {
 }
 
 #[test]
+fn dependency_requests_share_one_document_until_success_or_error() {
+    let f = Fixture::new();
+    f.write("a.py", "import café, c\n");
+    f.write("b.py", "import missing, unqueried\n");
+    f.write("c.py", "import a\n");
+    let config = json!({"dependency_events": true, "positions": {
+        "a.py:0:7": ["b.py"], "a.py:0:13": ["c.py"],
+        "b.py:0:7": [{}], "c.py:0:7": ["a.py"]
+    }});
+    let out = f.run(&["deps", "a.py", "--direction", "imports"], config);
+    assert!(out.contains("failed=1 complete=0"), "{out}");
+    assert!(out.contains("error file=\"b.py\""), "{out}");
+    let edges: Vec<_> = out
+        .lines()
+        .filter(|line| line.starts_with("edge "))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            r#"edge depth=1 direction=import from="a.py" to="b.py" line=1"#,
+            r#"edge depth=1 direction=import from="a.py" to="c.py" line=1"#,
+            r#"edge depth=2 direction=import from="c.py" to="a.py" line=1"#,
+        ]
+    );
+    // The last request is a barrier: both earlier closes must already have reached the peer.
+    let events = fs::read_to_string(f.0.join(".events")).unwrap();
+    assert_eq!(
+        events.trim_end_matches("didClose c.py\n"),
+        "didOpen a.py\ndefinition a.py:0:7\ndefinition a.py:0:13\ndidClose a.py\n\
+         didOpen b.py\ndefinition b.py:0:7\ndidClose b.py\n\
+         didOpen c.py\ndefinition c.py:0:7\n"
+    );
+}
+
+#[test]
 fn python_members_and_unicode_aliases_use_original_reference_positions() {
     let f = Fixture::new();
     f.write(

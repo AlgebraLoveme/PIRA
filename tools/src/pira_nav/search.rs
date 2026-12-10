@@ -25,7 +25,8 @@ const MAX_ITEMS: usize = 10_000;
 const DEFAULT_ITEMS: usize = 48;
 const DEFAULT_MAX_PER_QUERY: usize = 8;
 const DEFAULT_BYTES: usize = 8 * 1024;
-const RETAINED_HITS_PER_FILE: usize = 256;
+const DEFAULT_HIT_PREFIX: usize = 256;
+const EXTRA_HIT_SLOTS: usize = 10_000;
 const MAX_MISSING_ROOTS_SHOWN: usize = 8;
 const MAX_SNIPPET_LINE_BYTES: usize = 512;
 
@@ -160,6 +161,15 @@ pub fn run(
         }
     }
     let paths = path_set.into_iter().collect::<Vec<_>>();
+    // Divide only extra capacity among discovered paths, independent of scan order.
+    // Keep the legacy prefix and best-per-query representatives at ordinary limits.
+    let requested = options
+        .max_items
+        .min(options.max_per_query * options.patterns.len());
+    let hit_prefix = requested.clamp(
+        DEFAULT_HIT_PREFIX,
+        DEFAULT_HIT_PREFIX + EXTRA_HIT_SLOTS / paths.len().max(1),
+    );
     let results = crate::util::map_ordered(&paths, |path| match read_text(path) {
         Ok(text) => Ok(scan(
             path,
@@ -167,6 +177,7 @@ pub fn run(
             &text,
             &engine,
             options.mode,
+            hit_prefix,
         )),
         Err(kind) => Err(Skip {
             kind,
@@ -287,6 +298,12 @@ pub fn run(
         Mode::Count => render_counts(&scans, &options, cwd, output)?,
         Mode::Snippets => render_snippets(&scans, &options, cwd, output)?,
     };
+    if options.mode == Mode::Snippets {
+        let dropped: usize = scans.iter().map(|s| s.matching_lines - s.hits.len()).sum();
+        if dropped > 0 {
+            writeln!(output, "retention_limited=1 prefix_per_file={hit_prefix} extra_slots_shared={EXTRA_HIT_SLOTS} candidates_omitted={dropped}; best per pattern also retained; narrow paths or patterns").map_err(output_error)?;
+        }
+    }
     render_query_summary(&scans, &options, &shown_per_query, output)?;
     Ok(())
 }
@@ -751,6 +768,7 @@ fn scan(
     text: &TextFile,
     engine: &Engine,
     mode: Mode,
+    hit_prefix: usize,
 ) -> Scan {
     let mut matching_lines = 0;
     let mut query_counts = vec![0; engine.expressions.len()];
@@ -798,7 +816,7 @@ fn scan(
                 representatives[*query] = Some(hit.clone());
             }
         }
-        if hits.len() < RETAINED_HITS_PER_FILE {
+        if hits.len() < hit_prefix {
             hits.push(hit);
         }
     }
@@ -1659,6 +1677,43 @@ mod tests {
                 assert!(message.starts_with(option), "{message}");
             }
         }
+    }
+
+    #[test]
+    fn requested_snippets_cross_the_legacy_candidate_limit() {
+        let sandbox = Sandbox::new("snippet-capacity");
+        let path = sandbox.path().join("rows.txt");
+        fs::write(&path, "needle\n".repeat(257)).unwrap();
+        let args = ["needle", "rows.txt", "--limit", "257", "--max-bytes", "1"].map(str::to_string);
+        let mut output = Vec::new();
+        run(&args, None, sandbox.path(), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("matching_lines=257"));
+        assert_eq!(output.matches("source_omitted=byte_budget").count(), 257);
+        assert!(output.contains("line=257 column=1"));
+        assert!(!output.contains("matches_omitted="));
+    }
+
+    #[test]
+    fn shared_prefix_limit_reports_excluded_rows_not_late_representatives() {
+        let sandbox = Sandbox::new("shared-capacity");
+        // 40 paths: 256 + 10,000 / 40 = 506 prefix rows.
+        for index in 1..40 {
+            fs::write(sandbox.path().join(format!("empty{index}")), "").unwrap();
+        }
+        let source = format!("{}fn needle() {{}}\n", "needle\n".repeat(507));
+        fs::write(sandbox.path().join("dense.rs"), source).unwrap();
+        let args = ["needle", ".", "--limit", "508", "--max-bytes", "1"].map(str::to_string);
+        let mut output = Vec::new();
+        run(&args, None, sandbox.path(), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("matching_lines=508"));
+        assert!(output.contains("matches_omitted=1"));
+        assert!(output.contains(
+            "retention_limited=1 prefix_per_file=506 extra_slots_shared=10000 candidates_omitted=1"
+        ));
+        assert!(output.lines().nth(1).unwrap().contains("line=508 column=4"));
+        assert!(!output.contains("line=507 column="));
     }
 
     #[test]

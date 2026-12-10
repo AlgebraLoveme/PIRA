@@ -67,6 +67,7 @@ pub(crate) fn decode(raw: &str, dialect: Dialect) -> Option<String> {
                         }
                         continue;
                     }
+                    '\u{2028}' | '\u{2029}' if javascript => continue,
                     '0' if yaml || javascript => '\0',
                     'a' if yaml => '\u{7}',
                     'b' => '\u{8}',
