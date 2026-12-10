@@ -184,6 +184,9 @@ pub fn wait(args: &[String]) -> Result<(), String> {
     loop {
         let manifest = crate::lifecycle::read_json(&run.join("manifest.json"))?;
         if manifest["status"] != "running" {
+            if !crate::lifecycle::settlement::terminal(&manifest["status"]) {
+                return Err("terminal status missing/unknown; inspect retained manifest".into());
+            }
             drop(updates);
             println!(
                 "{}",

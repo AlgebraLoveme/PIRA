@@ -1081,6 +1081,7 @@ fn ordinary(route: &Route, args: &[String], target: usize) -> Result<(), String>
         let mut initial = initial;
         initial.detach = detach;
         let result = reconcile_submission(route, &initial, &context, &route.envelope)?;
+        drop(_lock);
         let result = if detach {
             result
         } else {
@@ -1091,7 +1092,7 @@ fn ordinary(route: &Route, args: &[String], target: usize) -> Result<(), String>
             &initial,
             issuer,
             &result,
-            output_mode(&forwarded, "artifact")?,
+            output_mode(&initial.args, "artifact")?,
         );
     }
     let pending = route.pending(op, issuer)?;

@@ -61,6 +61,10 @@ if op == "read" and grant["args"] == ["read"] and steps.exists():
             "host-key": "Host key verification failed.\n",
         }[observation])
         sys.exit(255)
+    if observation == "barrier":
+        with socket.create_connection(tuple(json.loads(os.environ["TEAM_RECOVERY_BARRIER"])), timeout=15) as peer:
+            peer.sendall(b"1")
+            assert peer.recv(1) == b"1"
     if observation == "protocol":
         print('{"version":1,"ok":true}')
         sys.exit(0)
@@ -106,7 +110,7 @@ else:
     def view(run_id):
         run = runs[run_id]
         return {"request_id":request, "run_id":run_id, "accepted":True,
-                "supervisor":"unknown", "operation_result":{"ok":True},
+                "supervisor":"unknown", "operation_result":None if run["manifest"]["status"] == "running" else {"ok":True},
                 "manifest":run["manifest"], "notifications":run.get("notifications", []), "control_target":{
                     "revision":run["manifest"]["revision"], "subtree_epoch":0,
                     "control_epoch":"fixture-epoch", "turn_id":"fixture-turn"},
@@ -152,6 +156,9 @@ else:
                             "parent_run_id":None, "allow_subteam":"--allow-subteam" in grant["args"], "revision":1,
                             "status":"completed", "task":task(grant["args"])}
                 runs[run_id] = {"manifest":manifest, "handoff":"ANSWER " + manifest["task"], "files":{}}
+                if os.environ.get("TEAM_RECOVERY_BARRIER"):
+                    manifest["status"] = "running"
+                    steps.write_text(json.dumps(["barrier"]))
             else:
                 assert grant["args"][0] == "resume"
                 run_id = requests[grant["run_request"]]["run_id"]
@@ -190,6 +197,8 @@ else:
                 runs[run_id]["manifest"]["task"] = task(grant["args"])
                 runs[run_id]["handoff"] = "ANSWER " + task(grant["args"])
             elif op == "interrupt":
+                if runs[run_id]["manifest"]["status"] == "running":
+                    runs[run_id]["handoff"] = "INTERRUPTED " + runs[run_id]["manifest"]["task"]
                 runs[run_id]["manifest"]["status"] = "interrupted"
     else:
         raise AssertionError("unexpected fixture operation: " + op)
@@ -1044,6 +1053,65 @@ stdout = json.dumps(reply)
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertEqual(recovered.stdout, "ANSWER not accepted yet")
         self.assertTrue(all(g["args"][0] == "run" for g in self.submissions()))
+
+    def test_unaccepted_launch_recovery_delivers_original_signed_answer(self):
+        self.f.env["TEAM_ROUTING_DROP"] = "submit-before"
+        task = "signed answer λ"
+        first = self.launch(task, "--output", "answer")
+        self.assertNotEqual(first.returncode, 0)
+        original, = self.submissions()
+        run = "remote-" + original["nonce"]
+        self.assertIn(run, first.stderr)
+        changed = self.ordinary("resume", run, "--output", "artifact")
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn("without changed task/options", changed.stderr)
+        self.assertEqual(self.submissions(), [original])
+
+        recovered = self.ordinary("resume", run)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(recovered.stdout, "ANSWER " + task)
+        _, replay = self.submissions()
+        self.assert_same_operation(original, replay)
+        fetch, = [g for g in self.f.grants("read") if g["artifact"]]
+        self.assertEqual(fetch["request_id"], original["request_id"])
+
+    def test_initial_recovery_allows_interrupt_while_observing(self):
+        self.f.env.update(TEAM_ROUTING_MODE="fake", TEAM_ROUTING_DROP="submit-before")
+        task = "concurrent recovery"
+        first = self.launch(task, "--output", "answer")
+        self.assertNotEqual(first.returncode, 0)
+        original, = self.submissions()
+        run = "remote-" + original["nonce"]
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(15)
+            env = dict(self.f.env, TEAM_RECOVERY_BARRIER=json.dumps(listener.getsockname()))
+            args = [self.f.bin, "resume", run, "--store", self.local_store]
+            process = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                with listener.accept()[0] as peer:
+                    peer.settimeout(15)
+                    self.assertEqual(peer.recv(1), b"1")
+                    try:
+                        receipt = self.success(self.ordinary("interrupt", run))
+                        self.assertEqual(receipt, {"status":"accepted"})
+                    finally:
+                        peer.sendall(b"1")
+                stdout, stderr = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 0, stderr)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=15)
+        self.assertEqual(stdout, "INTERRUPTED " + task)
+        _, replay = self.submissions()
+        self.assert_same_operation(original, replay)
+        interrupt, = self.f.grants("interrupt")
+        fetch, = [g for g in self.f.grants("read") if g["artifact"]]
+        for grant in (interrupt, fetch):
+            for key in ("issuer", "request_id", "endpoint"):
+                self.assertEqual(grant[key], original[key])
 
     def test_run_id_is_on_stderr_while_uncertain_submit_is_still_blocked(self):
         self.f.env["TEAM_ROUTING_DROP"] = "submit-before"
