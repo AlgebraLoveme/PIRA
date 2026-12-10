@@ -6,9 +6,10 @@ from pathlib import Path
 args=sys.argv[1:]
 def option(name): return args[args.index(name)+1]
 output_lock = threading.Lock()
-def send(value):
+def send(*values):
     with output_lock:
-        print(json.dumps(value), flush=True)
+        for value in values:
+            print(json.dumps(value), flush=True)
 settings=json.loads(option('--settings'))
 def submit(content):
     data = content.encode('utf-8')
@@ -40,9 +41,7 @@ for line in sys.stdin:
             print('original Claude CLI diagnostic: fixture refusal',file=sys.stderr,flush=True)
             raise SystemExit(9)
         history.append(task); state_path.write_text(json.dumps(history))
-        send({'type':'system','subtype':'init','session_id':session,'model':option('--model'),'permissionMode':'bypassPermissions','tools':['Bash','Read','Write','Edit','Glob','Grep']})
-        send(message)
-        send({"type":"system","subtype":"session_state_changed","state":"running","session_id":session})
+        # Team announces active on init, so publish the fixture address first.
         if task == 'mixed-service':
             sys.path.insert(0, str(Path(os.environ['TEAM_SUBTEAM_FIXTURE']).parent))
             import subteam_fixture
@@ -58,8 +57,13 @@ for line in sys.stdin:
             shell.pop('CODEX_THREAD_ID', None)
             service = subteam_fixture.start_with_shell({'thread':session,'cwd':str(Path.cwd())},
                 Path(settings['env']['PIRA_TEAM_CONTEXT'])/'unused-native-home', complete_service, shell)
-            continue
-        if task=='hold': continue
+        # A service request can finish as soon as init is observed; keep these frames together.
+        send(
+            {'type':'system','subtype':'init','session_id':session,'model':option('--model'),'permissionMode':'bypassPermissions','tools':['Bash','Read','Write','Edit','Glob','Grep']},
+            message,
+            {"type":"system","subtype":"session_state_changed","state":"running","session_id":session},
+        )
+        if task in ('mixed-service', 'hold'): continue
         if task == 'delegate-probe':
             import os, subprocess
             env = dict(os.environ, CLAUDE_CODE_SESSION_ID=session)
