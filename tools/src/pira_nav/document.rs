@@ -5,6 +5,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::language::Language;
 use crate::model::{MAX_SYMBOL_TEXT_BYTES, Symbol, SymbolPath};
+use crate::quoted::{self, Dialect};
 use crate::util::{one_line, source_slice};
 
 pub const MAX_DOCUMENT_SYMBOLS: usize = 20_000;
@@ -467,9 +468,9 @@ fn yaml_payload(node: Node<'_>) -> Option<Node<'_>> {
 
 fn yaml_scalar(node: Node<'_>, source: &str) -> Option<String> {
     match node.kind() {
-        "plain_scalar" | "single_quote_scalar" | "double_quote_scalar" => decode_quoted_scalar(
+        "plain_scalar" | "single_quote_scalar" | "double_quote_scalar" => quoted::decode(
             source_slice(source, node.start_byte(), node.end_byte()).as_ref(),
-            Language::Yaml,
+            Dialect::Yaml,
         ),
         "flow_node" | "block_node" => named_children(node)
             .find(|child| !matches!(child.kind(), "anchor" | "tag" | "comment"))
@@ -607,9 +608,9 @@ fn toml_key_segments(node: Node<'_>, source: &str) -> Option<Vec<String>> {
         "bare_key" => Some(vec![
             source_slice(source, node.start_byte(), node.end_byte()).into_owned(),
         ]),
-        "quoted_key" => decode_quoted_scalar(
+        "quoted_key" => quoted::decode(
             source_slice(source, node.start_byte(), node.end_byte()).as_ref(),
-            Language::Toml,
+            Dialect::TomlStyle,
         )
         .map(|key| vec![key]),
         "dotted_key" => {
@@ -628,252 +629,6 @@ fn toml_key_segments(node: Node<'_>, source: &str) -> Option<Vec<String>> {
 
 fn json_string(node: Node<'_>, source: &str) -> Option<String> {
     serde_json::from_str(source_slice(source, node.start_byte(), node.end_byte()).as_ref()).ok()
-}
-
-pub(crate) fn decode_quoted_scalar(raw: &str, language: Language) -> Option<String> {
-    let value = raw.trim();
-    if language == Language::R {
-        return decode_r_string(value);
-    }
-    let yaml = language == Language::Yaml;
-    let javascript = matches!(language, Language::JavaScript | Language::TypeScript);
-    if value.starts_with('\'') && value.ends_with('\'') {
-        let body = value.get(1..value.len().checked_sub(1)?)?;
-        if !yaml && !javascript {
-            return Some(body.to_owned());
-        }
-        if yaml {
-            return Some(fold_yaml_flow(&body.replace("''", "'")));
-        }
-    } else if !(value.starts_with('"') && value.ends_with('"')) {
-        return yaml.then(|| fold_yaml_flow(value));
-    }
-    let body = value.get(1..value.len().checked_sub(1)?)?;
-    // Normalize physical YAML line endings before flow folding, not decoded escapes.
-    let normalized;
-    let body = if yaml {
-        normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-        normalized.as_str()
-    } else {
-        body
-    };
-    let mut chars = body.chars().peekable();
-    let mut output = String::new();
-    while let Some(character) = chars.next() {
-        match character {
-            '\n' if yaml => fold_yaml_break(&mut chars, &mut output),
-            ' ' | '\t' if yaml => {
-                let mut space = String::from(character);
-                while matches!(chars.peek(), Some(' ' | '\t')) {
-                    space.push(chars.next()?);
-                }
-                if chars.peek() != Some(&'\n') {
-                    output.push_str(&space);
-                }
-            }
-            '\\' => {
-                let escaped = chars.next()?;
-                let decoded = match escaped {
-                    '\r' if javascript => {
-                        if chars.peek() == Some(&'\n') {
-                            chars.next();
-                        }
-                        continue;
-                    }
-                    '\n' if yaml || javascript => {
-                        if yaml {
-                            while matches!(chars.peek(), Some(' ' | '\t' | '\n')) {
-                                if chars.next()? == '\n' {
-                                    output.push('\n');
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    '0' if yaml || javascript => '\0',
-                    'a' if yaml => '\u{7}',
-                    'b' => '\u{8}',
-                    't' => '\t',
-                    'n' => '\n',
-                    'v' if yaml || javascript => '\u{b}',
-                    'f' => '\u{c}',
-                    'r' => '\r',
-                    'e' if yaml => '\u{1b}',
-                    ' ' | '\t' if yaml => escaped,
-                    '"' | '\\' => escaped,
-                    '/' if yaml || javascript => '/',
-                    '\'' if javascript => '\'',
-                    'N' if yaml => '\u{85}',
-                    '_' if yaml => '\u{a0}',
-                    'L' if yaml => '\u{2028}',
-                    'P' if yaml => '\u{2029}',
-                    'x' if yaml || javascript => decode_hex(&mut chars, 2)?,
-                    'u' if javascript && chars.peek() == Some(&'{') => {
-                        chars.next();
-                        let mut digits = String::new();
-                        while chars.peek() != Some(&'}') {
-                            digits.push(chars.next()?);
-                        }
-                        chars.next();
-                        char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?
-                    }
-                    'u' => {
-                        let high = hex_value(&mut chars, 4)?;
-                        let scalar = if javascript && (0xd800..=0xdbff).contains(&high) {
-                            if chars.next()? != '\\' || chars.next()? != 'u' {
-                                return None;
-                            }
-                            let low = hex_value(&mut chars, 4)?;
-                            if !(0xdc00..=0xdfff).contains(&low) {
-                                return None;
-                            }
-                            0x10000 + ((high - 0xd800) << 10) + low - 0xdc00
-                        } else {
-                            high
-                        };
-                        char::from_u32(scalar)?
-                    }
-                    'U' if !javascript => decode_hex(&mut chars, 8)?,
-                    other if javascript && !other.is_ascii_digit() => other,
-                    _ => return None,
-                };
-                output.push(decoded);
-            }
-            other => output.push(other),
-        }
-    }
-    Some(output)
-}
-
-// R byte escapes are bytes, not Unicode scalar escapes; decode the final UTF-8 name.
-fn decode_r_string(value: &str) -> Option<String> {
-    let quote = value.chars().next()?;
-    if !matches!(quote, '\'' | '"' | '`') || !value.ends_with(quote) {
-        return None;
-    }
-    let body = value.get(1..value.len().checked_sub(1)?)?;
-    let mut chars = body.chars().peekable();
-    let mut output = Vec::new();
-    while let Some(character) = chars.next() {
-        let character = if character == '\\' {
-            match chars.next()? {
-                'a' => '\u{7}',
-                'b' => '\u{8}',
-                'f' => '\u{c}',
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                'v' => '\u{b}',
-                '\\' => '\\',
-                '\'' => '\'',
-                '"' => '"',
-                '`' => '`',
-                first @ '0'..='7' => {
-                    let mut byte = first.to_digit(8)?;
-                    for _ in 0..2 {
-                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
-                            break;
-                        };
-                        chars.next();
-                        byte = byte * 8 + digit;
-                    }
-                    output.push(u8::try_from(byte).ok()?);
-                    continue;
-                }
-                'x' => {
-                    output.push(u8::try_from(variable_hex(&mut chars, 2, false)?).ok()?);
-                    continue;
-                }
-                escape @ ('u' | 'U') if quote != '`' => {
-                    let braced = chars.peek() == Some(&'{');
-                    if braced {
-                        chars.next();
-                    }
-                    char::from_u32(variable_hex(
-                        &mut chars,
-                        if escape == 'u' { 4 } else { 8 },
-                        braced,
-                    )?)?
-                }
-                _ => return None,
-            }
-        } else {
-            character
-        };
-        output.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
-    }
-    (!output.contains(&0))
-        .then(|| String::from_utf8(output).ok())
-        .flatten()
-}
-
-fn variable_hex(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    max: usize,
-    braced: bool,
-) -> Option<u32> {
-    let mut value = 0u32;
-    let mut count = 0;
-    while count < max {
-        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
-            break;
-        };
-        chars.next();
-        value = value.checked_mul(16)?.checked_add(digit)?;
-        count += 1;
-    }
-    if count == 0 || (braced && chars.next()? != '}') {
-        return None;
-    }
-    Some(value)
-}
-
-fn hex_value(chars: &mut impl Iterator<Item = char>, count: usize) -> Option<u32> {
-    let mut value = 0u32;
-    for _ in 0..count {
-        value = value * 16 + chars.next()?.to_digit(16)?;
-    }
-    Some(value)
-}
-
-fn decode_hex(chars: &mut impl Iterator<Item = char>, count: usize) -> Option<char> {
-    char::from_u32(hex_value(chars, count)?)
-}
-
-fn fold_yaml_break(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, output: &mut String) {
-    let mut breaks = 1;
-    while matches!(chars.peek(), Some(' ' | '\t' | '\n')) {
-        if chars.next() == Some('\n') {
-            breaks += 1;
-        }
-    }
-    if breaks == 1 {
-        output.push(' ');
-    } else {
-        output.extend(std::iter::repeat_n('\n', breaks - 1));
-    }
-}
-
-fn fold_yaml_flow(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut chars = normalized.chars().peekable();
-    let mut output = String::new();
-    while let Some(character) = chars.next() {
-        match character {
-            '\n' => fold_yaml_break(&mut chars, &mut output),
-            ' ' | '\t' => {
-                let mut space = String::from(character);
-                while matches!(chars.peek(), Some(' ' | '\t')) {
-                    space.push(chars.next().unwrap());
-                }
-                if chars.peek() != Some(&'\n') {
-                    output.push_str(&space);
-                }
-            }
-            other => output.push(other),
-        }
-    }
-    output
 }
 
 fn document_signature(node: Node<'_>, source: &str) -> String {
@@ -1093,16 +848,16 @@ mod regression_tests {
 
     #[test]
     fn quoted_keys_use_their_source_formats_escape_rules() {
-        for language in [Language::Toml, Language::Yaml] {
+        for dialect in [Dialect::TomlStyle, Dialect::Yaml] {
             assert_eq!(
-                decode_quoted_scalar(r#""\U00000041""#, language).as_deref(),
+                quoted::decode(r#""\U00000041""#, dialect).as_deref(),
                 Some("A")
             );
             assert_eq!(
-                decode_quoted_scalar(r#""\\U00000041""#, language).as_deref(),
+                quoted::decode(r#""\\U00000041""#, dialect).as_deref(),
                 Some(r"\U00000041")
             );
-            assert_eq!(decode_quoted_scalar(r#""\uD800""#, language), None);
+            assert_eq!(quoted::decode(r#""\uD800""#, dialect), None);
         }
         for (source, expected) in [
             (r#""\x41""#, "A"),
@@ -1111,12 +866,12 @@ mod regression_tests {
             ("'a''b'", "a'b"),
         ] {
             assert_eq!(
-                decode_quoted_scalar(source, Language::Yaml).as_deref(),
+                quoted::decode(source, Dialect::Yaml).as_deref(),
                 Some(expected)
             );
         }
         assert_eq!(
-            decode_quoted_scalar("'a\\b'", Language::Toml).as_deref(),
+            quoted::decode("'a\\b'", Dialect::TomlStyle).as_deref(),
             Some("a\\b")
         );
     }
@@ -1126,25 +881,25 @@ mod regression_tests {
         for quote in ['\"', '\''] {
             let scalar = format!("{quote}first\n  second{quote}");
             assert_eq!(
-                decode_quoted_scalar(&scalar, Language::Yaml).as_deref(),
+                quoted::decode(&scalar, Dialect::Yaml).as_deref(),
                 Some("first second")
             );
             let scalar = format!("{quote}first\n\n  second{quote}");
             assert_eq!(
-                decode_quoted_scalar(&scalar, Language::Yaml).as_deref(),
+                quoted::decode(&scalar, Dialect::Yaml).as_deref(),
                 Some("first\nsecond")
             );
         }
         assert_eq!(
-            decode_quoted_scalar("\"first\\\n  second\"", Language::Yaml).as_deref(),
+            quoted::decode("\"first\\\n  second\"", Dialect::Yaml).as_deref(),
             Some("firstsecond")
         );
         assert_eq!(
-            decode_quoted_scalar("\"a\\n b\"", Language::Yaml).as_deref(),
+            quoted::decode("\"a\\n b\"", Dialect::Yaml).as_deref(),
             Some("a\n b")
         );
         assert_eq!(
-            decode_quoted_scalar("\"a\\ \n b\"", Language::Yaml).as_deref(),
+            quoted::decode("\"a\\ \n b\"", Dialect::Yaml).as_deref(),
             Some("a  b")
         );
     }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use tree_sitter::Node;
@@ -13,6 +13,130 @@ use crate::util::{
 };
 
 const MAX_IMPORT_REFERENCES: usize = 10_000;
+
+#[derive(Default)]
+pub(crate) struct EdgeCounts {
+    pub local: usize,
+    pub external: usize,
+    pub unresolved: usize,
+}
+
+impl EdgeCounts {
+    pub fn record(&mut self, edge: &ImportEdge) {
+        if edge.target.is_some() {
+            self.local += 1;
+        } else if edge.resolution == "external" {
+            self.external += 1;
+        } else {
+            self.unresolved += 1;
+        }
+    }
+}
+
+pub(crate) struct DependencyTraversal {
+    pub depth: usize,
+    pub direction: &'static str,
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub line: usize,
+}
+
+pub(crate) struct LocalDependencyEdge {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub line: usize,
+}
+
+pub(crate) struct DependencyGraph<'a> {
+    edges: &'a [LocalDependencyEdge],
+    forward: BTreeMap<&'a Path, Vec<usize>>,
+    reverse: BTreeMap<&'a Path, Vec<usize>>,
+}
+
+impl<'a> DependencyGraph<'a> {
+    pub fn new(edges: &'a [LocalDependencyEdge]) -> Self {
+        let mut forward = BTreeMap::<&Path, Vec<usize>>::new();
+        let mut reverse = BTreeMap::<&Path, Vec<usize>>::new();
+        for (index, edge) in edges.iter().enumerate() {
+            forward.entry(&edge.source).or_default().push(index);
+            reverse.entry(&edge.target).or_default().push(index);
+        }
+        Self {
+            edges,
+            forward,
+            reverse,
+        }
+    }
+
+    fn adjacent(&self, node: &Path, forward: bool) -> &[usize] {
+        let selected = if forward {
+            &self.forward
+        } else {
+            &self.reverse
+        };
+        selected.get(node).map(Vec::as_slice).unwrap_or_default()
+    }
+    pub fn traverse(
+        &self,
+        start: &Path,
+        forward: bool,
+        max_depth: usize,
+        max_items: usize,
+        output: &mut Vec<DependencyTraversal>,
+    ) -> usize {
+        let direction = if forward { "import" } else { "dependent" };
+        let mut frontier = BTreeSet::from([start.to_path_buf()]);
+        let mut visited_nodes = frontier.clone();
+        let mut visited_edges = HashSet::new();
+        let mut total = 0;
+        for depth in 1..=max_depth {
+            let mut candidates = frontier
+                .iter()
+                .flat_map(|node| self.adjacent(node, forward).iter().copied())
+                .collect::<Vec<_>>();
+            candidates.sort_by(|left, right| {
+                let left = &self.edges[*left];
+                let right = &self.edges[*right];
+                left.source
+                    .cmp(&right.source)
+                    .then_with(|| left.target.cmp(&right.target))
+                    .then_with(|| left.line.cmp(&right.line))
+            });
+            candidates.dedup_by(|left, right| {
+                let left = &self.edges[*left];
+                let right = &self.edges[*right];
+                left.source == right.source
+                    && left.target == right.target
+                    && left.line == right.line
+            });
+            let mut next = BTreeSet::new();
+            for index in candidates {
+                let edge = &self.edges[index];
+                if visited_edges.insert(index) {
+                    total += 1;
+                    if output.len() < max_items {
+                        output.push(DependencyTraversal {
+                            depth,
+                            direction,
+                            source: edge.source.clone(),
+                            target: edge.target.clone(),
+                            line: edge.line,
+                        });
+                    }
+                }
+                let adjacent = if forward { &edge.target } else { &edge.source };
+                if visited_nodes.insert(adjacent.clone()) {
+                    next.insert(adjacent.clone());
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        total
+    }
+}
 
 struct ImportReference {
     line: usize,

@@ -10,10 +10,13 @@ mod lsp;
 mod lsp_options;
 mod model;
 mod parse;
+mod quoted;
 mod safe_walk;
 mod search;
 mod security;
+mod selector;
 mod semantic;
+mod show;
 mod structural;
 mod util;
 

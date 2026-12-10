@@ -283,13 +283,14 @@ impl LspClient {
         source: &str,
     ) -> Result<Vec<Symbol>, String> {
         self.require_capability(self.capabilities.document_symbols, "document symbols")?;
-        let uri = self.open_document(path, language, source)?;
-        let result = self.request(
-            "textDocument/documentSymbol",
-            json!({"textDocument": {"uri": uri}}),
-        );
-        self.close_document(&uri);
-        parse_document_symbols(&result?, &uri, source, language, self.encoding)
+        let (uri, result) = self.with_document(path, language, source, |client, uri| {
+            let result = client.request(
+                "textDocument/documentSymbol",
+                json!({"textDocument": {"uri": uri}}),
+            )?;
+            Ok((uri.to_owned(), result))
+        })?;
+        parse_document_symbols(&result, &uri, source, language, self.encoding)
     }
 
     pub(super) fn require_definitions(&self) -> Result<(), String> {
@@ -425,23 +426,17 @@ impl LspClient {
         incoming: bool,
     ) -> Result<Vec<LspCall>, String> {
         self.require_capability(self.capabilities.call_hierarchy, "call hierarchy")?;
-        let uri = self.open_document(path, language, source)?;
-        let position = match self.document_position(&uri, source, row, byte_column) {
-            Ok(position) => position,
-            Err(error) => {
-                self.close_document(&uri);
-                return Err(error);
-            }
-        };
-        let prepared = self.request(
-            "textDocument/prepareCallHierarchy",
-            json!({
-                "textDocument": {"uri": uri},
-                "position": {"line": position.line, "character": position.character}
-            }),
-        );
-        let result = (|| {
-            let items = parse_call_items(&prepared?)?;
+        self.with_document(path, language, source, |client, uri| {
+            let position = client.document_position(uri, source, row, byte_column)?;
+            let prepared = client.request(
+                "textDocument/prepareCallHierarchy",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": position.line, "character": position.character}
+                }),
+            )?;
+
+            let items = parse_call_items(&prepared)?;
             let method = if incoming {
                 "callHierarchy/incomingCalls"
             } else {
@@ -450,9 +445,9 @@ impl LspClient {
             let mut calls = Vec::new();
             let mut total_ranges = 0usize;
             for item in items {
-                let value = self.request(method, json!({"item": item}))?;
+                let value = client.request(method, json!({"item": item}))?;
                 let caller_uri = item["uri"].as_str().expect("validated call item URI");
-                let next = parse_calls(&value, incoming, caller_uri, self.encoding)?;
+                let next = parse_calls(&value, incoming, caller_uri, client.encoding)?;
                 if calls.len().saturating_add(next.len()) > MAX_CALL_ITEMS {
                     return Err("LSP call hierarchy result exceeds the safety limit".into());
                 }
@@ -467,9 +462,7 @@ impl LspClient {
                 calls.extend(next);
             }
             Ok(calls)
-        })();
-        self.close_document(&uri);
-        result
+        })
     }
 
     pub(super) fn type_hierarchy(
@@ -482,23 +475,17 @@ impl LspClient {
         supertypes: bool,
     ) -> Result<Vec<LspTypeItem>, String> {
         self.require_capability(self.capabilities.type_hierarchy, "type hierarchy")?;
-        let uri = self.open_document(path, language, source)?;
-        let position = match self.document_position(&uri, source, row, byte_column) {
-            Ok(position) => position,
-            Err(error) => {
-                self.close_document(&uri);
-                return Err(error);
-            }
-        };
-        let prepared = self.request(
-            "textDocument/prepareTypeHierarchy",
-            json!({
-                "textDocument": {"uri": uri},
-                "position": {"line": position.line, "character": position.character}
-            }),
-        );
-        let result = (|| {
-            let items = parse_type_items(&prepared?)?;
+        self.with_document(path, language, source, |client, uri| {
+            let position = client.document_position(uri, source, row, byte_column)?;
+            let prepared = client.request(
+                "textDocument/prepareTypeHierarchy",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": position.line, "character": position.character}
+                }),
+            )?;
+
+            let items = parse_type_items(&prepared)?;
             let method = if supertypes {
                 "typeHierarchy/supertypes"
             } else {
@@ -506,23 +493,34 @@ impl LspClient {
             };
             let mut relations = Vec::new();
             for item in items {
-                let value = self.request(method, json!({"item": item}))?;
-                let next = parse_type_relations(&value, self.encoding)?;
+                let value = client.request(method, json!({"item": item}))?;
+                let next = parse_type_relations(&value, client.encoding)?;
                 if relations.len().saturating_add(next.len()) > MAX_TYPE_ITEMS {
                     return Err("LSP type hierarchy result exceeds the safety limit".into());
                 }
                 relations.extend(next);
             }
             Ok(relations)
-        })();
-        self.close_document(&uri);
-        result
+        })
     }
 
     fn require_capability(&self, available: bool, name: &str) -> Result<(), String> {
         available
             .then_some(())
             .ok_or_else(|| format!("LSP server does not advertise {name}"))
+    }
+
+    fn with_document<T>(
+        &mut self,
+        path: &Path,
+        language: Language,
+        source: &str,
+        operation: impl FnOnce(&mut Self, &str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let uri = self.open_document(path, language, source)?;
+        let result = operation(self, &uri);
+        self.close_document(&uri);
+        result
     }
 
     fn open_document(
@@ -568,25 +566,23 @@ impl LspClient {
         target: DocumentPosition<'_>,
         context: Option<Value>,
     ) -> Result<Value, String> {
-        let uri = self.open_document(target.path, target.language, target.source)?;
-        let position =
-            match self.document_position(&uri, target.source, target.row, target.byte_column) {
-                Ok(position) => position,
-                Err(error) => {
-                    self.close_document(&uri);
-                    return Err(error);
+        self.with_document(
+            target.path,
+            target.language,
+            target.source,
+            |client, uri| {
+                let position =
+                    client.document_position(uri, target.source, target.row, target.byte_column)?;
+                let mut params = json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": position.line, "character": position.character}
+                });
+                if let Some(context) = context {
+                    params["context"] = context;
                 }
-            };
-        let mut params = json!({
-            "textDocument": {"uri": uri},
-            "position": {"line": position.line, "character": position.character}
-        });
-        if let Some(context) = context {
-            params["context"] = context;
-        }
-        let result = self.request(method, params);
-        self.close_document(&uri);
-        result
+                client.request(method, params)
+            },
+        )
     }
 
     fn document_position(

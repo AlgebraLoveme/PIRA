@@ -1,3 +1,8 @@
+mod coordinates;
+use coordinates::{
+    format_lsp_range, render_location_fields, render_selection_range, render_site_range,
+};
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,10 +19,11 @@ use crate::lsp::{
 };
 use crate::lsp_options::LspOptions;
 use crate::security::possible_prompt_injection;
+use crate::selector::{Consumer, Selector};
 use crate::structural::StructuralResolver;
 use crate::util::{
-    PathExpectation, absolute_lexical, display_path, escape_untrusted_text, hash16,
-    missing_path_message, percent_decode, quote_metadata, read_source, sanitize_metadata,
+    PathExpectation, absolute_lexical, display_path, escape_untrusted_text, missing_path_message,
+    quote_metadata, read_source, sanitize_metadata,
 };
 
 const DEFAULT_DEFINITION_MAX_ITEMS: usize = 20;
@@ -39,13 +45,13 @@ struct SemanticTarget {
     byte_column: usize,
 }
 
-fn parse_semantic_target(
+fn parse_semantic_target<'a>(
     value: &str,
     explicit: Option<Language>,
     cwd: &Path,
     sources: &mut BTreeMap<PathBuf, Arc<str>>,
-    lsp: &LspOptions,
-    dirty_resolver: &mut Option<StructuralResolver>,
+    lsp: &'a LspOptions,
+    dirty_resolver: &mut Option<StructuralResolver<'a>>,
 ) -> Result<SemanticTarget, (i32, String)> {
     if let Some((path, line, column)) = parse_location(value) {
         let column = column.ok_or_else(|| {
@@ -74,12 +80,18 @@ fn parse_semantic_target(
             byte_column: column - 1,
         });
     }
-    let (path, expected_language, expected_kind, name, expected_hash) = if let Some(selector) =
-        value.strip_prefix("pira://")
-    {
-        parse_selector_target(selector, cwd)?
+    let selector = value
+        .starts_with("pira://")
+        .then(|| Selector::parse(value, Consumer::Semantic))
+        .transpose()
+        .map_err(input_error)?;
+    let (path, name) = if let Some(selector) = &selector {
+        (
+            absolute_lexical(Path::new(&selector.path), cwd),
+            selector.qualified.clone(),
+        )
     } else {
-        let (path, name) = match split_qualified_target(value, cwd) {
+        match split_qualified_target(value, cwd) {
             Some(target) => target,
             None => {
                 if let Some((path, _)) = qualified_target_candidate(value, cwd) {
@@ -100,12 +112,11 @@ fn parse_semantic_target(
                         .into(),
                 ));
             }
-        };
-        (path, None, None, name, None)
+        }
     };
     ensure_semantic_file(&path, cwd)?;
     let path = ensure_target_root(&path, lsp.root(cwd), cwd)?;
-    let language = if let Some(language) = expected_language {
+    let language = if let Some(language) = selector.as_ref().map(|s| s.language) {
         if explicit.is_some_and(|value| value != language) {
             return Err((
                 2,
@@ -118,13 +129,7 @@ fn parse_semantic_target(
     };
     reject_document_semantics(language)?;
     if dirty_resolver.is_none() {
-        let (all, languages) = lsp.forced_lsp();
-        *dirty_resolver = Some(StructuralResolver::new(
-            lsp.config(cwd)?,
-            false,
-            all,
-            languages,
-        ));
+        *dirty_resolver = Some(StructuralResolver::new(lsp, cwd)?);
     }
     let source = cached_source(&path, sources)?;
     let parsed = dirty_resolver
@@ -141,19 +146,15 @@ fn parse_semantic_target(
     }
     // A selector identifies a source version, not just a possibly overloaded name.
     // Match its exact name/kind/hash together; name-only targets retain suffix lookup.
-    let matches = if let Some(expected) = &expected_hash {
+    let matches = if let Some(selector) = &selector {
         parsed
             .symbols
             .iter()
             .filter(|symbol| {
-                symbol.name_matches(&name)
-                    && expected_kind
-                        .as_ref()
-                        .is_none_or(|kind| symbol.kind == *kind)
-                    && parsed
-                        .source
-                        .get(symbol.start_byte..symbol.end_byte)
-                        .is_some_and(|source| hash16(source.as_bytes()) == *expected)
+                selector.matches(
+                    symbol,
+                    parsed.source.get(symbol.start_byte..symbol.end_byte),
+                )
             })
             .collect::<Vec<_>>()
     } else {
@@ -163,7 +164,7 @@ fn parse_semantic_target(
             .collect::<Vec<_>>()
     };
     if matches.is_empty() {
-        return Err(if expected_hash.is_some() {
+        return Err(if selector.is_some() {
             (
                 4,
                 format!("stale selector: symbol or source version no longer exists: {name}"),
@@ -315,44 +316,6 @@ fn qualified_target_candidate(value: &str, cwd: &Path) -> Option<(PathBuf, Strin
     None
 }
 
-type SelectorTarget = (
-    PathBuf,
-    Option<Language>,
-    Option<String>,
-    String,
-    Option<String>,
-);
-
-fn parse_selector_target(value: &str, cwd: &Path) -> Result<SelectorTarget, (i32, String)> {
-    let (language, rest) = value
-        .split_once('/')
-        .ok_or_else(|| (2, "selector is missing its language or path".into()))?;
-    let language = Language::parse_name(language)
-        .ok_or_else(|| (2, "selector contains an unknown language".into()))?;
-    let (path, rest) = rest
-        .split_once('#')
-        .ok_or_else(|| (2, "selector is missing its symbol identity".into()))?;
-    let (identity, hash) = rest
-        .rsplit_once('@')
-        .ok_or_else(|| (2, "selector is missing its freshness hash".into()))?;
-    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err((2, "selector freshness hash is invalid".into()));
-    }
-    let (kind, name) = identity
-        .split_once('/')
-        .ok_or_else(|| (2, "selector is missing its symbol kind or name".into()))?;
-    let path = percent_decode(path).map_err(|error| (2, error))?;
-    let kind = percent_decode(kind).map_err(|error| (2, error))?;
-    let name = percent_decode(name).map_err(|error| (2, error))?;
-    Ok((
-        absolute_lexical(Path::new(&path), cwd),
-        Some(language),
-        Some(kind),
-        name,
-        Some(hash.to_ascii_lowercase()),
-    ))
-}
-
 fn semantic_service(
     options: &LspOptions,
     requests: &[SemanticRequest],
@@ -386,7 +349,7 @@ fn semantic_service(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SemanticCommand {
+pub(crate) enum SemanticCommand {
     Definition,
     Implementation,
     TypeDefinition,
@@ -399,7 +362,19 @@ enum SemanticCommand {
 }
 
 impl SemanticCommand {
-    const fn name(self) -> &'static str {
+    pub const ALL: [Self; 9] = [
+        Self::Definition,
+        Self::Implementation,
+        Self::TypeDefinition,
+        Self::References,
+        Self::Callers,
+        Self::Callees,
+        Self::Supertypes,
+        Self::Subtypes,
+        Self::Hover,
+    ];
+
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Definition => "definition",
             Self::Implementation => "implementation",
@@ -413,19 +388,10 @@ impl SemanticCommand {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "definition" => Some(Self::Definition),
-            "implementation" => Some(Self::Implementation),
-            "type-definition" => Some(Self::TypeDefinition),
-            "references" => Some(Self::References),
-            "hover" => Some(Self::Hover),
-            "callers" => Some(Self::Callers),
-            "callees" => Some(Self::Callees),
-            "supertypes" => Some(Self::Supertypes),
-            "subtypes" => Some(Self::Subtypes),
-            _ => None,
-        }
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|command| command.name() == value)
     }
 
     const fn default_max_items(self) -> usize {
@@ -549,131 +515,6 @@ fn parse_options(
     })
 }
 
-pub fn definition(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(
-        args,
-        SemanticCommand::Definition,
-        explicit,
-        cwd,
-        lsp,
-        output,
-    )
-}
-
-pub fn implementation(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(
-        args,
-        SemanticCommand::Implementation,
-        explicit,
-        cwd,
-        lsp,
-        output,
-    )
-}
-
-pub fn type_definition(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(
-        args,
-        SemanticCommand::TypeDefinition,
-        explicit,
-        cwd,
-        lsp,
-        output,
-    )
-}
-
-pub fn references(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(
-        args,
-        SemanticCommand::References,
-        explicit,
-        cwd,
-        lsp,
-        output,
-    )
-}
-
-pub fn hover(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(args, SemanticCommand::Hover, explicit, cwd, lsp, output)
-}
-
-pub fn callers(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(args, SemanticCommand::Callers, explicit, cwd, lsp, output)
-}
-
-pub fn callees(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(args, SemanticCommand::Callees, explicit, cwd, lsp, output)
-}
-
-pub fn supertypes(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(
-        args,
-        SemanticCommand::Supertypes,
-        explicit,
-        cwd,
-        lsp,
-        output,
-    )
-}
-
-pub fn subtypes(
-    args: &[String],
-    explicit: Option<Language>,
-    cwd: &Path,
-    lsp: &LspOptions,
-    output: &mut dyn Write,
-) -> CommandResult {
-    run_command(args, SemanticCommand::Subtypes, explicit, cwd, lsp, output)
-}
-
 pub fn query(
     args: &[String],
     explicit: Option<Language>,
@@ -683,7 +524,18 @@ pub fn query(
 ) -> CommandResult {
     let options = parse_query_options(args)?;
     let mut sources = BTreeMap::new();
-    let mut resolver = None;
+    let mut preparation = RequestPreparation {
+        explicit,
+        cwd,
+        sources: &mut sources,
+        lsp,
+        resolver: None,
+        defaults: RequestDefaults {
+            max_items: options.max_items,
+            max_bytes: options.max_bytes,
+            include_declaration: options.include_declaration,
+        },
+    };
     let mut service = None;
     let attempted = options.requests.len();
     let mut succeeded = 0;
@@ -691,44 +543,19 @@ pub fn query(
     let mut errors = 0;
     for request in options.requests {
         let (subject, result) = match request {
-            QueryRequest::Show(mut args) => {
-                let subject = format!("show={}", args[0]);
-                args.extend(["--max-bytes".into(), options.max_bytes.to_string()]);
+            QueryRequest::Show(show) => {
+                let subject = format!("show={}", show.value);
+                let show = show.into_options(options.max_bytes);
                 (
                     subject,
-                    crate::cli::command_show(&args, explicit, cwd, lsp, output),
+                    crate::show::execute_show(show, explicit, cwd, lsp, output),
                 )
             }
             QueryRequest::Semantic(command, value) => {
                 let result = (|| {
-                    let target = parse_semantic_target(
-                        &value,
-                        explicit,
-                        cwd,
-                        &mut sources,
-                        lsp,
-                        &mut resolver,
-                    )?;
-                    let request = SemanticRequest {
-                        command,
-                        value: value.clone(),
-                        target,
-                        max_items: options.max_items.unwrap_or(command.default_max_items()),
-                        max_bytes: options.max_bytes,
-                        include_declaration: options.include_declaration,
-                    };
+                    let request = preparation.prepare(command, &value)?;
                     // Validate each request independently; reuse the running service.
-                    if !lsp.has_server(request.target.language, cwd) {
-                        return Err((
-                            2,
-                            format!(
-                                "{} requires an LSP for {}; install a conventional server on PATH or pass --lsp {}=ABSOLUTE_SERVER_PATH",
-                                command.name(),
-                                request.target.language.name(),
-                                request.target.language.name()
-                            ),
-                        ));
-                    }
+                    request.require_server(lsp, cwd)?;
                     if service.is_none() {
                         service = Some(semantic_service(
                             lsp,
@@ -781,7 +608,7 @@ pub fn query(
 
 enum QueryRequest {
     Semantic(SemanticCommand, String),
-    Show(Vec<String>),
+    Show(crate::show::ShowTarget),
 }
 
 struct QueryOptions {
@@ -792,6 +619,8 @@ struct QueryOptions {
 }
 
 fn parse_query_options(args: &[String]) -> Result<QueryOptions, (i32, String)> {
+    // Range errors historically follow query-wide argument validation.
+    let mut range_error = None;
     let mut requests: Vec<QueryRequest> = Vec::new();
     let mut max_items = None;
     let mut max_bytes = None;
@@ -840,7 +669,9 @@ fn parse_query_options(args: &[String]) -> Result<QueryOptions, (i32, String)> {
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| (2, "--range requires START:END".into()))?;
-                show.extend(["--range".into(), value.clone()]);
+                if range_error.is_none() {
+                    range_error = crate::show::apply_show_range(Some(show), value).err();
+                }
                 index += 2;
             }
             "--include-declaration" => {
@@ -866,7 +697,9 @@ fn parse_query_options(args: &[String]) -> Result<QueryOptions, (i32, String)> {
                     } else {
                         target.clone()
                     };
-                    requests.push(QueryRequest::Show(vec![show_target]));
+                    requests.push(QueryRequest::Show(crate::show::ShowTarget::new(
+                        show_target,
+                    )));
                     index += 2;
                     continue;
                 }
@@ -919,10 +752,8 @@ fn parse_query_options(args: &[String]) -> Result<QueryOptions, (i32, String)> {
     {
         return usage("query --include-declaration requires --references");
     }
-    for request in &requests {
-        if let QueryRequest::Show(args) = request {
-            crate::cli::validate_query_show(args)?;
-        }
+    if let Some(error) = range_error {
+        return Err(error);
     }
     Ok(QueryOptions {
         requests,
@@ -939,6 +770,23 @@ struct SemanticRequest {
     max_items: usize,
     max_bytes: usize,
     include_declaration: bool,
+}
+
+impl SemanticRequest {
+    fn require_server(&self, lsp: &LspOptions, cwd: &Path) -> CommandResult {
+        if !lsp.has_server(self.target.language, cwd) {
+            return Err((
+                2,
+                format!(
+                    "{} requires an LSP for {}; install a conventional server on PATH or pass --lsp {}=ABSOLUTE_SERVER_PATH",
+                    self.command.name(),
+                    self.target.language.name(),
+                    self.target.language.name()
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -962,6 +810,41 @@ struct PreparedRequests {
     first_failure: Option<(i32, String)>,
 }
 
+struct RequestPreparation<'a> {
+    explicit: Option<Language>,
+    cwd: &'a Path,
+    sources: &'a mut BTreeMap<PathBuf, Arc<str>>,
+    lsp: &'a LspOptions,
+    resolver: Option<StructuralResolver<'a>>,
+    defaults: RequestDefaults,
+}
+
+impl RequestPreparation<'_> {
+    fn prepare(
+        &mut self,
+        command: SemanticCommand,
+        value: &str,
+    ) -> Result<SemanticRequest, (i32, String)> {
+        let target = parse_semantic_target(
+            value,
+            self.explicit,
+            self.cwd,
+            self.sources,
+            self.lsp,
+            &mut self.resolver,
+        )?;
+        let defaults = self.defaults;
+        Ok(SemanticRequest {
+            command,
+            value: value.to_owned(),
+            target,
+            max_items: defaults.max_items.unwrap_or(command.default_max_items()),
+            max_bytes: defaults.max_bytes,
+            include_declaration: defaults.include_declaration,
+        })
+    }
+}
+
 fn prepare_requests(
     specs: Vec<(SemanticCommand, String)>,
     explicit: Option<Language>,
@@ -971,21 +854,21 @@ fn prepare_requests(
     lsp: &LspOptions,
 ) -> Result<PreparedRequests, (i32, String)> {
     let attempted = specs.len();
-    let mut dirty_resolver = None;
+    let mut preparation = RequestPreparation {
+        explicit,
+        cwd,
+        sources,
+        defaults,
+        lsp,
+        resolver: None,
+    };
     let mut requests = Vec::with_capacity(specs.len());
     let mut failures = Vec::new();
     let mut omitted_errors = 0usize;
     let mut first_failure = None;
     for (command, value) in specs {
-        match parse_semantic_target(&value, explicit, cwd, sources, lsp, &mut dirty_resolver) {
-            Ok(target) => requests.push(SemanticRequest {
-                command,
-                value,
-                target,
-                max_items: defaults.max_items.unwrap_or(command.default_max_items()),
-                max_bytes: defaults.max_bytes,
-                include_declaration: defaults.include_declaration,
-            }),
+        match preparation.prepare(command, &value) {
+            Ok(request) => requests.push(request),
             Err(error) if error.0 <= 1 => return Err(error),
             Err((code, message)) => {
                 first_failure.get_or_insert((code, message.clone()));
@@ -1010,7 +893,7 @@ fn prepare_requests(
     })
 }
 
-fn run_command(
+pub(crate) fn run_command(
     args: &[String],
     command: SemanticCommand,
     explicit: Option<Language>,
@@ -1068,18 +951,9 @@ fn run_requests(
         })
         .collect::<Vec<_>>();
     for request in &requests {
-        let result = if lsp.has_server(request.target.language, cwd) {
-            execute_one(request, &mut service, cwd, output)
-        } else {
-            Err((
-                2,
-                format!(
-                    "{label} requires an LSP for {}; install a conventional server on PATH or pass --lsp {}=ABSOLUTE_SERVER_PATH",
-                    request.target.language.name(),
-                    request.target.language.name()
-                ),
-            ))
-        };
+        let result = request
+            .require_server(lsp, cwd)
+            .and_then(|()| execute_one(request, &mut service, cwd, output));
         match result {
             Ok(()) => succeeded += 1,
             Err((code, message)) if code <= 1 => return Err((code, message)),
@@ -1291,64 +1165,6 @@ fn render_type_relations(
     Ok(())
 }
 
-// The lexical check precedes *all* filesystem operations on a server-supplied path.
-// read_source then rejects symlink components (including before `..`).
-fn result_source(path: &Path, target: &SemanticTarget) -> Option<String> {
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-        || !crate::util::local_disk_path(path)
-            .starts_with(crate::util::local_disk_path(&target.read_root).as_ref())
-    {
-        return None;
-    }
-    read_source(path).ok()
-}
-
-fn render_selection_range(
-    relation: &LspTypeItem,
-    target: &SemanticTarget,
-    last_source: &mut Option<(PathBuf, Option<String>)>,
-    output: &mut dyn Write,
-) -> CommandResult {
-    let normalized = if let Some(path) = file_path_from_uri(&relation.uri).map_err(lsp_error)? {
-        if crate::util::local_disk_path(&path) == crate::util::local_disk_path(&target.path) {
-            Some(
-                normalize_range(&target.source, relation.selection_range, relation.encoding)
-                    .map_err(lsp_error)?,
-            )
-        } else {
-            if last_source
-                .as_ref()
-                .is_none_or(|(cached, _)| cached != &path)
-            {
-                *last_source = Some((path.clone(), result_source(&path, target)));
-            }
-            last_source
-                .as_ref()
-                .and_then(|(_, source)| source.as_deref())
-                .map(|source| {
-                    normalize_range(source, relation.selection_range, relation.encoding)
-                        .map_err(lsp_error)
-                })
-                .transpose()?
-        }
-    } else {
-        None
-    };
-    if let Some(range) = normalized {
-        write!(output, " selection_range={}", format_lsp_range(range)).map_err(output_error)
-    } else {
-        write!(
-            output,
-            " lsp_selection_range={} encoding={}",
-            format_lsp_range(relation.selection_range),
-            relation.encoding.as_str()
-        )
-        .map_err(output_error)
-    }
-}
-
 fn render_hover(
     target_value: &str,
     target: &SemanticTarget,
@@ -1429,7 +1245,7 @@ fn render_calls(
         write!(output, " shown={} omitted={}", shown, count - shown).map_err(output_error)?;
     }
     writeln!(output).map_err(output_error)?;
-    let mut last_source = None::<(PathBuf, Option<String>)>;
+    let mut last_source = None;
     for call in calls.into_iter().take(shown) {
         write!(
             output,
@@ -1473,50 +1289,6 @@ fn render_calls(
     Ok(())
 }
 
-fn render_site_range(
-    uri: &str,
-    range: LspRange,
-    encoding: PositionEncoding,
-    target: &SemanticTarget,
-    cwd: &Path,
-    last_source: &mut Option<(PathBuf, Option<String>)>,
-) -> Result<String, (i32, String)> {
-    let Some(path) = file_path_from_uri(uri).map_err(lsp_error)? else {
-        return Ok(format!(
-            "{}:{}:{}",
-            sanitize_metadata(uri),
-            format_lsp_range(range),
-            encoding.as_str()
-        ));
-    };
-    let normalized =
-        if crate::util::local_disk_path(&path) == crate::util::local_disk_path(&target.path) {
-            Some(normalize_range(&target.source, range, encoding).map_err(lsp_error)?)
-        } else {
-            if last_source
-                .as_ref()
-                .is_none_or(|(cached, _)| cached != &path)
-            {
-                *last_source = Some((path.clone(), result_source(&path, target)));
-            }
-            last_source
-                .as_ref()
-                .and_then(|(_, source)| source.as_deref())
-                .map(|source| normalize_range(source, range, encoding))
-                .transpose()
-                .map_err(lsp_error)?
-        };
-    Ok(match normalized {
-        Some(range) => format!("{}:{}", display_path(&path, cwd), format_lsp_range(range)),
-        None => format!(
-            "{}:{}:{}",
-            display_path(&path, cwd),
-            format_lsp_range(range),
-            encoding.as_str()
-        ),
-    })
-}
-
 fn render_locations(
     command: &str,
     target_value: &str,
@@ -1539,7 +1311,7 @@ fn render_locations(
         write!(output, " shown={} omitted={}", shown, count - shown).map_err(output_error)?;
     }
     writeln!(output).map_err(output_error)?;
-    let mut last_source = None::<(PathBuf, Option<String>)>;
+    let mut last_source = None;
     for location in locations.into_iter().take(shown) {
         write!(output, "location").map_err(output_error)?;
         render_location_fields(
@@ -1554,76 +1326,6 @@ fn render_locations(
         writeln!(output).map_err(output_error)?;
     }
     Ok(())
-}
-
-fn render_location_fields(
-    uri: &str,
-    range: LspRange,
-    encoding: PositionEncoding,
-    target: &SemanticTarget,
-    cwd: &Path,
-    last_source: &mut Option<(PathBuf, Option<String>)>,
-    output: &mut dyn Write,
-) -> CommandResult {
-    if let Some(path) = file_path_from_uri(uri).map_err(lsp_error)? {
-        let normalized = if crate::util::local_disk_path(&path)
-            == crate::util::local_disk_path(&target.path)
-        {
-            Some(normalize_range(&target.source, range, encoding).map_err(lsp_error)?)
-        } else {
-            if last_source
-                .as_ref()
-                .is_none_or(|(cached, _)| cached != &path)
-            {
-                *last_source = Some((path.clone(), result_source(&path, target)));
-            }
-            match last_source
-                .as_ref()
-                .and_then(|(_, source)| source.as_deref())
-            {
-                Some(source) => Some(normalize_range(source, range, encoding).map_err(lsp_error)?),
-                None => None,
-            }
-        };
-        if let Some(range) = normalized {
-            write!(
-                output,
-                " file={} range={}",
-                quote_metadata(&display_path(&path, cwd)),
-                format_lsp_range(range)
-            )
-            .map_err(output_error)?;
-        } else {
-            write!(
-                output,
-                " file={} lsp_range={} encoding={}",
-                quote_metadata(&display_path(&path, cwd)),
-                format_lsp_range(range),
-                encoding.as_str()
-            )
-            .map_err(output_error)?;
-        }
-    } else {
-        write!(
-            output,
-            " uri={} lsp_range={} encoding={}",
-            quote_metadata(uri),
-            format_lsp_range(range),
-            encoding.as_str()
-        )
-        .map_err(output_error)?;
-    }
-    Ok(())
-}
-
-fn format_lsp_range(range: LspRange) -> String {
-    format!(
-        "L{}:{}-{}:{}",
-        range.start.line + 1,
-        range.start.character + 1,
-        range.end.line + 1,
-        range.end.character + 1
-    )
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> (&str, bool) {

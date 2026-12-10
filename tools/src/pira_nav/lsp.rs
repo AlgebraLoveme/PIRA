@@ -12,6 +12,7 @@ mod client;
 mod protocol;
 
 use client::LspClient;
+pub(crate) use protocol::SourcePositions;
 pub use protocol::{
     LspCall, LspHover, LspLocation, LspRange, LspTypeItem, PositionEncoding, file_path_from_uri,
     normalize_range,

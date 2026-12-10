@@ -1,45 +1,48 @@
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::command::{CommandError, input_error, lsp_error};
 use crate::language::Language;
-use crate::lsp::{LspConfigs, LspService};
+use crate::lsp::LspService;
+use crate::lsp_options::LspOptions;
 use crate::model::ParseBackend;
 use crate::parse::{ParsedFile, parse_file, parse_file_source};
 use crate::util::read_source;
 
-pub struct StructuralResolver {
+pub struct StructuralResolver<'a> {
     service: LspService,
-    native_only: bool,
-    force_all_lsp: bool,
-    forced_languages: BTreeSet<Language>,
+    options: &'a LspOptions,
 }
 
-impl StructuralResolver {
-    pub fn new(
-        configs: LspConfigs,
-        native_only: bool,
-        force_all_lsp: bool,
-        forced_languages: BTreeSet<Language>,
-    ) -> Self {
-        Self {
-            service: LspService::new(configs),
-            native_only,
-            force_all_lsp,
-            forced_languages,
-        }
+// Also used for parallel preparation before ordered resolution on a single client.
+pub fn prepare_input(
+    path: &Path,
+    language: Language,
+    options: &LspOptions,
+) -> Result<ParsedFile, String> {
+    if options.forces_language(language) {
+        Ok(server_input(path, language, read_source(path)?))
+    } else {
+        parse_file(path, language)
     }
+}
 
-    /// Load a forced-server input without invoking the native parser.
-    pub fn load_for_lsp(path: &Path, language: Language) -> Result<ParsedFile, String> {
-        Ok(ParsedFile {
-            path: path.to_path_buf(),
-            language,
-            source: read_source(path)?,
-            symbols: Vec::new(),
-            backend: ParseBackend::Lsp,
-            syntax_defects: 0,
-            symbols_truncated: false,
+fn server_input(path: &Path, language: Language, source: String) -> ParsedFile {
+    ParsedFile {
+        path: path.to_path_buf(),
+        language,
+        source,
+        symbols: Vec::new(),
+        backend: ParseBackend::Lsp,
+        syntax_defects: 0,
+        symbols_truncated: false,
+    }
+}
+
+impl<'a> StructuralResolver<'a> {
+    pub fn new(options: &'a LspOptions, root: &Path) -> Result<Self, CommandError> {
+        Ok(Self {
+            service: LspService::new(options.config(root)?),
+            options,
         })
     }
 
@@ -48,12 +51,7 @@ impl StructuralResolver {
         path: &Path,
         language: Language,
     ) -> Result<ParsedFile, CommandError> {
-        let parsed = if self.force_all_lsp || self.forced_languages.contains(&language) {
-            Self::load_for_lsp(path, language)
-        } else {
-            parse_file(path, language)
-        }
-        .map_err(input_error)?;
+        let parsed = prepare_input(path, language, self.options).map_err(input_error)?;
         self.resolve_parsed(parsed)
     }
 
@@ -64,28 +62,19 @@ impl StructuralResolver {
         language: Language,
         source: String,
     ) -> Result<ParsedFile, CommandError> {
-        let parsed = if self.force_all_lsp || self.forced_languages.contains(&language) {
-            ParsedFile {
-                path: path.to_path_buf(),
-                language,
-                source,
-                symbols: Vec::new(),
-                backend: ParseBackend::Lsp,
-                syntax_defects: 0,
-                symbols_truncated: false,
-            }
+        let parsed = if self.options.forces_language(language) {
+            server_input(path, language, source)
         } else {
             parse_file_source(path, language, source).map_err(input_error)?
         };
-        if !self.native_only && parsed.syntax_defects > 0 {
+        if parsed.syntax_defects > 0 {
             return self.resolve_lsp(parsed);
         }
         self.resolve_parsed(parsed)
     }
 
     pub fn resolve_parsed(&mut self, parsed: ParsedFile) -> Result<ParsedFile, CommandError> {
-        let force_lsp = self.force_all_lsp || self.forced_languages.contains(&parsed.language);
-        if self.native_only || !force_lsp {
+        if !self.options.forces_language(parsed.language) {
             return self.resolve_native(parsed);
         }
         self.resolve_lsp(parsed)

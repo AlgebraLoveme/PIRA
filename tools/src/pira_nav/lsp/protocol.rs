@@ -163,18 +163,7 @@ pub fn normalize_range(
     encoding: PositionEncoding,
 ) -> Result<LspRange, String> {
     let positions = SourcePositions::new(source, encoding);
-    let (_, start_line, start_column) = positions.protocol_position(range.start)?;
-    let (_, end_line, end_column) = positions.protocol_position(range.end)?;
-    Ok(LspRange {
-        start: LspPosition {
-            line: start_line,
-            character: start_column,
-        },
-        end: LspPosition {
-            line: end_line,
-            character: end_column,
-        },
-    })
+    positions.normalize_range(range)
 }
 
 pub(super) fn parse_locations(
@@ -613,7 +602,7 @@ fn push_flat_symbol(
     Ok(())
 }
 
-pub(super) struct SourcePositions<'a> {
+pub(crate) struct SourcePositions<'a> {
     source: &'a str,
     line_starts: Cow<'a, [usize]>,
     encoding: PositionEncoding,
@@ -628,7 +617,7 @@ impl<'a> SourcePositions<'a> {
         }
     }
 
-    pub(super) fn with_index(
+    pub(crate) fn with_index(
         source: &'a str,
         encoding: PositionEncoding,
         line_starts: &'a [usize],
@@ -641,13 +630,19 @@ impl<'a> SourcePositions<'a> {
     }
 
     pub(super) fn index(source: &str) -> Vec<usize> {
-        let mut line_starts = vec![0];
+        let mut lines = Vec::new();
+        Self::reindex(source, &mut lines);
+        lines
+    }
+
+    pub(crate) fn reindex(source: &str, lines: &mut Vec<usize>) {
+        lines.clear();
+        lines.push(0);
         for (index, byte) in source.bytes().enumerate() {
             if byte == b'\n' {
-                line_starts.push(index + 1);
+                lines.push(index + 1);
             }
         }
-        line_starts
     }
 
     fn range(&self, value: &Value) -> Result<(usize, usize, usize, usize, usize, usize), String> {
@@ -668,6 +663,21 @@ impl<'a> SourcePositions<'a> {
 
     fn position(&self, value: &Value) -> Result<(usize, usize, usize), String> {
         self.protocol_position(parse_protocol_position(value)?)
+    }
+
+    pub(crate) fn normalize_range(&self, range: LspRange) -> Result<LspRange, String> {
+        let (_, start_line, start_column) = self.protocol_position(range.start)?;
+        let (_, end_line, end_column) = self.protocol_position(range.end)?;
+        Ok(LspRange {
+            start: LspPosition {
+                line: start_line,
+                character: start_column,
+            },
+            end: LspPosition {
+                line: end_line,
+                character: end_column,
+            },
+        })
     }
 
     fn protocol_position(&self, value: LspPosition) -> Result<(usize, usize, usize), String> {

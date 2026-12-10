@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -28,26 +28,12 @@ pub struct LspOptions {
 }
 
 impl LspOptions {
-    pub fn native_only(&self) -> bool {
-        self.native_only
-    }
-
     pub fn forces_language(&self, language: Language) -> bool {
         self.default.executable.is_some()
             || self
                 .languages
                 .get(&language)
                 .is_some_and(|server| server.executable.is_some())
-    }
-
-    pub fn forced_lsp(&self) -> (bool, BTreeSet<Language>) {
-        let all = self.default.executable.is_some();
-        let languages = self
-            .languages
-            .iter()
-            .filter_map(|(language, server)| server.executable.as_ref().map(|_| *language))
-            .collect();
-        (all, languages)
     }
 
     pub fn root<'a>(&'a self, default_root: &'a Path) -> &'a Path {
@@ -318,26 +304,9 @@ fn supports_native_structural(command: &str) -> bool {
 }
 
 fn supports_lsp(command: &str) -> bool {
-    matches!(
-        command,
-        "imports"
-            | "dependents"
-            | "deps"
-            | "outline"
-            | "show"
-            | "map"
-            | "symbols"
-            | "definition"
-            | "implementation"
-            | "type-definition"
-            | "references"
-            | "hover"
-            | "callers"
-            | "callees"
-            | "supertypes"
-            | "subtypes"
-            | "query"
-    )
+    supports_native_structural(command)
+        || matches!(command, "imports" | "dependents" | "deps" | "query")
+        || crate::semantic::SemanticCommand::parse(command).is_some()
 }
 
 #[cfg(test)]

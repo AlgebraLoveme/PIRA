@@ -5,7 +5,8 @@ use tree_sitter::{Node, Point, Tree};
 use crate::document;
 use crate::language::Language;
 use crate::model::{MAX_SYMBOL_TEXT_BYTES, ParseBackend, Symbol, SymbolPath};
-use crate::util::{hash16, one_line, percent_encode, read_source, source_slice};
+use crate::quoted::{self, Dialect};
+use crate::util::{one_line, read_source, source_slice};
 
 const MAX_SYNTAX_DEPTH: usize = 256;
 pub const MAX_CODE_SYMBOLS: usize = 20_000;
@@ -25,24 +26,6 @@ pub struct ParsedSyntax {
     pub language: Language,
     pub source: String,
     pub tree: Tree,
-}
-
-impl ParsedFile {
-    pub fn selector(&self, symbol: &Symbol, shown_path: &str) -> String {
-        let bytes = self
-            .source
-            .get(symbol.start_byte..symbol.end_byte)
-            .unwrap_or_default()
-            .as_bytes();
-        format!(
-            "pira://{}/{}#{}/{}@{}",
-            self.language.name(),
-            percent_encode(shown_path),
-            percent_encode(symbol.kind),
-            percent_encode(&symbol.qualified_name),
-            hash16(bytes)
-        )
-    }
 }
 
 pub fn parse_file(path: &Path, language: Language) -> Result<ParsedFile, String> {
@@ -1008,7 +991,7 @@ fn push_ecmascript_symbol(
 ) -> String {
     if name_node.kind() == "string" {
         let raw = source_slice(source, name_node.start_byte(), name_node.end_byte());
-        let Some(name) = document::decode_quoted_scalar(&raw, Language::JavaScript) else {
+        let Some(name) = quoted::decode(&raw, Dialect::EcmaScript) else {
             output.truncated = true;
             return String::new();
         };
@@ -1449,7 +1432,7 @@ fn walk_hcl(
             .map(|child| {
                 let raw = source_slice(source, child.start_byte(), child.end_byte());
                 if child.kind() == "string_lit" {
-                    document::decode_quoted_scalar(&raw, Language::Toml)
+                    quoted::decode(&raw, Dialect::TomlStyle)
                 } else {
                     Some(raw.into_owned())
                 }
@@ -1517,7 +1500,7 @@ fn walk_r(
         {
             let raw = source_slice(source, name.start_byte(), name.end_byte());
             let value = if name.kind() == "string" || raw.starts_with('`') {
-                document::decode_quoted_scalar(&raw, Language::R)
+                quoted::decode(&raw, Dialect::R)
             } else {
                 Some(raw.into_owned())
             };
@@ -2889,12 +2872,9 @@ mod regression_tests {
                 "{source}"
             );
         }
+        assert_eq!(quoted::decode(r#"`a\u0062`"#, Dialect::R), None);
         assert_eq!(
-            document::decode_quoted_scalar(r#"`a\u0062`"#, Language::R),
-            None
-        );
-        assert_eq!(
-            document::decode_quoted_scalar(r#""a\u0062""#, Language::R).as_deref(),
+            quoted::decode(r#""a\u0062""#, Dialect::R).as_deref(),
             Some("ab")
         );
     }
