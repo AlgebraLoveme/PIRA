@@ -427,12 +427,6 @@ pub(super) fn resolve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn execution(context: &Value) -> Value {
-    json!({"caller_thread_id":context["caller_thread_id"],"model":context["model"],"effort":context["effort"],
-        "approval_policy":context["approval_policy"],"sandbox_policy":context["sandbox_policy"],
-        "permission_profile":context["permission_profile"],"file_system_sandbox_policy":context["file_system_sandbox_policy"]})
-}
-
 fn set_launch_identity(args: &mut Vec<String>, root: &Path, request: String) {
     let mut generated = vec!["--request-id".into(), request];
     if !has_option(args, "--remote-state") {
@@ -790,13 +784,11 @@ fn wait_using(
 }
 
 fn terminal_status(result: &Value) -> Result<&str, String> {
-    match result["manifest"]["status"].as_str() {
-        Some(
-            status @ ("completed" | "needs_decision" | "incomplete" | "interrupted" | "failed"
-            | "timed_out"),
-        ) => Ok(status),
-        _ => Err("remote terminal status missing/unknown; inspect retained manifest".into()),
-    }
+    let status = &result["manifest"]["status"];
+    status
+        .as_str()
+        .filter(|_| lifecycle::settlement::terminal(status))
+        .ok_or_else(|| "remote terminal status missing/unknown; inspect retained manifest".into())
 }
 
 fn write_wait_result(route: &Route, result: &Value, out: &mut impl Write) -> Result<(), String> {
@@ -1175,8 +1167,7 @@ fn ordinary(route: &Route, args: &[String], target: usize) -> Result<(), String>
             cli.exchange(&sign(&grant, &route.authority)?)
                 .map_err(|e| recovery_error(route, e))?
         } else {
-            let mut intent = logical(&envelope["grant"]);
-            intent.as_object_mut().unwrap().remove("target");
+            let intent = control_intent(&envelope["grant"]);
             if receipt["intent"] != intent || receipt["target"] != envelope["grant"]["target"] {
                 return Err("retained control differs from signed intent/epoch".into());
             }

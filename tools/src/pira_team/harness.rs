@@ -78,13 +78,6 @@ impl Harness {
         claude::shell_entry()
     }
 
-    pub(crate) fn validate_codex_request(
-        schema: &jsonschema::Validator,
-        request: &Value,
-    ) -> Result<(), String> {
-        codex::validate_request(schema, request)
-    }
-
     pub(crate) fn policy_delivery(self) -> PolicyDelivery {
         match self {
             Self::Codex => PolicyDelivery::RetainedPrefix,

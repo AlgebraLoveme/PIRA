@@ -1,6 +1,27 @@
 //! CLI token boundaries and explicit help; commands retain validity and authority checks.
 pub(crate) mod help;
 
+pub(crate) fn deliver_revision(
+    outcome: crate::lifecycle::SettledRevision<'_>,
+) -> Result<(), String> {
+    use serde_json::json;
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let output = if outcome.output == "answer" {
+        write!(stdout, "{}", outcome.content)
+    } else {
+        writeln!(
+            stdout,
+            "{}",
+            json!({"status":outcome.status,"run_id":outcome.run_id,
+            "run_root":outcome.run,"handoff_path":outcome.handoff_path})
+        )
+    };
+    output
+        .and_then(|()| stdout.flush())
+        .map_err(|error| format!("write final output: {error}; logs: {}", outcome.logs))
+}
+
 pub(crate) struct Goal<'a> {
     pub run: &'a str,
     pub target: usize,

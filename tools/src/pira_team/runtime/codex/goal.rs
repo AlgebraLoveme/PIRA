@@ -24,7 +24,7 @@ pub(super) struct Pending {
 
 impl Pending {
     pub fn start(
-        server: &mut Server,
+        server: &mut Rpc,
         request: &Value,
         reply: mpsc::Sender<Value>,
         thread: &str,
@@ -60,7 +60,7 @@ impl Pending {
 
     pub fn receive(
         &mut self,
-        server: &mut Server,
+        server: &mut Rpc,
         value: &Value,
         thread: &str,
         turn: &str,
@@ -113,13 +113,13 @@ impl Pending {
                         self.action,
                         Action::Set(_) | Action::Edit(_) | Action::Resume
                     );
-                self.id = server.attempt_gate.clone().with_open(|| {
+                self.id = server.enqueue_under_gate(method, params, |server| {
                     record_pending(server, run, manifest, &self.action, true)?;
                     // Interrupt admission uses the same gate lock.
                     if crate::CANCELLED.load(Ordering::SeqCst) {
                         return Err("goal mutation not sent: owner cancelled".into());
                     }
-                    server.send_request(method, params)
+                    Ok(())
                 })?;
                 self.phase = Phase::Mutate;
                 Ok(None)
@@ -161,7 +161,7 @@ impl Pending {
 }
 
 fn record_pending(
-    server: &Server,
+    server: &Rpc,
     run: &Path,
     manifest: &mut Value,
     action: &Action,
@@ -188,7 +188,7 @@ fn record_pending(
 }
 
 pub(super) fn apply(
-    server: &mut Server,
+    server: &mut Rpc,
     action: &Action,
     before: &Value,
     thread: &str,
@@ -246,7 +246,7 @@ pub(crate) fn retain(run: &Path, manifest: &mut Value, mut outcome: Value) -> Va
 /// Reconcile only logged official acknowledgements after guarded owner settlement.
 /// A missing acknowledgement stays unknown; no native request is replayed.
 pub(crate) fn recover(run: &Path, manifest: &mut Value) -> Result<(), String> {
-    super::settle_metadata(run, &manifest["revision"])?;
+    crate::runtime::settle_metadata(run, &manifest["revision"])?;
     let Some(pending) = manifest.get("goal_control_pending").cloned() else {
         return Ok(());
     };

@@ -188,18 +188,7 @@ fn goal_result_using(
         .parent()
         .and_then(Path::to_str)
         .ok_or("selected store path must be UTF-8")?;
-    super::existing_inner(
-        &[
-            "resume".into(),
-            selected.into(),
-            "--store".into(),
-            store.into(),
-        ],
-        Some(&action),
-        expected,
-        publish,
-    )?
-    .ok_or_else(|| "missing goal outcome".into())
+    super::retained::goal(store.into(), selected, expected, &action, publish)
 }
 
 /// Print the native goal outcome; unsuccessful or unknown application is an error.

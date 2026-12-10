@@ -434,7 +434,7 @@ pub fn run() -> i32 {
     } else if matches!(args[0].as_str(), "resume" | "steer" | "interrupt" | "tier") {
         lifecycle::existing(&args)
     } else {
-        parse(&args).and_then(lifecycle::launch)
+        parse(&args).and_then(|options| lifecycle::launch(options, cli::deliver_revision))
     };
     match outcome {
         Ok(()) => 0,

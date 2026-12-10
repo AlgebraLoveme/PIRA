@@ -1,7 +1,10 @@
 //! Bounded immediate-parent ownership and serialized subtree lifecycle admission.
 use crate::{
     CANCELLED,
-    lifecycle::{read_json, save_json},
+    lifecycle::{
+        read_json, save_json,
+        settlement::{self, terminal},
+    },
     native::FileLock,
     profile,
 };
@@ -840,15 +843,6 @@ pub(super) fn scope_empty(runtime: &Value, backend: u32) -> Result<bool, String>
     }
 }
 
-pub(super) fn terminal(status: &Value) -> bool {
-    matches!(
-        status.as_str(),
-        Some(
-            "completed" | "needs_decision" | "incomplete" | "interrupted" | "timed_out" | "failed"
-        )
-    )
-}
-
 // Caller holds run.lock throughout. Match resume's run.lock -> tree.lock order;
 // never wait for an owner while holding tree.lock (its finalizer needs that lock).
 fn settle_stopped(run: &Path, revision: &Value, _owner: &FileLock) -> Result<Value, String> {
@@ -923,45 +917,7 @@ fn settle_stopped(run: &Path, revision: &Value, _owner: &FileLock) -> Result<Val
             // Missing scope evidence after a spawn marker is never treated as exit.
             crate::runtime::require_startup_stopped(run, &current, member)?;
         }
-        let snapshot = run.join(format!("revisions/{number:06}/manifest.json"));
-        if snapshot
-            .try_exists()
-            .map_err(|e| format!("inspect revision snapshot: {e}"))?
-        {
-            let retained = read_json(&snapshot)?;
-            if retained["revision"] != number
-                || !terminal(&retained["status"])
-                || retained["run_id"] != id(run)
-                || retained["parent_run_id"] != current["parent_run_id"]
-                || retained["creator_main_session_id"] != current["creator_main_session_id"]
-                || retained["thread_id"] != current["thread_id"]
-            {
-                return Err("invalid crashed revision snapshot; retained for inspection".into());
-            }
-            current = retained;
-        } else {
-            let history = current["revisions"]
-                .as_array_mut()
-                .ok_or("invalid crashed revision history")?;
-            if history.iter().any(|entry| entry["revision"] == number) {
-                return Err(
-                    "crashed revision history has no matching snapshot; retained for inspection"
-                        .into(),
-                );
-            }
-            let record = json!({"revision":number,"status":"interrupted","usage":current["revision_usage"],"manifest":format!("revisions/{number:06}/manifest.json"),"recovered":true});
-            current["revisions"].as_array_mut().unwrap().push(record);
-            current["status"] = json!("interrupted");
-            current["active_turn"] = Value::Null;
-            current["usage_complete"] = json!(false);
-            current["error"] = json!(
-                "crashed owner reconciled by explicit interruption after launcher and backend exit"
-            );
-            save_json(&snapshot, &current)?;
-        }
-        crate::runtime::recover_goal(run, &mut current)?;
-        save_json(&snapshot, &current)?;
-        save_json(&run.join("manifest.json"), &current)?;
+        settlement::recover(run, number, &mut current)?;
     } else if !terminal(&current["status"]) {
         return Err("attempt has no recognized terminal state".into());
     }

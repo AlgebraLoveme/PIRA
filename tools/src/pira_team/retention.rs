@@ -402,7 +402,7 @@ fn inactive(run: &Path, manifest: &Value, member: Option<&Value>) -> Result<(), 
     if exists(&path)? {
         let runtime = read(&path)?;
         inactive_runtime(&runtime, &manifest["revision"])?;
-    } else if !subteam::terminal(&manifest["status"]) {
+    } else if !crate::lifecycle::settlement::terminal(&manifest["status"]) {
         return Err("unknown_native_state".into());
     }
     Ok(())
@@ -937,7 +937,7 @@ fn journal(root: &Path, path: &Path) -> Result<Unit, String> {
         if !proof["revision"]
             .as_u64()
             .is_some_and(|n| (1..=999999).contains(&n))
-            || (!subteam::terminal(&proof["status"])
+            || (!crate::lifecycle::settlement::terminal(&proof["status"])
                 && (proof["status"] != "running" || proof["runtime"].is_null()))
         {
             return Err("invalid_retirement_journal".into());

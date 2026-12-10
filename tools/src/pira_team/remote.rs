@@ -1265,6 +1265,19 @@ impl Client {
         sign(&grant, &self.authority)
     }
 }
+// Only the explicitly delegated execution fields cross the wire.
+fn execution(context: &Value) -> Value {
+    json!({"caller_thread_id":context["caller_thread_id"],"model":context["model"],"effort":context["effort"],
+        "approval_policy":context["approval_policy"],"sandbox_policy":context["sandbox_policy"],
+        "permission_profile":context["permission_profile"],"file_system_sandbox_policy":context["file_system_sandbox_policy"]})
+}
+
+fn control_intent(grant: &Value) -> Value {
+    let mut intent = logical(grant);
+    intent.as_object_mut().unwrap().remove("target");
+    intent
+}
+
 fn logical(grant: &Value) -> Value {
     let mut result = grant.clone();
     if let Some(fields) = result.as_object_mut() {
@@ -1324,10 +1337,7 @@ fn client(args: &[String]) -> Result<(), String> {
     if execute {
         execute_policy(&context, issuer)?;
     }
-    // Never transmit local cwd/tool stores, sessions, or backend authentication.
-    let execution = execute.then(|| json!({"caller_thread_id":issuer,"model":context["model"],"effort":context["effort"],
-        "approval_policy":context["approval_policy"],"sandbox_policy":context["sandbox_policy"],
-        "permission_profile":context["permission_profile"],"file_system_sandbox_policy":context["file_system_sandbox_policy"]}));
+    let execution = execute.then(|| execution(&context));
     let protocol_op = match op {
         "run" | "resume" => "submit",
         "attach" => "read",
@@ -1356,9 +1366,7 @@ fn client(args: &[String]) -> Result<(), String> {
         if matches!(op, "steer" | "interrupt") {
             let receipt = cli.operation_receipt(issuer)?;
             if receipt["status"] != "not_found" {
-                let mut intended = logical(&grant);
-                intended.as_object_mut().unwrap().remove("target");
-                if receipt["intent"] != intended {
+                if receipt["intent"] != control_intent(&grant) {
                     return Err("operation ID already binds different control intent; inspect its retained receipt".into());
                 }
                 println!("{receipt}");
@@ -2067,8 +2075,7 @@ fn control_view(dir: &Path, id: &str, anchor: &Path) -> Result<Value, String> {
     } else {
         json!({"status":"unknown","effect_reissued":false,"completion_confirmed":false})
     };
-    let mut intent = logical(&retained["grant"]);
-    intent.as_object_mut().unwrap().remove("target");
+    let intent = control_intent(&retained["grant"]);
     Ok(
         json!({"operation_id":id,"target":retained["grant"]["target"],"intent":intent,"result":result}),
     )
@@ -2195,7 +2202,7 @@ fn supervise(dir: &Path) -> Result<(), String> {
             options.ctx_store = options.store.join("remote-ctx");
             options.dec_store = options.store.join("remote-dec");
             options.dec_workspace = Some(options.cwd.clone());
-            lifecycle::launch_at(options, run.clone())
+            lifecycle::launch_at(options, run.clone(), crate::cli::deliver_revision)
         })
     } else {
         lifecycle::existing(&invocation)

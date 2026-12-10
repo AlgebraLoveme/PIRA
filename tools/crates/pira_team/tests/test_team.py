@@ -1,7 +1,7 @@
 """CLI contract checks using a fake Codex process; no model calls or credentials."""
 from __future__ import annotations
 
-from native_fixture import run_directories
+from native_fixture import run_directories, wait_owner
 from team_fixture import TeamFixture
 
 import concurrent.futures
@@ -599,6 +599,51 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(retained.returncode, 0, retained.stderr)
         self.assertEqual(retained.stdout.encode(), content)
         return manifest
+
+    def test_owner_but_not_tree_locked_through_launch_and_resume_delivery(self) -> None:
+        import queue
+        import threading
+
+        store = self.root / "logs"
+        task = self.root / "task.txt"
+        args = ["run", "--model", "test-model",
+                "--effort", "high", "--cwd", str(self.root)]
+        for revision in (1, 2):
+            with self.subTest(revision=revision):
+                # Larger than the native stdout pipe: its first byte witnesses
+                # delivery, and the writer cannot finish until we drain or close.
+                task.write_text(str(revision) * (2 * 1024 * 1024))
+                expected = b"ANSWER " + task.read_bytes()
+                with subprocess.Popen(
+                    [str(self.bin), *args, "--task-file", str(task), "--output", "answer",
+                     "--completion-gate", "Report checks", "--store", str(store)], env=self.env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as proc:
+                    first = queue.Queue()
+                    threading.Thread(target=lambda: first.put(proc.stdout.read(1)),
+                                     daemon=True).start()
+                    try:
+                        prefix = first.get(timeout=30)
+                        if not prefix:
+                            self.fail(f"delivery exited before stdout: {proc.stderr.read()!r}")
+                        self.assertEqual(prefix, expected[:1])
+                        run, = run_directories(store)
+                        with self.assertRaises(TimeoutError):
+                            wait_owner(run / "run.lock", timeout=0)
+                        wait_owner(run / "tree.lock", timeout=0)
+                        latest = (run / "manifest.json").read_bytes()
+                    except queue.Empty:
+                        proc.kill()
+                        self.fail("timed out waiting for delivery to begin")
+                    finally:
+                        proc.stdout.close()
+                    self.assertEqual(proc.wait(timeout=15), 1)
+                    self.assertIn(b"write final output:", proc.stderr.read())
+                wait_owner(run / "run.lock", timeout=0)
+                self.assertEqual((run / "manifest.json").read_bytes(), latest)
+                manifest = self.assert_published_output(run, expected)
+                self.assertEqual(manifest["revision"], revision)
+                args = ["resume", run.name]
 
     def test_final_output_closed_stdout(self) -> None:
         for output in ("artifact", "answer"):

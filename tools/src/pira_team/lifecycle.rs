@@ -1,5 +1,8 @@
 //! Durable run ownership and immutable revision outputs.
+pub(crate) mod context;
 pub(crate) mod goal;
+mod retained;
+pub(crate) mod settlement;
 mod temp;
 use crate::{Options, artifact, create, native::FileLock, private_dir, profile, runtime, storage};
 pub(crate) use goal::{goal, goal_result, goal_result_bound};
@@ -201,7 +204,7 @@ pub(super) fn owner(run: &Path) -> Result<Owner, String> {
 const FIX_TASK: &str = include_str!("docs/fix_task.md");
 const REVIEW_CHECKPOINT_NAME: &str = "review-checkpoint.md";
 
-pub fn launch(options: Options) -> Result<(), String> {
+pub(super) fn launch(options: Options, deliver: Deliver) -> Result<(), String> {
     crate::harness::Harness::for_model(&options.model)
         .validate_service_tier(options.service_tier)?;
     for path in [
@@ -213,11 +216,15 @@ pub fn launch(options: Options) -> Result<(), String> {
         options.execution.require_writable(path)?;
     }
     let run = storage::allocate_run(&options.store)?;
-    launch_at(options, run)
+    launch_at(options, run, deliver)
 }
 
 // Remote requests allocate and durably bind the run before acknowledging submission.
-pub(super) fn launch_at(mut options: Options, run: PathBuf) -> Result<(), String> {
+pub(super) fn launch_at(
+    mut options: Options,
+    run: PathBuf,
+    deliver: Deliver,
+) -> Result<(), String> {
     let _owner = owner(&run)?;
     let mut manifest = json!({"schema_version":4,"worker_policy_version":crate::WORKER_POLICY_VERSION,"transport":crate::harness::Harness::for_model(&options.model).transport(),"run_id":run.file_name().unwrap().to_string_lossy(),
         "creator_main_session_id":options.execution.caller_thread_id,"parent_run_id":null,"revision":1,"thread_id":null,"usage":{},"usage_complete":true,"revisions":[],
@@ -232,36 +239,20 @@ pub(super) fn launch_at(mut options: Options, run: PathBuf) -> Result<(), String
         );
     }
     manifest["allow_subteam"] = json!(options.allow_subteam);
-    let outcome = admitted_revision(&mut options, &run, &mut manifest, &_owner);
+    let outcome = admitted_revision(&mut options, &run, &mut manifest, &_owner).and_then(deliver);
     drop(_owner);
     crate::retention::trigger(run.parent().ok_or("missing store")?);
     outcome
 }
 
 pub fn existing(args: &[String]) -> Result<(), String> {
-    existing_inner(args, None, None, None).map(|_| ())
-}
-
-fn existing_inner(
-    args: &[String],
-    goal_action: Option<&goal::Action>,
-    goal_target: Option<&Value>,
-    publish_goal: Option<&goal::ReceiptPublisher<'_>>,
-) -> Result<Option<Value>, String> {
     let op = args[0].as_str();
     let mut root = None;
     let mut positional = Vec::new();
     let mut allow_fix = None;
-    let mut inject_review = None;
-    let mut inject_implement = None;
-    let mut inject_fig = None;
-    let mut inject_write = None;
-    let mut allow_subteam = None;
     let mut recursive = false;
-    let mut service_tier = None;
-    let mut gate = None;
-    let (mut model, mut effort, mut output, mut task_file, mut task) =
-        (None, None, None, None, None);
+    let mut overrides = retained::Overrides::default();
+    let (mut gate, mut task_file, mut task) = (None, None, None);
     let mut rest = crate::cli::tokens(&args[1..]);
     while let Some(token) = rest.next() {
         let arg = token.raw;
@@ -292,16 +283,20 @@ fn existing_inner(
         if op == "resume" {
             let boolean = match token.flag {
                 Some(crate::cli::Flag::AllowSubteam) => {
-                    Some((&mut allow_subteam, "--allow-subteam"))
+                    Some((&mut overrides.allow_subteam, "--allow-subteam"))
                 }
                 Some(crate::cli::Flag::InjectReview) => {
-                    Some((&mut inject_review, "--inject-review"))
+                    Some((&mut overrides.inject_review, "--inject-review"))
                 }
                 Some(crate::cli::Flag::InjectImplement) => {
-                    Some((&mut inject_implement, "--inject-implement"))
+                    Some((&mut overrides.inject_implement, "--inject-implement"))
                 }
-                Some(crate::cli::Flag::InjectWrite) => Some((&mut inject_write, "--inject-write")),
-                Some(crate::cli::Flag::InjectFig) => Some((&mut inject_fig, "--inject-fig")),
+                Some(crate::cli::Flag::InjectWrite) => {
+                    Some((&mut overrides.inject_write, "--inject-write"))
+                }
+                Some(crate::cli::Flag::InjectFig) => {
+                    Some((&mut overrides.inject_fig, "--inject-fig"))
+                }
                 Some(crate::cli::Flag::AllowFix) => Some((&mut allow_fix, "--allow-fix")),
                 _ => None,
             };
@@ -326,17 +321,17 @@ fn existing_inner(
             "--completion-gate" if op != "interrupt" => {
                 crate::set_once(&mut gate, value.to_owned(), "--completion-gate")?
             }
-            "--model" if op == "resume" => model = Some(value.to_owned()),
-            "--effort" if op == "resume" => effort = Some(value.to_owned()),
+            "--model" if op == "resume" => overrides.model = Some(value.to_owned()),
+            "--effort" if op == "resume" => overrides.effort = Some(value.to_owned()),
             "--service-tier" if op == "resume" => crate::set_once(
-                &mut service_tier,
+                &mut overrides.service_tier,
                 crate::profile::service_tier::Tier::parse(value)?,
                 "--service-tier",
             )?,
             "--timeout" if op == "resume" => {
                 return Err("--timeout is no longer supported; use interrupt to stop a run".into());
             }
-            "--output" if op == "resume" => output = Some(value.to_owned()),
+            "--output" if op == "resume" => overrides.output = Some(value.to_owned()),
             "--task" if op != "interrupt" => crate::set_once(&mut task, value.to_owned(), "task")?,
             "--task-file" if op != "interrupt" => {
                 crate::set_once(&mut task_file, PathBuf::from(value), "--task-file")?
@@ -361,7 +356,7 @@ fn existing_inner(
         receipt["run_id"] = json!(run.file_name().unwrap().to_string_lossy());
         println!("{receipt}");
         return if receipt["status"] == "accepted" {
-            Ok(None)
+            Ok(())
         } else {
             Err("tier not acknowledged as applied; inspect the structured receipt and original workload outcome".into())
         };
@@ -392,275 +387,55 @@ fn existing_inner(
         crate::notifications::validate_text(&task)?;
     }
     let root = root.map(Ok).unwrap_or_else(storage::default_root)?;
+    if op == "resume" {
+        overrides.gate = gate;
+        return retained::resume(
+            root,
+            &positional[0],
+            overrides,
+            task,
+            replacement,
+            crate::cli::deliver_revision,
+        );
+    }
     let session = profile::caller_session()?;
     let run = storage::locate_for(&root, &positional[0], &session)?;
     private_path(&run, true)?;
-    if op != "resume" {
-        let mut receipt = if op == "interrupt" {
-            crate::subteam::interrupt(&run, recursive)?
-        } else {
-            runtime::control(&run, op, &task, gate.as_deref())?
-        };
-        receipt["run_id"] = json!(run.file_name().unwrap().to_string_lossy());
-        println!("{receipt}");
-        return Ok(None);
-    }
-    let parent =
-        profile::load().map_err(|e| format!("cannot inherit verified caller execution: {e}"))?;
-    profile::Execution::from_context(&parent)?.require_writable(&run)?;
-    let _owner = owner(&run)?;
-    if let Some(target) = goal_target {
-        runtime::require_goal_target(&run, target)?;
-    }
-
-    let mut manifest = read_json(&run.join("manifest.json"))?;
-    // Backfill only after original creator evidence passed the ownership gate.
-    manifest["creator_main_session_id"] = json!(session);
-    if crate::harness::Harness::from_transport(manifest["transport"].as_str().unwrap_or(""))
-        .is_none()
-        || manifest["thread_id"].as_str().is_none()
-    {
-        return Err(
-            "run has no retained native conversation; legacy ephemeral runs cannot resume".into(),
-        );
-    }
-    if manifest["status"] == "running" {
-        return Err("run retains unsettled running state; refusing automatic replay; use interrupt -r RUN_ID for guarded settlement, inspect retained diagnostics and external side effects, then explicitly resume".into());
-    }
-    if ![
-        "completed",
-        "needs_decision",
-        "incomplete",
-        "interrupted",
-        "timed_out",
-        "failed",
-    ]
-    .contains(&manifest["status"].as_str().unwrap_or(""))
-    {
-        return Err("run is not in a resumable terminal state".into());
-    }
-    runtime::recover_goal(&run, &mut manifest)?;
-    if manifest["transport"] == "app-server" {
-        private_path(&run.join("codex-home"), true)?;
-    }
-    let text = |key: &str| {
-        manifest[key]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("missing persisted {key}"))
-    };
-    let sources = json!({"model":if model.is_some() {"explicit"} else {"run"},
-        "effort":if effort.is_some() {"explicit"} else {"run"}});
-    let (model, effort, _, execution) = profile::resolve(
-        Some(model.unwrap_or(text("model")?)),
-        Some(effort.unwrap_or(text("effort")?)),
-        parent,
-    )?;
-    if manifest["transport"] != crate::harness::Harness::for_model(&model).transport() {
-        return Err(
-            "cannot resume a native conversation with a different backend family; start a new run"
-                .into(),
-        );
-    }
-    let output = output.unwrap_or(text("output")?);
-    if !["artifact", "answer"].contains(&output.as_str()) {
-        return Err("invalid output".into());
-    }
-    let cwd = PathBuf::from(text("cwd")?)
-        .canonicalize()
-        .map_err(|e| format!("working directory: {e}"))?;
-    if !cwd.is_dir() {
-        return Err("working directory is not a directory".into());
-    }
-    let completion_gate = crate::completion_gate(
-        gate.or_else(|| manifest["completion_gate"].as_str().map(str::to_owned)),
-    )?;
-    let ctx_store = manifest["ctx_store"]
-        .as_str()
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(|| crate::tool_store("ctx"))?;
-    let dec_store = manifest["dec_store"]
-        .as_str()
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(|| crate::tool_store("dec"))?;
-    let dec_workspace = retained_dec_workspace(&manifest)?;
-    for path in [&run, &cwd, &ctx_store, &dec_store] {
-        execution.require_writable(path)?;
-    }
-    let task = if goal_action.is_some() {
-        text("task")?
+    let mut receipt = if op == "interrupt" {
+        crate::subteam::interrupt(&run, recursive)?
     } else {
-        task
+        runtime::control(&run, op, &task, gate.as_deref())?
     };
-    let mut options = Options {
-        temp_workspace: None,
-        cwd,
-        store: root,
-        model,
-        effort,
-        profile_sources: sources,
-        service_tier: service_tier
-            .map(Ok)
-            .unwrap_or_else(|| crate::profile::service_tier::Tier::retained(&manifest))?,
-        execution,
-        task,
-        label: None,
-        output,
-        navigation: text("navigation")?,
-        completion_gate,
-        inject_review: inject_review.unwrap_or(false),
-        inject_implement: inject_implement.unwrap_or(false),
-        inject_fig: inject_fig.unwrap_or(false),
-        inject_write: inject_write.unwrap_or(false),
-        allow_subteam: allow_subteam.unwrap_or(false) || manifest["allow_subteam"] == true,
-        authentication: crate::authentication::Authentication::Caller,
-        ctx_store,
-        dec_store,
-        dec_workspace,
-        contract: artifact::Contract::restore(&manifest["contract"])?,
-    };
-    if options.allow_subteam && !manifest["parent_run_id"].is_null() {
-        return Err("ordinary children cannot be granted --allow-subteam".into());
-    }
-    if let Some(action) = goal_action {
-        if manifest["transport"] != "app-server" {
-            return Err("goal control requires a retained Codex App Server thread".into());
-        }
-        if manifest["execution_permissions"]["sandbox_policy"] != options.execution.sandbox
-            || manifest["execution_permissions"]["approval_policy"] != "never"
-        {
-            return Err("current caller permissions differ from retained worker policy; goal rejected without mutation".into());
-        }
-        if !action.starts_work() {
-            let receipt = goal::settled_metadata(
-                &mut options,
-                &run,
-                &mut manifest,
-                action,
-                goal::ColdOperation::Mutate,
-            )?;
-            if receipt["effect_sent"] == false {
-                return Ok(Some(receipt));
-            }
-            return Ok(Some(runtime::retain_goal(&run, &mut manifest, receipt)));
-        }
-        if manifest["worker_policy_version"] != crate::WORKER_POLICY_VERSION {
-            return Err("goal continuation requires the retained current worker policy; run ordinary taskless resume first; no goal mutation sent".into());
-        }
-    }
-    if manifest["stage"] == "implementation" {
-        require_retained_review_checkpoint(&run, &manifest).map_err(|error| {
-            format!(
-                "cannot resume implementation without a valid retained review checkpoint: {error}"
-            )
-        })?;
-    }
-    if let Some(action) = goal_action {
-        // Preflight never admits/reopens a subtree and never mutates the goal.
-        // Activation itself happens only in the published, bound runtime below.
-        crate::subteam::require_goal_open(&run, &manifest)?;
-        let preflight = goal::settled_metadata(
-            &mut options,
-            &run,
-            &mut manifest,
-            action,
-            goal::ColdOperation::Inspect,
-        )?;
-        if preflight["status"] == "rejected" {
-            return Ok(Some(preflight));
-        }
-    }
-    if manifest["transport"] == "app-server" {
-        // Retain the last admitted context until execution-capable resume succeeds.
-        // A refused replacement must not become the next taskless resume's defaults.
-        manifest["goal_resume_context"] = json!({
-            "task":manifest["task"], "model":manifest["model"], "effort":manifest["effort"],
-            "profile_sources":manifest["profile_sources"], "service_tier":manifest["service_tier"],
-            "completion_gate":manifest["completion_gate"], "allow_subteam":manifest["allow_subteam"],
-            "execution_permissions":manifest["execution_permissions"], "sandbox":manifest["sandbox"]
-        });
-        // Active goals may execute inside thread/resume. Replacement work must never
-        // race that admission. The runtime checks this before execution-capable RPCs.
-        manifest["goal_resume_safe"] = json!(
-            !replacement
-                && options.model == manifest["model"]
-                && options.effort == manifest["effort"]
-                && options.completion_gate == manifest["completion_gate"]
-                && options.execution.sandbox == manifest["execution_permissions"]["sandbox_policy"]
-                && options.service_tier.name() == manifest["service_tier"]
-                && options.allow_subteam == (manifest["allow_subteam"] == true)
-                && manifest["worker_policy_version"] == crate::WORKER_POLICY_VERSION
-                && (!options.inject_review || manifest["inject_review"] == true)
-                && (!options.inject_implement || manifest["inject_implement"] == true)
-                && (!options.inject_fig || manifest["inject_fig"] == true)
-                && (!options.inject_write || manifest["inject_write"] == true)
-        );
-    }
-    manifest["allow_subteam"] = json!(options.allow_subteam);
-    manifest["schema_version"] = json!(4);
-    let next = manifest["revision"]
-        .as_u64()
-        .filter(|n| *n < 999999)
-        .ok_or("invalid or exhausted revision number")?
-        + 1;
-    manifest["revision"] = json!(next);
-    let outcome = if let Some(action) = goal_action {
-        goal::continue_goal(
-            &mut options,
-            &run,
-            &mut manifest,
-            &_owner,
-            action,
-            publish_goal,
-        )
-        .map(Some)
-    } else {
-        admitted_revision(&mut options, &run, &mut manifest, &_owner).map(|_| None)
-    };
-    drop(_owner);
-    crate::retention::trigger(run.parent().ok_or("missing store")?);
-    outcome
+    receipt["run_id"] = json!(run.file_name().unwrap().to_string_lossy());
+    println!("{receipt}");
+    Ok(())
 }
 
-fn admitted_revision(
-    options: &mut Options,
-    run: &Path,
-    manifest: &mut Value,
-    owner: &Owner,
-) -> Result<(), String> {
-    let content = admitted_revision_result(options, run, manifest, owner)?;
-    let mut stdout = std::io::stdout().lock();
-    let output = if options.output == "answer" {
-        write!(stdout, "{content}")
-    } else {
-        writeln!(
-            stdout,
-            "{}",
-            json!({"status":manifest["status"],"run_id":manifest["run_id"],
-            "run_root":run,"handoff_path":manifest["result"]})
-        )
-    };
-    output.and_then(|()| stdout.flush()).map_err(|error| {
-        format!(
-            "write final output: {error}; logs: {}",
-            manifest["logs"].as_str().unwrap_or("unknown")
-        )
-    })
+// Delivery happens under the run owner, even when stdout blocks or fails.
+pub(super) type Deliver = fn(SettledRevision<'_>) -> Result<(), String>;
+
+#[derive(Debug)]
+pub(crate) struct SettledRevision<'a> {
+    pub(crate) content: String,
+    pub(crate) output: &'a str,
+    pub(crate) status: &'a Value,
+    pub(crate) run_id: &'a Value,
+    pub(crate) handoff_path: &'a Value,
+    pub(crate) logs: &'a str,
+    pub(crate) run: &'a Path,
 }
 
-fn admitted_revision_result(
-    options: &mut Options,
-    run: &Path,
-    manifest: &mut Value,
+fn admitted_revision<'a>(
+    options: &'a mut Options,
+    run: &'a Path,
+    manifest: &'a mut Value,
     owner: &Owner,
-) -> Result<String, String> {
+) -> Result<SettledRevision<'a>, String> {
     crate::harness::Harness::for_model(&options.model)
         .validate_service_tier(options.service_tier)?;
     let resume = manifest["revision"] != 1;
     let mut admission = crate::subteam::admit(run, manifest, resume, owner)?;
-    revision(
+    let content = revision(
         options,
         run,
         manifest,
@@ -670,6 +445,15 @@ fn admitted_revision_result(
     .map_err(|error| match admission.undo_unpublished() {
         Ok(()) => error,
         Err(cleanup) => format!("{error}; admission retained: {cleanup}"),
+    })?;
+    Ok(SettledRevision {
+        content,
+        output: &options.output,
+        status: &manifest["status"],
+        run_id: &manifest["run_id"],
+        handoff_path: &manifest["result"],
+        logs: manifest["logs"].as_str().unwrap_or("unknown"),
+        run,
     })
 }
 
@@ -769,14 +553,11 @@ fn revision(
         manifest.as_object_mut().unwrap().remove(key);
     }
     manifest["native_goal_only"] = json!(continuation.native_only());
-    for (key,value) in json!({"status":"running","model":options.model,"effort":options.effort,
-        "profile_sources":options.profile_sources,"service_tier":options.service_tier.name(),"tier_publication":null,"cwd":options.cwd,"task":options.task,
-        "contract":options.contract.description(),"navigation":options.navigation,"completion_gate":options.completion_gate,"ctx_store":options.ctx_store,"dec_store":options.dec_store,"dec_workspace":options.dec_workspace,"output":options.output,
-        "sandbox":options.execution.mode,"execution_permissions":{"source":"verified-caller-turn-context","caller_thread_id":options.execution.caller_thread_id,"sandbox_policy":options.execution.sandbox,"approval_policy":"never"},"timeout_seconds":null,"attempts":[],"repairs":0,"revision_usage":{},"logs":dir}).as_object().unwrap() {
+    context::publish(options, manifest);
+    for (key,value) in json!({"status":"running","tier_publication":null,"cwd":options.cwd,
+        "contract":options.contract.description(),"navigation":options.navigation,"ctx_store":options.ctx_store,"dec_store":options.dec_store,"dec_workspace":options.dec_workspace,"output":options.output,
+        "timeout_seconds":null,"attempts":[],"repairs":0,"revision_usage":{},"logs":dir}).as_object().unwrap() {
         manifest[key] = value.clone();
-    }
-    if crate::remote::delegated_context().is_some() {
-        manifest["execution_permissions"]["source"] = json!("launcher-signed-delegation-v2");
     }
     crate::retention::activity(manifest)?;
     manifest["revision_started_at_ms"] = manifest["last_execution_activity_ms"].clone();
@@ -858,14 +639,7 @@ fn revision(
     } else {
         "format and supplied constraints only; not factual accuracy"
     });
-    let summary = json!({"revision":number,"status":manifest["status"],"artifact":manifest["artifact"],
-        "usage":manifest["revision_usage"],"manifest":format!("revisions/{number:06}/manifest.json")});
-    manifest["revisions"]
-        .as_array_mut()
-        .ok_or("invalid revisions")?
-        .push(summary);
-    save_json(&snapshot.join("manifest.json"), manifest)?;
-    save_json(&run.join("manifest.json"), manifest)?;
+    settlement::finish(run, &snapshot, number, manifest)?;
     if manifest["repairs"].as_u64().unwrap_or(0) > 0 {
         crate::notice(format_args!(
             "pira_team warning: format repair attempted; inspect pira_team read {} manifest.json for attempts and usage",

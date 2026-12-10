@@ -1,10 +1,9 @@
 //! Shared worker process supervision, authenticated controls and native transports.
 pub(crate) mod claude;
 pub(crate) mod codex;
-mod goal;
 mod process;
 use crate::{Options, create, lifecycle};
-pub(crate) use goal::{recover as recover_goal, retain as retain_goal};
+pub(crate) use codex::goal::{recover as recover_goal, retain as retain_goal};
 pub(crate) use process::{prepare_processes, spawn_recorded};
 pub(crate) use process::{require_startup_stopped, settle_metadata};
 use serde_json::{Value, json};
@@ -38,13 +37,20 @@ struct WriteRequest {
     control_id: Option<u64>,
 }
 
+struct Attempt {
+    controls: File,
+    endpoint: Endpoint,
+    transport: Server,
+    request_schema: Option<jsonschema::Validator>,
+}
+
 fn start_attempt(
     options: &Options,
     run: &Path,
     dir: &Path,
     manifest: &Value,
     handoff: &Path,
-) -> Result<(File, Endpoint, Server), String> {
+) -> Result<Attempt, String> {
     let (sender, events) = mpsc::sync_channel(64);
     // Protocol backpressure must not prevent admission of authenticated controls.
     let (control_sender, control_events) = mpsc::sync_channel(PENDING_CONTROLS + 1);
@@ -104,14 +110,15 @@ fn start_attempt(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("invalidate previous backend identity: {error}")),
     }
-    let server = Server::new(
-        options,
-        run,
+    let harness = crate::harness::Harness::for_model(&options.model);
+    let launch = harness.prepare_launch(options, run, dir, handoff)?;
+    let server = Server::spawn(
         dir,
-        handoff,
         endpoint.attempt_gate.clone(),
         (sender, events),
         control_events,
+        harness,
+        launch.command,
     )?;
     // Server owns cleanup before the fallible binding write; no separate spawn rollback.
     crate::subteam::bind(run, &manifest["revision"], &server.scope, dir)?;
@@ -119,7 +126,12 @@ fn start_attempt(
     let mut identity = lifecycle::read_json(&record)?;
     identity["rpc_ready"] = json!(true);
     lifecycle::save_json(&record, &identity)?;
-    Ok((controls, endpoint, server))
+    Ok(Attempt {
+        controls,
+        endpoint,
+        transport: server,
+        request_schema: launch.request_schema,
+    })
 }
 
 fn acknowledge_guidance(
@@ -155,35 +167,6 @@ fn deliver_event(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-// Startup can receive notifications before an RPC reply. Replay their existing
-// log range instead of retaining an unbounded queue or imposing a burst ceiling.
-fn logged_event(
-    log: &mut BufReader<File>,
-    range: &mut std::ops::Range<u64>,
-) -> Result<Option<Event>, String> {
-    while range.start < range.end {
-        log.seek(SeekFrom::Start(range.start))
-            .map_err(|e| format!("seek app-server events: {e}"))?;
-        let mut line = Vec::new();
-        let size = log
-            .by_ref()
-            .take((range.end - range.start).min(RPC_LIMIT + 1))
-            .read_until(b'\n', &mut line)
-            .map_err(|e| format!("read app-server events: {e}"))?;
-        if size == 0 || size as u64 > RPC_LIMIT || line.last() != Some(&b'\n') {
-            return Err("invalid retained app-server frame".into());
-        }
-        let frame = range.start..range.start + size as u64;
-        range.start = frame.end;
-        let value: Value =
-            serde_json::from_slice(&line).map_err(|_| "invalid retained app-server event")?;
-        if crate::harness::Harness::Codex.relevant_event(&value) {
-            return Ok(Some(Event::Protocol(value, frame)));
-        }
-    }
-    Ok(None)
 }
 
 struct Endpoint {
@@ -734,84 +717,21 @@ struct Server {
     events: mpsc::Receiver<Event>,
     controls: mpsc::Receiver<Event>,
     event_log: BufReader<File>,
-    pending: std::ops::Range<u64>,
-    received_end: u64,
-    next_id: u64,
     requests: File,
-    request_schema: Option<jsonschema::Validator>,
     fault: Arc<std::sync::Mutex<Option<String>>>,
     watchdog: Option<std::thread::JoinHandle<()>>,
     finished: Option<mpsc::Sender<()>>,
     pipe_stop: Arc<AtomicBool>,
-    thread_id: Option<String>,
-    turn_id: Option<String>,
-    start_pending: Option<u64>,
-    text: Option<String>,
-    usage: Option<Value>,
-    dir: PathBuf,
-    metadata_only: bool,
 }
 impl Server {
-    fn new(
-        options: &Options,
-        run: &Path,
-        dir: &Path,
-        handoff: &Path,
-        attempt_gate: crate::subteam::AttemptGate,
-        (sender, events): (mpsc::SyncSender<Event>, mpsc::Receiver<Event>),
-        controls: mpsc::Receiver<Event>,
-    ) -> Result<Self, String> {
-        let harness = crate::harness::Harness::for_model(&options.model);
-        let launch = harness.prepare_launch(options, run, dir, handoff)?;
-        Self::from_launch(
-            run,
-            dir,
-            attempt_gate,
-            (sender, events),
-            controls,
-            harness,
-            launch,
-            false,
-        )
-    }
-
-    fn metadata(
-        options: &Options,
-        run: &Path,
-        dir: &Path,
-        handoff: &Path,
-        node: Option<&Path>,
-        attempt_gate: crate::subteam::AttemptGate,
-        events: (mpsc::SyncSender<Event>, mpsc::Receiver<Event>),
-        controls: mpsc::Receiver<Event>,
-    ) -> Result<Self, String> {
-        let launch = crate::harness::codex::metadata_launch(options, run, dir, handoff, node)?;
-        Self::from_launch(
-            run,
-            dir,
-            attempt_gate,
-            events,
-            controls,
-            crate::harness::Harness::Codex,
-            launch,
-            true,
-        )
-    }
-
-    fn from_launch(
-        _run: &Path,
+    fn spawn(
         dir: &Path,
         attempt_gate: crate::subteam::AttemptGate,
         (sender, events): (mpsc::SyncSender<Event>, mpsc::Receiver<Event>),
         controls: mpsc::Receiver<Event>,
         harness: crate::harness::Harness,
-        launch: crate::harness::Launch,
-        metadata_only: bool,
+        mut cmd: std::process::Command,
     ) -> Result<Self, String> {
-        let crate::harness::Launch {
-            command: mut cmd,
-            request_schema,
-        } = launch;
         cmd.stdout(Stdio::piped())
             .stderr(create(&dir.join("stderr.log"))?);
         let mut log = create(&dir.join("events.jsonl"))?;
@@ -909,8 +829,6 @@ impl Server {
         });
         Ok(Self {
             attempt_gate,
-            dir: dir.to_owned(),
-            metadata_only,
             child,
             scope,
             writer: Some(writer),
@@ -919,222 +837,29 @@ impl Server {
             events,
             controls,
             event_log,
-            pending: 0..0,
-            received_end: 0,
-            next_id: 1,
             requests,
-            request_schema,
             fault,
             watchdog: Some(watchdog),
             finished: Some(finished),
             pipe_stop,
-            thread_id: None,
-            turn_id: None,
-            start_pending: None,
-            text: None,
-            usage: None,
         })
     }
-    fn send(&mut self, value: Value) -> Result<(), String> {
-        if self.metadata_only
-            && value["method"].as_str().is_some_and(|method| {
-                !matches!(
-                    method,
-                    "initialize"
-                        | "initialized"
-                        | "thread/goal/get"
-                        | "thread/goal/set"
-                        | "thread/goal/clear"
-                )
-            })
-        {
-            return Err("credentialless metadata connection refuses execution RPC".into());
-        }
-        let control_id = if value["method"] == "turn/settings/update"
-            || value["method"]
-                .as_str()
-                .is_some_and(|method| method.starts_with("thread/goal/"))
-        {
-            value["id"].as_u64()
-        } else {
-            None
-        };
+    fn enqueue(
+        &mut self,
+        value: Value,
+        control_id: Option<u64>,
+        before_enqueue: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let text = value.to_string();
         if text.len() as u64 > RPC_LIMIT {
             return Err("app-server request exceeds 16 MiB".into());
         }
         let writer = self.writer.as_ref().ok_or("app-server stdin closed")?;
         writeln!(self.requests, "{text}").map_err(|e| e.to_string())?;
-        if matches!(
-            value["method"].as_str(),
-            Some("thread/goal/set" | "thread/goal/clear")
-        ) && crate::CANCELLED.load(Ordering::SeqCst)
-        {
-            return Err("goal mutation not sent: owner cancelled before writer enqueue".into());
-        }
+        before_enqueue()?;
         writer
             .try_send(WriteRequest { text, control_id })
             .map_err(|_| "app-server request queue full or writer closed".into())
-    }
-    fn send_request(&mut self, method: &str, params: Value) -> Result<u64, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let request = json!({"id":id,"method":method,"params":params});
-        let schema = self
-            .request_schema
-            .as_ref()
-            .ok_or("native harness does not support Codex RPC")?;
-        crate::harness::Harness::validate_codex_request(schema, &request)?;
-        if matches!(method, "thread/goal/set" | "thread/goal/clear")
-            && crate::CANCELLED.load(Ordering::SeqCst)
-        {
-            return Err("goal mutation not sent: owner cancelled before enqueue".into());
-        }
-        self.send(request)?;
-        Ok(id)
-    }
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_until(method, params, None)
-    }
-
-    fn request_until(
-        &mut self,
-        method: &str,
-        params: Value,
-        deadline: Option<Instant>,
-    ) -> Result<Value, String> {
-        let mutation = matches!(method, "thread/goal/set" | "thread/goal/clear");
-        if crate::CANCELLED.load(Ordering::SeqCst) {
-            return Err("interrupted during worker startup".into());
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err("goal mutation not sent: metadata request deadline expired".into());
-        }
-        let sent = if self.metadata_only && mutation {
-            (|| {
-                let gate = self.attempt_gate.clone();
-                let _lock = gate.lock()?;
-                lifecycle::goal::metadata_authority()?;
-                self.send_request(method, params)
-            })()
-        } else if method == "turn/start"
-            || method == "thread/resume"
-            || method.starts_with("thread/goal/")
-                && method != "thread/goal/get"
-                && self.start_pending.is_some()
-        {
-            // Admission is enqueueing the start request, not waiting for its ACK.
-            // Never hold tree.lock across backend I/O or control-thread joins.
-            self.attempt_gate
-                .clone()
-                .with_open(|| self.send_request(method, params))
-        } else {
-            self.send_request(method, params)
-        };
-        let id = sent.map_err(|error| {
-            if mutation {
-                format!("goal mutation not sent: {error}")
-            } else {
-                error
-            }
-        })?;
-        if method == "turn/start" {
-            self.start_pending = Some(self.received_end);
-        }
-        loop {
-            // Once a mutation is sent, cancellation does not erase its native ACK.
-            if !mutation && crate::CANCELLED.load(Ordering::SeqCst) {
-                return Err("interrupted during worker startup".into());
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err("native RPC acknowledgement deadline exceeded; delivery outcome unknown; do not blindly retry".into());
-            }
-            match self.events.recv_timeout(Duration::from_millis(100)) {
-                Ok(Event::Protocol(value, frame)) => {
-                    self.received_end = frame.end;
-                    if value.get("method").is_some() && value.get("id").is_some() {
-                        self.send(json!({"id":value["id"],"error":{"code":-32601,"message":"unexpected request refused by coding-worker launcher"}}))?;
-                        return Err("unexpected app-server request refused".into());
-                    }
-                    if value["id"].as_u64() == Some(id) {
-                        if let Some(error) = value.get("error") {
-                            return Err(format!("Codex {method}: {error}"));
-                        }
-                        return value
-                            .get("result")
-                            .cloned()
-                            .ok_or("missing RPC result".into());
-                    }
-                    if self.pending.is_empty() {
-                        self.pending.start = frame.start;
-                    }
-                    self.pending.end = frame.end;
-                }
-                Ok(Event::Closed(error) | Event::ControlWriteFailed(_, error)) => {
-                    return Err(error);
-                }
-                Ok(Event::Control(_, reply)) => {
-                    let _ = reply
-                        .send(json!({"status":"rejected","error":"worker has no active turn"}));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(error) = self.fault.lock().unwrap().clone() {
-                        return Err(error);
-                    }
-                }
-                Err(_) => return Err("app-server disconnected".into()),
-            }
-        }
-    }
-    fn observe(&mut self, value: &Value) {
-        let Some(thread_id) = self.thread_id.as_deref() else {
-            return;
-        };
-        let p = &value["params"];
-        if value.get("id").is_some()
-            || p["threadId"].as_str() != Some(thread_id)
-            || self
-                .turn_id
-                .as_deref()
-                .is_some_and(|id| p["turnId"].as_str().is_some_and(|reported| reported != id))
-        {
-            return;
-        }
-        match value["method"].as_str() {
-            Some("item/completed")
-                // Thread-scoped usage is valid, but a handoff must name a turn.
-                if p["turnId"].as_str().is_some_and(|id| !id.is_empty())
-                    && p["item"]["type"] == "agentMessage"
-                    && (p["item"]["phase"].is_null() || p["item"]["phase"] == "final_answer") =>
-            {
-                self.text = p["item"]["text"].as_str().map(str::to_owned);
-            }
-            Some("thread/tokenUsage/updated") => {
-                self.usage = Some(normalize_usage(&p["tokenUsage"]["total"]));
-            }
-            _ => {}
-        }
-    }
-
-    fn retain_pending_evidence(&mut self) -> Result<(), String> {
-        let Some(offset) = self.start_pending else {
-            return Ok(());
-        };
-        // Before the start ACK, only evidence received after our own turn/start
-        // request is attributable. After the ACK, enforce its exact turn ID too.
-        // Shutdown has joined the writer of this file, including any event that
-        // was logged while waiting for queue space. Never lose that failure evidence.
-        let end = self
-            .event_log
-            .get_ref()
-            .metadata()
-            .map_err(|e| e.to_string())?
-            .len();
-        let mut range = offset..end;
-        while let Some(Event::Protocol(value, _)) = logged_event(&mut self.event_log, &mut range)? {
-            self.observe(&value);
-        }
-        Ok(())
     }
 }
 impl Server {
@@ -1295,23 +1020,6 @@ fn request_writer(
         }
     });
     (sender, thread)
-}
-
-fn normalize_usage(value: &Value) -> Value {
-    let mut out = json!({});
-    if let Some(fields) = value.as_object() {
-        for (key, value) in fields {
-            let mut snake = String::new();
-            for c in key.chars() {
-                if c.is_ascii_uppercase() {
-                    snake.push('_');
-                }
-                snake.push(c.to_ascii_lowercase());
-            }
-            out[snake] = value.clone();
-        }
-    }
-    out
 }
 
 #[cfg(test)]

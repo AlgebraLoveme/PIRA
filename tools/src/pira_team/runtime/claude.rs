@@ -2,6 +2,12 @@
 use super::*;
 use crate::harness::claude;
 
+impl Server {
+    fn send_claude(&mut self, frame: Value) -> Result<(), String> {
+        self.enqueue(frame, None, || Ok(()))
+    }
+}
+
 pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
     let TurnRequest {
         options,
@@ -25,7 +31,12 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
         .to_owned();
     let turn = claude::uuid()?;
     lifecycle::save_json(&run.join("manifest.json"), manifest)?;
-    let (mut controls, endpoint, mut server) = start_attempt(options, run, dir, manifest, handoff)?;
+    let Attempt {
+        mut controls,
+        endpoint,
+        transport: mut server,
+        ..
+    } = start_attempt(options, run, dir, manifest, handoff)?;
     let baseline = manifest["usage"].clone();
     let repair = manifest["repairs"].as_u64().unwrap_or(0) > 0;
     let mut stopping: Option<Instant> = None;
@@ -39,12 +50,12 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
     let mut text = None;
     let mut usage = None;
     let outcome = (|| -> Result<(String, Option<String>), String> {
-        server.send(claude::request("initialize", "initialize"))?;
+        server.send_claude(claude::request("initialize", "initialize"))?;
         let startup_deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if crate::CANCELLED.load(Ordering::SeqCst) && stopping.is_none() {
                 stopping = Some(Instant::now() + Duration::from_secs(5));
-                let _ = server.send(claude::request("cancel", "interrupt"));
+                let _ = server.send_claude(claude::request("cancel", "interrupt"));
             }
             if stopping.is_some_and(|deadline| Instant::now() >= deadline) {
                 server.scope.terminate();
@@ -91,7 +102,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     }
                     if operation == "interrupt" {
                         let id = claude::uuid()?;
-                        server.send(claude::request(&id, "interrupt"))?;
+                        server.send_claude(claude::request(&id, "interrupt"))?;
                         stopping = Some(Instant::now() + Duration::from_secs(5));
                         pending_interrupt = Some((id, reply));
                     } else if operation == "steer" && request["completion_gate"].is_null() {
@@ -107,7 +118,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             let id = claude::uuid()?;
                             let message = format!("{task}\n\nReplacement completion gate: {gate}");
                             server.attempt_gate.clone().with_open(|| {
-                                server.send(claude::user_message(&id, &session, &message))
+                                server.send_claude(claude::user_message(&id, &session, &message))
                             })?;
                             pending_steer = Some((id, task.into(), gate.into(), reply));
                             completed_result = false;
@@ -121,7 +132,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 }
                 Event::Protocol(value, _) => {
                     if value["type"] == "control_request" {
-                        server.send(json!({"type":"control_response","response":{"subtype":"error","request_id":value["request_id"],"error":"unexpected request refused by Team"}}))?;
+                        server.send_claude(json!({"type":"control_response","response":{"subtype":"error","request_id":value["request_id"],"error":"unexpected request refused by Team"}}))?;
                         return Err("unexpected Claude approval/tool request refused".into());
                     }
                     if value["type"] == "control_response" {
@@ -132,7 +143,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             }
                             initialized = true;
                             server.attempt_gate.clone().with_open(|| {
-                                server.send(claude::user_message(&turn, &session, task))
+                                server.send_claude(claude::user_message(&turn, &session, task))
                             })?;
                         } else if pending_interrupt
                             .as_ref()
