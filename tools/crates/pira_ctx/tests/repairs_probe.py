@@ -231,8 +231,9 @@ def controls():
     assert result.returncode == 0
     state_path = next((store / "watch/state").glob("*.json"))
     state = json.loads(state_path.read_text())
-    # A completed capture-only watch is enough to queue controls;
-    # no process launch or forged config is needed for the concurrent update trigger.
+    # Submit both updates to a resumable capture watch without a running owner.
+    state["monitor"] = "paused"
+    state_path.write_text(json.dumps(state))
     wid = state["id"]
     control_path = store / "watch/control" / (wid + ".json")
     updates = []

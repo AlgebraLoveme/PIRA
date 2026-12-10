@@ -51,6 +51,44 @@ with tempfile.TemporaryDirectory() as directory:
         return subprocess.run([sys.argv[1], mode, "--store-dir", str(root / "store"), str(record), *args],
                               cwd=root, capture_output=True, timeout=10)
 
+    # Independent raw v1/v2 envelopes: a complete timeline partitions each stream.
+    out, err = b"a\nb", b"E\n"
+    rows = [dict(line=1, stream="stdout", offset=0, length=2),
+            dict(line=2, stream="stderr", offset=0, length=2),
+            dict(line=3, stream="stdout", offset=2, length=1)]
+    for version in (1, 2):
+        def raw_record(timeline, **extra):
+            fields = dict(compat_version=version, stdout_bytes=3, stderr_bytes=2,
+                          total_bytes=5, total_lines=3, stdout_lines=2, stderr_lines=1,
+                          line_timeline=timeline)
+            fields.update(extra)
+            if version == 2:
+                fields.update(stdout_sha256=digest(out).hex(), stderr_sha256=digest(err).hex())
+            md = json.dumps(fields).encode()
+            if version == 1:
+                return (b"PIRACTX1" + struct.pack("<Q", len(md)) + md + struct.pack("<Q", 3)
+                        + out + struct.pack("<Q", 2) + err)
+            return (b"PIRACTX2" + struct.pack("<II3Q", 2, 0, len(md), 3, 2)
+                    + digest(md) + digest(out) + digest(err) + md + out + err)
+
+        record.write_bytes(raw_record(rows))
+        result = read("range", "1:3")
+        require((result.returncode, result.stdout, result.stderr) == (0, b"a\nE\nb", b""), result)
+        record.write_bytes(raw_record(rows[:2], timeline_truncated=True))
+        result = read("raw", "--stdout")
+        require((result.returncode, result.stdout, result.stderr) == (0, out, b""), result)
+        for label, changes, extra in [
+                ("gap", {0: {"length": 1}}, {}),
+                ("overlap", {2: {"offset": 1}}, {}),
+                ("uncovered suffix", {1: {"length": 1}}, {}),
+                ("zero length", {2: {"length": 0}}, {}),
+                ("row number", {2: {"line": 4}}, {}),
+                ("per-stream counts", {}, {"stdout_lines": 1, "stderr_lines": 2})]:
+            record.write_bytes(raw_record([r | changes.get(i, {}) for i, r in enumerate(rows)], **extra))
+            result = read("stats")
+            require(result.returncode == 125 and b"complete timeline" in result.stderr,
+                    (version, label, result))
+
     for version, flags in [(3, 0), (3, 1), (4, 1)]:
         record.write_bytes(envelope(version, flags))
         subprocess_result = read("verify")

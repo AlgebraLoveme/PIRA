@@ -211,6 +211,11 @@ fn own(config: &Config, store: &Path, id: &str) -> Result<i32, String> {
     if watch.source_kind == SourceKind::Probe || watch.analyzer.is_some() {
         crate::native_path::resolve(watch.source_cwd_native.as_ref(), &watch.source_cwd)?;
     }
+    // An in-flight attempt belongs to the previous owner, not this one.
+    if watch.attempt != AttemptStatus::Idle {
+        watch.attempt = AttemptStatus::Idle;
+        persist(&path, &mut watch)?;
+    }
     if watch.monitor == MonitorStatus::Stopped {
         state::update_control(store, id, |control| {
             control.stop_requested = false;
@@ -351,6 +356,7 @@ fn finish_attempt_error(
     stage: FailureStage,
     error: AttemptError,
 ) -> Result<i32, String> {
+    watch.attempt = AttemptStatus::Idle;
     match error {
         AttemptError::Stopped(detail) => {
             watch.monitor = MonitorStatus::Stopped;
@@ -425,6 +431,8 @@ fn incorporate_sample(
     let mut attention = None;
     if run_analyzer && let Some(spec) = watch.analyzer.as_ref() {
         watch.attempt = AttemptStatus::Analyzing;
+        watch.updated_ms = now;
+        state::write(&state::state_path(store, &watch.id), watch)?;
         let input = analyzer::AnalyzerInput {
             source: if watch.source_kind == SourceKind::Capture {
                 "capture"
@@ -704,6 +712,14 @@ fn update_controls(
     analyzer_update: bool,
     configuration_update: bool,
 ) -> Result<i32, String> {
+    let state: WatchState = state::read(&state::state_path(store, id), "watch state")?;
+    validate(&state, id)?;
+    if terminal(&state) {
+        return Err(format!(
+            "watch {id} is already {:?}; update not queued",
+            state.monitor
+        ));
+    }
     let code = if let Some(path) = config.watch_analyzer_file.as_ref() {
         Some(analyzer::load_code(path)?)
     } else {
@@ -713,7 +729,6 @@ fn update_controls(
         .as_deref()
         .map(|value| analyzer::store_code(store, value))
         .transpose()?;
-    let state: WatchState = state::read(&state::state_path(store, id), "watch state")?;
     let mut analyzer_revision = None;
     let mut configuration_revision = None;
     state::update_control(store, id, |control| {

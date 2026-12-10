@@ -105,7 +105,12 @@ fn resolve_code(store: &Path, spec: &AnalyzerSpec) -> Result<String, String> {
     if spec.code_hash.len() != 64 || !spec.code_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("invalid stored analyzer hash".into());
     }
-    load_code(&directory(store).join(format!("{}.py", spec.code_hash)))
+    let code = load_code(&directory(store).join(format!("{}.py", spec.code_hash)))?;
+    let digest = crate::util::hex(&Sha256::digest(code.as_bytes()));
+    if !digest.eq_ignore_ascii_case(&spec.code_hash) {
+        return Err("stored watch analyzer digest mismatch".into());
+    }
+    Ok(code)
 }
 
 pub fn run(
@@ -233,6 +238,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.progress, "step=2");
+    }
+
+    #[test]
+    fn content_addressed_analyzer_checks_the_loaded_bytes() {
+        let store =
+            std::env::temp_dir().join(format!("ctx-analyzer-digest-{}", std::process::id()));
+        fs::create_dir(&store).unwrap();
+        let retained = spec(&store, "# intended", 1).unwrap();
+        assert_eq!(resolve_code(&store, &retained).unwrap(), "# intended");
+        fs::write(
+            directory(&store).join(format!("{}.py", retained.code_hash)),
+            "# changed",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_code(&store, &retained).unwrap_err(),
+            "stored watch analyzer digest mismatch"
+        );
+        fs::remove_dir_all(store).unwrap();
     }
 
     #[test]

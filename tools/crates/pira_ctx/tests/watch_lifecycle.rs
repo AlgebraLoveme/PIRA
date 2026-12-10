@@ -86,6 +86,159 @@ fn completed_probe_reports_final_exit_instead_of_an_idle_attempt() {
     assert!(!report.contains("Detail: probe exit 0"));
 }
 
+#[test]
+fn terminal_control_updates_are_rejected_before_side_effects() {
+    let sandbox = Sandbox::new("watch-terminal-update");
+    let store = sandbox.path();
+    let owner = run(store, &["watch", "--deadline", "2s", "--", "true"]);
+    assert!(owner.status.success());
+    let path = fs::read_dir(store.join("watch/state"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = path.file_stem().unwrap().to_str().unwrap();
+    let control = store.join("watch/control").join(format!("{id}.json"));
+    let original_control = fs::read(&control).unwrap();
+    for monitor in ["complete", "deadline", "failed"] {
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["monitor"] = monitor.into();
+        let original_state = serde_json::to_vec(&state).unwrap();
+        fs::write(&path, &original_state).unwrap();
+        for update in [
+            vec!["--set-analyzer-code", "# benign"],
+            vec!["--set-analyzer-file", "absent"],
+            vec!["--clear-analyzer"],
+            vec!["--sample-every", "5s"],
+        ] {
+            let mut args = vec!["watch", id];
+            args.extend(update);
+            let output = run(store, &args);
+            assert_eq!(output.status.code(), Some(125));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("update not queued"),
+                "{output:?}"
+            );
+        }
+        assert_eq!(fs::read(&control).unwrap(), original_control);
+        assert_eq!(fs::read(&path).unwrap(), original_state);
+        assert!(!store.join("watch/analyzers").exists());
+        assert!(!control.with_extension("control-lock").exists());
+    }
+}
+
+#[test]
+fn analyzer_observes_current_sample_and_queued_update_loses_to_terminal_failure() {
+    let sandbox = Sandbox::new("watch-analyzer-phase");
+    let store = sandbox.path();
+    // Calling latest from within the callback makes the phase observation deterministic.
+    let callback = format!(
+        r#"
+import json, pathlib, subprocess
+store = pathlib.Path({})
+state, = (store / 'watch/state').glob('*.json')
+watch = [{}, 'watch', '--store-dir', str(store), state.stem]
+latest = subprocess.check_output(watch + ['--latest'], text=True)
+queued = subprocess.check_output(watch + ['--clear-analyzer'], text=True)
+(store / 'observed').write_text(latest + queued)
+raise SystemExit(3)
+"#,
+        serde_json::to_string(store).unwrap(),
+        serde_json::to_string(binary()).unwrap()
+    );
+    let output = run(
+        store,
+        &[
+            "watch",
+            "--deadline",
+            "10s",
+            "--analyzer-code",
+            &callback,
+            "--",
+            "sh",
+            "-c",
+            "echo first; exit 75",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(22));
+    let observed = fs::read_to_string(store.join("observed")).unwrap();
+    for expected in [
+        "Job: Pending | Attempt: Analyzing",
+        "Samples: 1",
+        "Latest visible stdout:\nfirst",
+        "update queued:",
+    ] {
+        assert!(observed.contains(expected), "{observed}");
+    }
+    let path = fs::read_dir(store.join("watch/state"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&path).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(state["monitor"], "failed");
+    assert_eq!(state["attempt"], "idle");
+    assert_eq!(state["analyzer"]["revision"], 1);
+    assert_eq!(
+        run(store, &["watch", state["id"].as_str().unwrap()])
+            .status
+            .code(),
+        Some(22)
+    );
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn expired_takeover_clears_the_previous_analyzing_attempt() {
+    let sandbox = Sandbox::new("watch-expired-takeover");
+    let store = sandbox.path();
+    let callback = format!(
+        r#"
+from pathlib import Path
+store = Path({})
+state, = (store / 'watch/state').glob('*.json')
+(store / 'snapshot').write_bytes(state.read_bytes())
+with (store / 'calls').open('a') as calls:
+    calls.write('x')
+print('{{"attention":true}}')
+"#,
+        serde_json::to_string(store).unwrap()
+    );
+    let owner = run(
+        store,
+        &[
+            "watch",
+            "--deadline",
+            "10s",
+            "--analyzer-code",
+            &callback,
+            "--",
+            "sh",
+            "-c",
+            "exit 75",
+        ],
+    );
+    assert_eq!(owner.status.code(), Some(10));
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.join("snapshot")).unwrap()).unwrap();
+    assert_eq!(snapshot["monitor"], "active");
+    assert_eq!(snapshot["attempt"], "analyzing");
+    snapshot["deadline_ms"] = 0.into();
+    let id = snapshot["id"].as_str().unwrap();
+    let path = store.join("watch/state").join(format!("{id}.json"));
+    fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+    assert_eq!(run(store, &["watch", id]).status.code(), Some(21));
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(state["monitor"], "deadline");
+    assert_eq!(state["attempt"], "idle");
+    assert_eq!(fs::read(store.join("calls")).unwrap(), b"x");
+}
+
 fn status_probe(case: &str) {
     let output = Command::new("python3")
         .arg(concat!(

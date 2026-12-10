@@ -1220,6 +1220,16 @@ for out, err, size, expected in [(regular, regular, 0, b''), (regular, regular, 
         assert b'not a regular file' in result.stderr, result
     else:
         assert result.returncode == 0 and result.stdout == expected, result
+        if size:
+            indexed = subprocess.run([binary, 'range', '--store-dir', str(root / 'store'),
+                str(manifest), '1:1'], env=env, capture_output=True, timeout=3)
+            assert indexed.returncode == 125 and b'index was truncated' in indexed.stderr, indexed
+            data = json.loads(manifest.read_text())
+            data['metadata']['timeline_truncated'] = False
+            manifest.write_text(json.dumps(data))
+            explicit = subprocess.run([binary, 'stats', '--store-dir', str(root / 'store'),
+                str(manifest)], env=env, capture_output=True, timeout=3)
+            assert explicit.returncode == 125 and b'complete timeline' in explicit.stderr, explicit
 "#,
             binary(),
             sandbox.path().to_str().unwrap(),

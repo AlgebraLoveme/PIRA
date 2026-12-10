@@ -99,11 +99,8 @@ impl StoredResult {
         if let Some(live) = &self.live {
             return StreamReaders::from_live_paths(
                 &live.stdout_path,
-                0,
-                self.metadata.stdout_bytes,
                 &live.stderr_path,
-                0,
-                self.metadata.stderr_bytes,
+                Some((self.metadata.stdout_bytes, self.metadata.stderr_bytes)),
             );
         }
         if let (Some(stdout), Some(stderr)) = (&self.stdout_blocks, &self.stderr_blocks) {
@@ -127,44 +124,23 @@ impl StoredResult {
         )
     }
 
-    pub(crate) fn current_stream_lengths(&self) -> Result<(u64, u64), String> {
-        if let Some(live) = &self.live {
-            return Ok((
-                fs::metadata(&live.stdout_path)
-                    .map_err(|error| format!("read live stdout metadata: {error}"))?
-                    .len(),
-                fs::metadata(&live.stderr_path)
-                    .map_err(|error| format!("read live stderr metadata: {error}"))?
-                    .len(),
-            ));
-        }
-        Ok((self.metadata.stdout_bytes, self.metadata.stderr_bytes))
-    }
-
     pub(crate) fn read_stream_growth(
         &self,
         stdout_from: u64,
         stderr_from: u64,
         maximum_each: u64,
     ) -> Result<StreamGrowth, String> {
-        let (stdout_total, stderr_total) = self.current_stream_lengths()?;
+        let mut readers = if let Some(live) = &self.live {
+            StreamReaders::from_live_paths(&live.stdout_path, &live.stderr_path, None)?
+        } else {
+            self.reader()?
+        };
+        let (stdout_total, stderr_total) = readers.lengths();
         if stdout_total < stdout_from || stderr_total < stderr_from {
             return Err("capture streams became shorter than the watch cursor".into());
         }
         let stdout_start = stdout_from.max(stdout_total.saturating_sub(maximum_each));
         let stderr_start = stderr_from.max(stderr_total.saturating_sub(maximum_each));
-        let mut readers = if let Some(live) = &self.live {
-            StreamReaders::from_paths(
-                &live.stdout_path,
-                0,
-                stdout_total,
-                &live.stderr_path,
-                0,
-                stderr_total,
-            )?
-        } else {
-            self.reader()?
-        };
         let stdout = readers.read_section_range(
             StreamKind::Stdout,
             stdout_start,
@@ -406,6 +382,7 @@ pub struct LiveCheckpoint<'a> {
     pub total_lines: usize,
     pub timeline: &'a [crate::model::LineMeta],
     pub timeline_truncated: bool,
+    pub drain_truncated: bool,
 }
 
 pub fn write_live_checkpoint(
@@ -440,8 +417,8 @@ pub fn write_live_checkpoint(
     let metadata = Metadata {
         redirected_stream: snapshot.redirected_stream,
         compat_version: Metadata::compatibility_version(
-            Some(&snapshot.cwd_native),
-            false,
+            Some(snapshot.cwd_native),
+            snapshot.drain_truncated,
             snapshot.redirected_stream,
         ),
         tool_version: format!("pira_ctx-{}", env!("CARGO_PKG_VERSION")),
@@ -463,7 +440,7 @@ pub fn write_live_checkpoint(
             .observed_stdout_bytes
             .saturating_add(snapshot.observed_stderr_bytes),
         retention_truncated,
-        drain_truncated: false,
+        drain_truncated: snapshot.drain_truncated,
         cancelled: false,
         stdout_lines: snapshot.stdout_lines,
         stderr_lines: snapshot.stderr_lines,
@@ -484,7 +461,9 @@ pub fn write_live_checkpoint(
         scope_hash,
         stdout_sha256: String::new(),
         stderr_sha256: String::new(),
-        timeline_truncated: snapshot.timeline_truncated || retention_truncated,
+        timeline_truncated: snapshot.timeline_truncated
+            || retention_truncated
+            || snapshot.drain_truncated,
     };
     let stdout_native = crate::native_path::NativePath::from_path(snapshot.stdout_path);
     let stderr_native = crate::native_path::NativePath::from_path(snapshot.stderr_path);
@@ -1050,7 +1029,7 @@ pub(crate) fn open_live_spool(path: &Path) -> Result<File, String> {
 
 fn read_live_result(path: &Path) -> Result<StoredResult, String> {
     let bytes = crate::util::read_file_limited(path, MAX_METADATA_BYTES, "live checkpoint")?;
-    let manifest: LiveManifest = serde_json::from_slice(&bytes)
+    let mut manifest: LiveManifest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid live checkpoint: {error}"))?;
     let (stdout_path, stderr_path) = manifest.stream_paths()?;
     #[cfg(not(unix))]
@@ -1085,6 +1064,31 @@ fn read_live_result(path: &Path) -> Result<StoredResult, String> {
         || manifest.metadata.stderr_bytes > stderr_length
     {
         return Err("live checkpoint exceeds committed stream length".into());
+    }
+    // Minimal legacy checkpoints can describe retained spools without an index.
+    // Serde defaults alone cannot distinguish that from an explicit empty index.
+    if manifest.schema == 1
+        && manifest.metadata.total_bytes != 0
+        && manifest.metadata.total_lines == 0
+        && manifest.metadata.stdout_lines == 0
+        && manifest.metadata.stderr_lines == 0
+        && manifest.metadata.line_timeline.is_empty()
+        && !manifest.metadata.timeline_truncated
+    {
+        #[derive(serde::Deserialize)]
+        struct IndexFields {
+            line_timeline: Option<serde::de::IgnoredAny>,
+            timeline_truncated: Option<bool>,
+        }
+        #[derive(serde::Deserialize)]
+        struct LegacyCheckpoint {
+            metadata: IndexFields,
+        }
+        let fields = serde_json::from_slice::<LegacyCheckpoint>(&bytes)
+            .map_err(|error| format!("invalid live checkpoint: {error}"))?
+            .metadata;
+        manifest.metadata.timeline_truncated =
+            fields.line_timeline.is_none() && fields.timeline_truncated.is_none();
     }
     validate_metadata(
         &manifest.metadata,
@@ -1268,25 +1272,34 @@ fn validate_metadata(metadata: &Metadata, stdout: u64, stderr: u64) -> Result<()
         return Err("corrupt result: invalid timeline line count".to_string());
     }
     let mut previous_line = 0;
+    let mut ends = [0; 2];
+    let mut counts = [0; 2];
     for line in &metadata.line_timeline {
         if line.line <= previous_line {
             return Err("corrupt result: non-increasing timeline".to_string());
         }
-        previous_line = line.line;
-        let section = match line.stream {
-            StreamKind::Stdout => stdout,
-            StreamKind::Stderr => stderr,
+        let (i, section) = match line.stream {
+            StreamKind::Stdout => (0, stdout),
+            StreamKind::Stderr => (1, stderr),
         };
-        if line
+        let end = line
             .offset
             .checked_add(line.length)
-            .is_none_or(|end| end > section)
-        {
-            return Err(format!(
-                "corrupt result: invalid timeline offset at L{}",
-                line.line
-            ));
+            .filter(|&end| end <= section)
+            .ok_or_else(|| format!("corrupt result: invalid timeline offset at L{}", line.line))?;
+        if !metadata.timeline_truncated {
+            if line.line != previous_line + 1 || line.length == 0 || line.offset != ends[i] {
+                return Err("corrupt result: discontinuous complete timeline".into());
+            }
+            ends[i] = end;
+            counts[i] += 1;
         }
+        previous_line = line.line;
+    }
+    if !metadata.timeline_truncated
+        && (ends != [stdout, stderr] || counts != [metadata.stdout_lines, metadata.stderr_lines])
+    {
+        return Err("corrupt result: complete timeline disagrees with stream totals".into());
     }
     Ok(())
 }
@@ -2302,6 +2315,7 @@ mod tests {
             total_lines: 0,
             timeline: &[],
             timeline_truncated: false,
+            drain_truncated: false,
         };
         for redirected in [None, Some(StreamKind::Stderr)] {
             snapshot.redirected_stream = redirected;
@@ -2958,6 +2972,22 @@ mod tests {
         let live_path = live_manifest_path(&dir, capture.checkpoint.live_id().unwrap());
         let live = read_result_path(&live_path).unwrap();
         let failed_live = read_result_path(&live_path).unwrap();
+        let growth = live.read_stream_growth(1, 4, 2).unwrap();
+        assert_eq!(
+            (growth.stdout.as_slice(), growth.stderr.as_slice()),
+            (&b"lo"[..], &b"r"[..])
+        );
+        assert_eq!((growth.stdout_total, growth.stderr_total), (5, 5));
+        assert!(growth.truncated);
+        // Sampling independently checks the current handles even for a cached manifest.
+        use std::os::unix::fs::PermissionsExt;
+        let path = &live.live.as_ref().unwrap().stderr_path;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            live.read_stream_growth(0, 0, 100)
+                .is_err_and(|error| error.contains("privately owned"))
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         let finalized = store_capture(&dir, &command, &[], &capture).unwrap();
         drop(capture);
         let stored = read_result_path(&live_path).unwrap();

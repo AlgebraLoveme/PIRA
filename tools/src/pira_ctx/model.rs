@@ -531,29 +531,30 @@ impl StreamReaders {
     }
 
     pub(crate) fn from_live_paths(
-        stdout_path: &std::path::Path,
-        stdout_base: u64,
-        stdout_length: u64,
-        stderr_path: &std::path::Path,
-        stderr_base: u64,
-        stderr_length: u64,
+        stdout_path: &Path,
+        stderr_path: &Path,
+        committed: Option<(u64, u64)>,
     ) -> Result<Self, String> {
+        let section = |path: &Path, committed: Option<u64>| {
+            let file = crate::storage::open_live_spool(path)?;
+            let length = match committed {
+                Some(length) => length,
+                None => file.metadata().map_err(|e| e.to_string())?.len(),
+            };
+            Ok::<_, String>(SectionReader::Raw {
+                reader: RawReader::File(BufReader::new(file)),
+                base: 0,
+                length,
+            })
+        };
         Ok(Self {
-            stdout: SectionReader::Raw {
-                reader: RawReader::File(BufReader::new(crate::storage::open_live_spool(
-                    stdout_path,
-                )?)),
-                base: stdout_base,
-                length: stdout_length,
-            },
-            stderr: SectionReader::Raw {
-                reader: RawReader::File(BufReader::new(crate::storage::open_live_spool(
-                    stderr_path,
-                )?)),
-                base: stderr_base,
-                length: stderr_length,
-            },
+            stdout: section(stdout_path, committed.map(|n| n.0))?,
+            stderr: section(stderr_path, committed.map(|n| n.1))?,
         })
+    }
+
+    pub(crate) fn lengths(&self) -> (u64, u64) {
+        (self.stdout.length(), self.stderr.length())
     }
 
     pub fn from_paths(

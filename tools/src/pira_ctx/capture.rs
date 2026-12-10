@@ -186,11 +186,28 @@ struct CollectedLines {
 }
 
 impl CollectedLines {
-    /// Preview unfinished stream lines on the periodic snapshot, never on the active index.
-    fn include_partial_lines(&mut self) {
-        if self.truncated {
-            return;
+    fn record_line(&mut self, event: StreamLine, maximum: usize) {
+        self.total += 1;
+        match event.stream {
+            StreamKind::Stdout => self.stdout += 1,
+            StreamKind::Stderr => self.stderr += 1,
         }
+        if self.timeline.len() < maximum {
+            self.timeline.push(LineMeta {
+                line: self.total,
+                stream: event.stream,
+                offset: event.offset,
+                length: event.length,
+                score: 0,
+                flags: 0,
+            });
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    /// Preview unfinished stream lines on the periodic snapshot, never on the active index.
+    fn include_partial_lines(&mut self, maximum: usize) {
         for (stream, start, end) in [
             (
                 StreamKind::Stdout,
@@ -204,19 +221,14 @@ impl CollectedLines {
             ),
         ] {
             if start < end {
-                self.total += 1;
-                match stream {
-                    StreamKind::Stdout => self.stdout += 1,
-                    StreamKind::Stderr => self.stderr += 1,
-                }
-                self.timeline.push(LineMeta {
-                    line: self.total,
-                    stream,
-                    offset: start,
-                    length: end - start,
-                    score: 0,
-                    flags: 0,
-                });
+                self.record_line(
+                    StreamLine {
+                        stream,
+                        offset: start,
+                        length: end - start,
+                    },
+                    maximum,
+                );
             }
         }
     }
@@ -327,6 +339,7 @@ pub(crate) fn capture_command_controlled(
             total_lines: 0,
             timeline: &[],
             timeline_truncated: false,
+            drain_truncated: false,
         };
         let (id, owner) = crate::storage::begin_live_capture(store_dir, &checkpoint)?;
         (Some(id), Some(owner))
@@ -452,7 +465,7 @@ pub(crate) fn capture_command_controlled(
                     }
                 };
                 generation = generation.saturating_add(1);
-                snapshot.include_partial_lines();
+                snapshot.include_partial_lines(indexed_line_limit);
                 let checkpoint = crate::storage::LiveCheckpoint {
                     redirected_stream,
                     command: &command,
@@ -471,6 +484,7 @@ pub(crate) fn capture_command_controlled(
                     total_lines: snapshot.total,
                     timeline: &snapshot.timeline,
                     timeline_truncated: snapshot.truncated,
+                    drain_truncated: false,
                 };
                 let published = if live_id.is_none() {
                     crate::storage::begin_live_capture(&store_dir, &checkpoint).map(|(id, owner)| {
@@ -560,6 +574,7 @@ pub(crate) fn capture_command_controlled(
             .lock()
             .map_err(|_| "capture state lock poisoned".to_string())?,
     );
+    let drain_truncated = drain.truncated.load(Ordering::Acquire);
     let mut recovery_id = None;
     if let Some(store) = live_store_dir {
         let snapshot = (|| {
@@ -581,6 +596,7 @@ pub(crate) fn capture_command_controlled(
                 stderr_lines: collected.stderr,
                 total_lines: collected.total,
                 timeline: &collected.timeline,
+                drain_truncated,
                 timeline_truncated: collected.truncated
                     || stdout_analysis.is_err()
                     || stderr_analysis.is_err(),
@@ -623,7 +639,6 @@ pub(crate) fn capture_command_controlled(
     let stdout_analysis = stdout_analysis?;
     let stderr_analysis = stderr_analysis?;
     let status = status?;
-    let drain_truncated = drain.truncated.load(Ordering::Acquire);
     if drain_truncated {
         crate::util::diagnostic_line(
             "pira_ctx: post-exit pipe drain expired; retained output is incomplete (detached descendants are not contained)",
@@ -990,24 +1005,7 @@ fn commit_stream_progress(
         }
     }
     for event in lines {
-        state.total += 1;
-        match event.stream {
-            StreamKind::Stdout => state.stdout += 1,
-            StreamKind::Stderr => state.stderr += 1,
-        }
-        let line = LineMeta {
-            line: state.total,
-            stream: event.stream,
-            offset: event.offset,
-            length: event.length,
-            score: 0,
-            flags: 0,
-        };
-        if state.timeline.len() < maximum {
-            state.timeline.push(line);
-        } else {
-            state.truncated = true;
-        }
+        state.record_line(event, maximum);
     }
     Ok(())
 }

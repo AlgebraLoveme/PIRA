@@ -577,8 +577,8 @@ subprocess.Popen([sys.executable, '-c', sys.argv[3], sys.argv[1]],
 if sys.argv[2] == 'True':
     sys.stdin.buffer.read(1)
 """
-for cancel in (False, True):
-    store = pathlib.Path(root) / str(cancel)
+for cancel, fail_publish in ((False, False), (True, False), (False, True)):
+    store = pathlib.Path(root) / f"{cancel}-{fail_publish}"
     store.mkdir()
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
@@ -594,6 +594,8 @@ for cancel in (False, True):
             with control:
                 control.settimeout(3)
                 assert control.recv(1) == b'R'
+                if fail_publish:
+                    (store / 'indexes').write_text('disposable publication conflict')
                 if cancel:
                     # Capture publishes the initial checkpoint before spawning PROGRAM.
                     manifest, = (store / 'live').glob('*.live.json')
@@ -603,12 +605,19 @@ for cancel in (False, True):
                 # Do not let communicate() close PROGRAM stdin before cancellation settles.
                 proc.wait(timeout=4)
                 out, err = proc.communicate(timeout=3)
-                assert (proc.returncode != 0) == cancel, (proc.returncode, out, err)
+                if fail_publish:
+                    assert proc.returncode == 125, (out, err)
+                    manifest, = (store / 'live').glob('*.live.json')
+                    md = json.loads(manifest.read_text())['metadata']
+                    assert md['drain_truncated'] and md['timeline_truncated'], md
+                    assert md['compat_version'] == 6, md
+                assert (proc.returncode != 0) == (cancel or fail_publish), (proc.returncode, out, err)
                 assert b'drain expired' in err, err
-                raw = subprocess.run([binary, 'raw', '--store-dir', str(store), '--last', '--stdout'],
+                target = str(manifest) if fail_publish else '--last'
+                raw = subprocess.run([binary, 'raw', '--store-dir', str(store), target, '--stdout'],
                                      check=True, capture_output=True, timeout=3)
                 assert b'retained-before-exit' in raw.stdout, raw
-                stats = subprocess.run([binary, 'stats', '--store-dir', str(store), '--last'],
+                stats = subprocess.run([binary, 'stats', '--store-dir', str(store), target],
                                        check=True, capture_output=True, timeout=3)
                 assert b'truncat' in stats.stdout.lower(), stats.stdout
                 control.sendall(b'P')
@@ -925,6 +934,68 @@ else: raise AssertionError('corrupt snapshot must fail')
         .args([
             "-c",
             &format!("{}\n{script}", include_str!("shared_snapshot.py")),
+            sandbox.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn partial_preview_ceiling_does_not_reserve_final_slots() {
+    let sandbox = Sandbox::new("partial-ceiling");
+    let script = r#"
+import json, os, pathlib, subprocess, sys, time
+binary, root = sys.argv[1:]
+store = pathlib.Path(root) / 'store'
+code = r"""
+import os, sys
+os.write(1, b'x\n'*999 + b'out')
+os.write(2, b'err')
+sys.stdin.buffer.read(1)
+os.write(2, b'!\n')
+sys.stdin.buffer.read(1)
+"""
+p = subprocess.Popen([binary, 'capture', '--store-dir', str(store), '--intent', 'preview fixture', '--',
+                      sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, env=os.environ | {'PIRA_CTX_MAX_INDEXED_LINES':'1000',
+                                                               'PIRA_CTX_LIVE_CHECKPOINT_MS':'100'})
+def snapshot(stderr):
+    deadline = time.monotonic()+10
+    while time.monotonic() < deadline:
+        for path in (store/'live').glob('*.live.json'):
+            md = json.loads(read_shared_snapshot(path))['metadata']
+            if md['stdout_bytes'] == 2001 and md['stderr_bytes'] == stderr:
+                return md
+        assert p.poll() is None
+        time.sleep(.02)
+    raise AssertionError('missing checkpoint')
+try:
+    for expected_stream, stderr in [('stdout', 3), ('stderr', 5)]:
+        md = snapshot(stderr)
+        assert md['timeline_truncated'] and md['total_lines'] == 1001, md
+        assert (md['stdout_lines'], md['stderr_lines']) == (1000, 1)
+        rows = md['line_timeline']
+        assert len(rows) == 1000 and rows[-1]['stream'] == expected_stream
+        p.stdin.write(b'x'); p.stdin.flush()
+    out, err = p.communicate(timeout=10)
+    assert p.returncode == 0, (out, err)
+    result = subprocess.run([binary, 'search', '--store-dir', str(store), md['result_id'], 'err!'],
+                            capture_output=True, timeout=5, check=True)
+    assert b'L1000 stderr: err!' in result.stdout, result
+finally:
+    if p.poll() is None: p.kill()
+    p.communicate(timeout=5)
+"#;
+    let output = Command::new(python())
+        .args([
+            "-c",
+            &format!("{}\n{script}", include_str!("shared_snapshot.py")),
+            binary(),
             sandbox.path().to_str().unwrap(),
         ])
         .output()
