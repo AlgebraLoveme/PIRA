@@ -279,6 +279,78 @@ fn native_font_directory_path_is_accepted() {
 }
 
 #[test]
+fn descriptive_content_is_not_a_graphical_label() {
+    let report = analyze_svg(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='80'>
+            <text><title>description only</title></text>
+            <metadata><text>catalog entry</text></metadata>
+            <text id='label' display='none'>A<title>title</title><tspan>B<desc><![CDATA[details]]></desc></tspan><metadata>&amp;</metadata>C</text>
+        </svg>",
+    );
+    assert_eq!(report.warnings.len(), 1, "{report:?}");
+    let warning = &report.warnings[0];
+    assert_eq!(warning.code, "text-not-rendered");
+    assert_eq!(warning.text.as_deref(), Some("ABC"));
+    assert_eq!(warning.text_element.as_deref(), Some("<text#label>"));
+}
+
+#[test]
+fn direct_labels_exclude_styles_and_nontext_subtrees() {
+    let svg = |content: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='180' height='60'><text id='label' x='10' y='38' font-family='sans-serif' font-size='22'>{content}</text></svg>"
+        )
+    };
+    let style = "<style>#label {fill:#ddd}</style>";
+    let source = svg(&format!(
+        "A{style}<g><tspan>not rendered</tspan></g><a><tspan>B</tspan></a>"
+    ));
+    let control = svg("AB").replace("id='label'", "id='label' fill='#ddd'");
+    let pixels = render_probe(&control);
+    assert!(pixels.pixels().iter().any(|p| p.alpha() != 0));
+    assert!(render_probe(&source).data() == pixels.data());
+    let expected = analyze_svg(&control);
+    assert_eq!(expected.warnings.len(), 1);
+    assert_eq!(expected.warnings[0].code, "low-contrast");
+    assert_eq!(expected.warnings[0].text.as_deref(), Some("AB"));
+    assert_eq!(analyze_svg(&source).warnings, expected.warnings);
+
+    let only = svg(style);
+    assert!(render_probe(&only).pixels().iter().all(|p| p.alpha() == 0));
+    let report = analyze_svg(&only);
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].code, "no-semantic-text");
+}
+
+#[test]
+fn unused_foreign_catalog_reference_preserves_hidden_label() {
+    let svg = |catalog: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:m='urn:catalog' width='180' height='60'>{catalog}<text id='label' display='none'>Hidden</text></svg>"
+        )
+    };
+    let expected = analyze_svg(&svg(""));
+    assert_eq!(expected.warnings.len(), 1);
+    assert_eq!(expected.warnings[0].code, "text-not-rendered");
+    assert_eq!(expected.warnings[0].text.as_deref(), Some("Hidden"));
+    let unused = "<m:catalog><g id='shape'><rect width='10' height='10'/></g><use href='#shape'/></m:catalog>";
+    assert_eq!(analyze_svg(&svg(unused)).warnings, expected.warnings);
+}
+
+#[test]
+fn tref_reads_descendant_characters_not_nested_reference_results() {
+    let svg = |content: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'><defs><g id='inner'>Z</g><text id='outer'>A<tref href='#inner'/>B</text></defs><text x='10' y='38' font-family='sans-serif' font-size='22'>{content}</text></svg>"
+        )
+    };
+    let direct = render_probe(&svg("AB"));
+    assert!(direct.pixels().iter().any(|p| p.alpha() != 0));
+    assert!(render_probe(&svg("<tref href='#outer'/>")).data() == direct.data());
+    assert!(render_probe(&svg("AZB")).data() != direct.data());
+}
+
+#[test]
 fn namespace_metadata_does_not_change_visible_text() {
     for (extra, attrs) in [
         ("", "xml:style='fill:none'"),
@@ -303,6 +375,68 @@ fn namespace_metadata_does_not_change_visible_text() {
         );
         let report = analyze_svg(&source);
         assert!(report.warnings.is_empty(), "{source}: {report:?}");
+    }
+}
+
+#[test]
+fn used_svg_text_in_a_foreign_catalog_matches_inline_label() {
+    let wrap = |body: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:m='urn:catalog' width='220' height='70'>{body}</svg>"
+        )
+    };
+    let label = "<text id='label' x='10' y='45' font-family='sans-serif' font-size='22' fill='#ddd'>A&amp;<tspan><![CDATA[B]]></tspan></text>";
+    let inline = wrap(label);
+    let used = format!(
+        "<m:catalog>{label}<text x='30' y='30'>Unused</text></m:catalog><use href='#label'/>"
+    );
+    let expected = render_probe(&inline);
+    assert!(expected.pixels().iter().any(|p| p.alpha() != 0));
+    assert!(render_probe(&wrap(&used)).data() == expected.data());
+
+    let control = analyze_svg(&inline);
+    assert_eq!(control.warnings.len(), 1);
+    assert_eq!(control.warnings[0].code, "low-contrast");
+    assert_eq!(control.warnings[0].text.as_deref(), Some("A&B"));
+    let inert = "<m:catalog><m:style>text { display:none }</m:style><style>text {fill:black}</style></m:catalog>";
+    for prefix in ["", inert] {
+        let report = analyze_svg(&wrap(&format!("{prefix}{used}")));
+        assert_eq!(report.warnings.len(), 1, "{report:?}");
+        let warning = &report.warnings[0];
+        assert_eq!(warning.code, control.warnings[0].code);
+        assert_eq!(warning.message, control.warnings[0].message);
+        assert_eq!(warning.text, control.warnings[0].text);
+    }
+}
+
+#[test]
+fn tref_collects_all_character_data_from_a_genuine_svg_target() {
+    let svg = |catalog: &str, content: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:m='urn:catalog' width='220' height='70'>{catalog}<text id='label' x='10' y='45' font-family='sans-serif' font-size='22' fill='#ddd'>{content}</text></svg>"
+        )
+    };
+    let inline = svg("", "A&amp;BCD");
+    let expected = render_probe(&inline);
+    assert!(expected.pixels().iter().any(|p| p.alpha() != 0));
+    let control = analyze_svg(&inline);
+    assert_eq!(control.warnings.len(), 1);
+    assert_eq!(control.warnings[0].code, "low-contrast");
+    assert_eq!(control.warnings[0].text.as_deref(), Some("A&BCD"));
+
+    let target =
+        "<g id='words'>A&amp;<desc>B</desc><m:note><![CDATA[C]]></m:note><m:style>D</m:style></g>";
+    let reference = "<tref href='#words'/>";
+    for container in ["defs", "m:catalog"] {
+        let catalog = format!("<{container}>{target}</{container}>");
+        let used = svg(&catalog, reference);
+        assert!(render_probe(&used).data() == expected.data(), "{container}");
+        let noise = "<m:catalog>unused<m:text id='not-svg'>not a label</m:text><m:style>text {fill:black}</m:style><style>text {display:none}</style></m:catalog>";
+        let report = analyze_svg(&svg(
+            &(catalog + noise),
+            &format!("{reference}<tref href='#not-svg'/>"),
+        ));
+        assert_eq!(report.warnings, control.warnings, "{container}");
     }
 }
 
@@ -1038,6 +1172,48 @@ fn regression_embedded_metadata_and_namespaces_remain_inert() {
 }
 
 #[test]
+fn ancestor_filter_paint_must_be_attributable_to_glyphs() {
+    let svg = |effect: &str, group: &str, x: u32| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='70'><defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='220' height='70'>{effect}</filter><clipPath id='clip'><rect width='75' height='70'/></clipPath></defs><g clip-path='url(#clip)'><g {group}><text id='label' x='{x}' y='40' font-family='sans-serif' font-size='22' fill='#ddd'>Label</text></g></g></svg>"
+        )
+    };
+    let flood = "<feFlood flood-color='#ddd'/>";
+    let group = "filter='url(#f)'";
+    for source in [
+        svg(flood, group, 10),
+        svg(flood, group, 10).replace(
+            "filterUnits='userSpaceOnUse' x='0' y='0' width='220' height='70'",
+            "",
+        ),
+        svg("<feImage href='#ink'/>", group, 10)
+            .replace("<defs>", "<defs><rect id='ink' width='20' height='20'/>"),
+    ] {
+        let error = analyze_svg_result(&source).unwrap_err();
+        assert!(
+            error.to_string().contains("independent of glyph paint"),
+            "{error}"
+        );
+    }
+
+    let summaries = |source: &str| {
+        analyze_svg(source)
+            .warnings
+            .into_iter()
+            .map(|w| (w.code, w.text))
+            .collect::<Vec<_>>()
+    };
+    let plain = summaries(&svg("", "", 10));
+    assert!(plain.iter().any(|w| w.0 == "low-contrast"));
+    let confined = format!("{flood}<feComposite in2='SourceAlpha' operator='in'/>");
+    assert_eq!(summaries(&svg(&confined, group, 10)), plain);
+
+    let shifted = summaries(&svg("", "", 50));
+    assert!(shifted.iter().any(|w| w.0 == "text-clipped"));
+    assert_eq!(summaries(&svg("<feOffset dx='40'/>", group, 10)), shifted);
+}
+
+#[test]
 fn regression_sibling_filter_output_does_not_pollute_text_probes() {
     let vector = svg_data(
         "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10'/></svg>",
@@ -1677,4 +1853,89 @@ fn malformed_and_unreadable_inputs_are_analysis_errors_not_clear_reports() {
             .unwrap()
             .contains("cannot read")
     );
+}
+
+#[test]
+fn descriptive_reference_origins_do_not_hide_unrelated_warnings() {
+    let svg = |extra: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'><defs><rect id='box' width='12' height='8'/></defs>{extra}<text id='label' display='none'>Hidden</text></svg>"
+        )
+    };
+    let control = svg("");
+    let pixels = render_probe(&control);
+    let expected = analyze_svg(&control);
+    assert_eq!(expected.warnings.len(), 1);
+    assert_eq!(expected.warnings[0].code, "text-not-rendered");
+    for tag in ["title", "desc", "metadata"] {
+        let source = svg(&format!("<{tag}><g><use href='#box'/></g></{tag}>"));
+        assert!(render_probe(&source).data() == pixels.data(), "{tag}");
+        assert_eq!(analyze_svg(&source).warnings, expected.warnings, "{tag}");
+    }
+}
+
+#[test]
+fn direct_and_referenced_text_path_characters_have_distinct_flow() {
+    let svg = |catalog: &str, content: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>{catalog}<text id='label' x='10' y='35' font-family='sans-serif' font-size='20' fill='#ddd'>{content}</text></svg>"
+        )
+    };
+    let skipped = "<textPath path='M10 35H180'><tspan>X</tspan></textPath>";
+    let path = "<defs><path id='baseline' d='M10 35H180'/></defs>";
+    for (source, control, label) in [
+        (svg("", &format!("A{skipped}B")), svg("", "AB"), "AB"),
+        (
+            svg(
+                &format!("<metadata><g id='words'>A{skipped}B</g></metadata>"),
+                "<tref href='#words'/>",
+            ),
+            svg("", "AXB"),
+            "AXB",
+        ),
+        (
+            svg(path, "<textPath href='#baseline'>AB</textPath>"),
+            svg(
+                path,
+                "<textPath xmlns:l='http://www.w3.org/1999/xlink' l:href='#baseline'>AB</textPath>",
+            ),
+            "AB",
+        ),
+    ] {
+        let pixels = render_probe(&control);
+        assert!(pixels.pixels().iter().any(|p| p.alpha() != 0));
+        assert!(render_probe(&source).data() == pixels.data(), "{source}");
+        let expected = analyze_svg(&control);
+        assert_eq!(expected.warnings.len(), 1);
+        assert_eq!(expected.warnings[0].text.as_deref(), Some(label));
+        assert_eq!(analyze_svg(&source).warnings, expected.warnings, "{source}");
+    }
+}
+
+#[test]
+fn ignored_text_origins_preserve_the_hidden_warning() {
+    let svg = |child: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='180' height='65'><defs><g id='shape'><rect width='10' height='10'/></g></defs><text id='hidden' display='none'>Hidden</text><text id='visible' x='10' y='40' font-family='sans-serif' font-size='20'>A{child}B</text></svg>"
+        )
+    };
+    let control = svg("");
+    let pixels = render_probe(&control);
+    assert!(pixels.pixels().iter().any(|p| p.alpha() != 0));
+    let expected = analyze_svg(&control);
+    assert_eq!(expected.warnings.len(), 1);
+    assert_eq!(expected.warnings[0].code, "text-not-rendered");
+    assert_eq!(expected.warnings[0].text.as_deref(), Some("Hidden"));
+    for child in [
+        "<animate href='#shape'/>",
+        "<g><use href='#shape'/></g>",
+        "<tspan><textPath href='#shape'>ignored</textPath></tspan>",
+        "<textPath><tref href='#shape'/></textPath>",
+        "<tref><tref href='#shape'/></tref>",
+        "<a href='#shape'><tspan/></a>",
+    ] {
+        let source = svg(child);
+        assert!(render_probe(&source).data() == pixels.data(), "{child}");
+        assert_eq!(analyze_svg(&source).warnings, expected.warnings, "{child}");
+    }
 }

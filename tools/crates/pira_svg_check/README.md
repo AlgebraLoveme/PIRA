@@ -36,6 +36,8 @@ Local fragment references and applied scene clips/masks/filters are resolved thr
 
 Glyph-core coverage is rendered separately with scene opacity and text fill-opacity neutralized, so a faint tspan cannot disappear behind the element's opaque-span alpha threshold. Actual composited colors still determine contrast. The original painted-alpha probes still determine clipping loss and wholly unrendered text; visibility/display, fills, clips, masks and dependency artwork remain in the coverage probe. This is renderer-supported text geometry, not browser layout. The painted probe is dropped before coverage allocation, preserving the retained-plus-next-mask budget.
 
+For text under a resolved ancestor filter, each isolated alpha probe is also rendered with just the label made transparent, without removing its geometry. If pixels remain, the checker returns `unsupported scene analysis` rather than attributing that paint to glyphs. Filters confined to glyph alpha and glyph offsets remain measurable.
+
 `text-clipped` requires measured loss of isolated glyph alpha, across attributes, inline styles and stylesheet declarations alike. A full-coverage or overridden clip does not warn. The unclipped probe removes scene clipping/masking while leaving dependency artwork inside definitions intact.
 
 The guard is deliberately conservative. It treats the composite of everything beneath a text element as its background, so explicit label backgrounds are optional. A fully opaque backing naturally hides plot lines and prevents an intrusion warning.

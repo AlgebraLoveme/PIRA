@@ -19,6 +19,7 @@ pub(crate) struct ElementMeta {
     pub id: Option<String>,
     pub tag: String,
     pub text: String,
+    pub filtered: bool,
 }
 
 impl ElementMeta {
@@ -32,6 +33,7 @@ impl ElementMeta {
 
 #[derive(Debug)]
 pub(crate) struct AnnotatedSvg {
+    pub has_scene_reference: bool,
     pub source: Vec<u8>,
     pub texts: Vec<ElementMeta>,
     pub candidates: Vec<ElementMeta>,
@@ -41,6 +43,7 @@ pub(crate) struct AnnotatedSvg {
 pub(crate) enum Variant {
     IsolateText,
     TextCoverage,
+    MuteText,
     IsolateStroke,
     Remove,
     Unclip,
@@ -50,6 +53,7 @@ struct Frame {
     name: String,
     started_target: bool,
     text_index: Option<usize>,
+    filtered: bool,
 }
 
 // PIRA: conservative recursion ceiling before entering usvg. Supporting deeper
@@ -115,8 +119,9 @@ pub(crate) fn normalized_reference_depth(
         "marker-mid",
         "marker-end",
     ];
-    let mut reader = quick_xml::Reader::from_reader(normalized);
-    let mut stack: Vec<usize> = Vec::new();
+    let mut reader = NsReader::from_reader(normalized);
+    let mut stack: Vec<Option<usize>> = Vec::new();
+    let mut node_count = 0;
     let mut edges: Vec<Vec<usize>> = Vec::new();
     let mut links: Vec<Vec<String>> = Vec::new();
     let mut properties: Vec<HashMap<String, String>> = Vec::new();
@@ -127,12 +132,22 @@ pub(crate) fn normalized_reference_depth(
             .map_err(|e| GuardError(format!("invalid SVG XML: {e}")))?;
         match event {
             Event::Start(ref element) | Event::Empty(ref element) => {
+                node_count += 1;
+                check_node_limit(node_count)?;
+                let name = svg_name(element.name(), &reader)?;
+                if name.is_empty() {
+                    // No containment or inherited paints through a foreign node.
+                    // SVG descendants can still be entered by a fragment reference.
+                    if matches!(event, Event::Start(_)) {
+                        stack.push(None);
+                    }
+                    continue;
+                }
+                let parent = stack.last().copied().flatten();
                 let index = edges.len();
-                check_node_limit(index + 1)?;
                 edges.push(Vec::new());
                 links.push(Vec::new());
-                let name = String::from_utf8_lossy(element.local_name().as_ref()).into_owned();
-                if let Some(&parent) = stack.last()
+                if let Some(parent) = parent
                     && !matches!(
                         name.as_str(),
                         "defs"
@@ -152,6 +167,16 @@ pub(crate) fn normalized_reference_depth(
                 for attr in element.attributes() {
                     let attr =
                         attr.map_err(|e| GuardError(format!("invalid SVG attribute: {e}")))?;
+                    if !meaningful_attribute(attr.key, &reader)? {
+                        continue;
+                    }
+                    let key = if attr.key.local_name().as_ref() == b"href"
+                        && attr.key.as_ref() != b"href"
+                    {
+                        "xlink:href".into()
+                    } else {
+                        String::from_utf8_lossy(attr.key.as_ref()).into_owned()
+                    };
                     // Normalize literal XML whitespace before entity expansion,
                     // exactly as the renderer does for IDs and references.
                     let raw = reader
@@ -160,7 +185,7 @@ pub(crate) fn normalized_reference_depth(
                         .map_err(|e| GuardError(e.to_string()))?;
                     let raw = raw.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ");
                     attrs.insert(
-                        String::from_utf8_lossy(attr.key.as_ref()).into_owned(),
+                        key,
                         quick_xml::escape::unescape(&raw)
                             .map_err(|e| GuardError(e.to_string()))?
                             .into_owned(),
@@ -170,11 +195,7 @@ pub(crate) fn normalized_reference_depth(
                     // usvg keeps the first duplicate ID.
                     ids.entry(id.clone()).or_insert(index);
                 }
-                if let Some(href) = attrs.get("href").or_else(|| {
-                    attrs
-                        .iter()
-                        .find_map(|(k, v)| (k.ends_with(":href")).then_some(v))
-                }) {
+                if let Some(href) = attrs.get("href").or_else(|| attrs.get("xlink:href")) {
                     if matches!(
                         name.as_str(),
                         "use"
@@ -215,7 +236,7 @@ pub(crate) fn normalized_reference_depth(
                 }
                 let mut values = HashMap::new();
                 for &property in PROPERTIES {
-                    let inherited = stack.last().and_then(|&p| properties[p].get(property));
+                    let inherited = parent.and_then(|p| properties[p].get(property));
                     let value = match effective.get(property).map(|(v, _)| v.as_str()) {
                         Some("inherit") => inherited.cloned(),
                         Some(value) => Some(value.to_string()),
@@ -241,7 +262,7 @@ pub(crate) fn normalized_reference_depth(
                 }
                 properties.push(values);
                 if matches!(event, Event::Start(_)) {
-                    stack.push(index);
+                    stack.push(Some(index));
                 }
             }
             Event::End(_) => {
@@ -382,6 +403,7 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
     let mut candidates = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
     let mut defs_depth = 0_usize;
+    let mut has_scene_reference = false;
     let mut text_depth = 0_usize;
     let mut node_count = 0_usize;
 
@@ -395,12 +417,38 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
                 node_count += 1;
                 check_node_limit(node_count)?;
                 let mut name = svg_name(element.name(), &reader)?;
-                if stack.last().is_some_and(|frame| frame.name.is_empty()) {
+                let parent = stack.last();
+                // Classify the node once for both direct characters and scene
+                // references. Clearing its traversal name never removes its XML.
+                if !is_scene_element(&name) || parent.is_some_and(|p| p.name.is_empty()) {
                     name.clear();
+                } else if text_depth > 0 {
+                    match name.as_str() {
+                        "tspan" | "a" => {} // usvg treats links as ordinary spans.
+                        "textPath"
+                            if parent.is_some_and(|p| p.name == "text")
+                                && has_fragment_href(&element, &reader)? =>
+                        {
+                            has_scene_reference = true;
+                        }
+                        "tref" => {
+                            has_scene_reference |= has_fragment_href(&element, &reader)?;
+                            name.clear(); // Substitute target characters, never children.
+                        }
+                        _ => name.clear(),
+                    }
+                } else {
+                    has_scene_reference |= has_fragment_href(&element, &reader)?;
                 }
                 let inside_defs = defs_depth > 0 || is_definition_container(&name);
                 let target = target_kind(&name, inside_defs, text_depth);
-                let (rewritten, meta) = annotate_element(element, target, node_count, &reader)?;
+                // Applied filters are serialized on groups in the frozen scene.
+                let filtered = stack.last().is_some_and(|frame| frame.filtered)
+                    || (name == "g"
+                        && attribute_value(&element, b"filter", &reader)?
+                            .is_some_and(|value| value.starts_with("url(")));
+                let (rewritten, meta) =
+                    annotate_element(element, target, node_count, filtered, &reader)?;
                 let text_index = if let Some(meta) = meta {
                     if name == "text" {
                         texts.push(meta);
@@ -409,6 +457,8 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
                         candidates.push(meta);
                         None
                     }
+                } else if text_depth > 0 && !name.is_empty() {
+                    parent.and_then(|frame| frame.text_index)
                 } else {
                     None
                 };
@@ -430,16 +480,12 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
                         name,
                         started_target: false,
                         text_index,
+                        filtered,
                     });
                 }
             }
             Event::Text(text) => {
-                if let Some(index) = stack
-                    .iter()
-                    .rev()
-                    .take_while(|frame| !frame.name.is_empty())
-                    .find_map(|frame| frame.text_index)
-                {
+                if let Some(index) = stack.last().and_then(|frame| frame.text_index) {
                     texts[index]
                         .text
                         .push_str(&String::from_utf8_lossy(text.as_ref()));
@@ -449,12 +495,7 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
                     .map_err(write_error)?;
             }
             Event::CData(text) => {
-                if let Some(index) = stack
-                    .iter()
-                    .rev()
-                    .take_while(|frame| !frame.name.is_empty())
-                    .find_map(|frame| frame.text_index)
-                {
+                if let Some(index) = stack.last().and_then(|frame| frame.text_index) {
                     texts[index]
                         .text
                         .push_str(&String::from_utf8_lossy(text.as_ref()));
@@ -468,12 +509,7 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
                 let decoded = quick_xml::escape::unescape(&encoded).map_err(|error| {
                     GuardError(format!("invalid SVG entity reference: {error}"))
                 })?;
-                if let Some(index) = stack
-                    .iter()
-                    .rev()
-                    .take_while(|frame| !frame.name.is_empty())
-                    .find_map(|frame| frame.text_index)
-                {
+                if let Some(index) = stack.last().and_then(|frame| frame.text_index) {
                     texts[index].text.push_str(&decoded);
                 }
                 writer
@@ -507,6 +543,7 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
     }
     texts.retain(|meta| !meta.text.is_empty());
     Ok(AnnotatedSvg {
+        has_scene_reference,
         source: writer.into_inner(),
         texts,
         candidates,
@@ -575,6 +612,7 @@ pub(crate) fn rewrite(
                         name,
                         started_target: is_target,
                         text_index: None,
+                        filtered: false,
                     });
                 }
             }
@@ -633,23 +671,27 @@ fn target_path(source: &[u8], target_key: &str) -> Result<HashSet<usize>, GuardE
     }
 }
 
+// usvg 0.48.1 scans local-name style elements and reads node.text() (only a
+// first-child text node). A leading comment disables that sheet without
+// changing selector-visible attributes or character data collected by tref.
+pub(super) fn inert_stylesheet_marker() -> Event<'static> {
+    Event::Comment(quick_xml::events::BytesText::new("inactive stylesheet"))
+}
+
 // usvg recognizes some foreign attributes by local name. Only pass attributes
 // with SVG/XML/XLink meaning to that boundary; retain original metadata elsewhere.
 pub(crate) fn renderer_source(source: &[u8]) -> Result<Vec<u8>, GuardError> {
     let mut reader = NsReader::from_reader(source);
     let mut writer = Writer::new(Vec::with_capacity(source.len()));
-    let mut active = Vec::new();
+    let mut svg_ancestry = Vec::new();
     loop {
         let event = reader
             .read_event()
             .map_err(|error| GuardError(format!("invalid SVG XML: {error}")))?;
         match event {
             Event::Start(ref element) | Event::Empty(ref element) => {
-                let is_svg = !svg_name(element.name(), &reader)?.is_empty()
-                    && active.last().copied().unwrap_or(true);
-                if matches!(event, Event::Start(_)) {
-                    active.push(is_svg);
-                }
+                let name = svg_name(element.name(), &reader)?;
+                let in_svg_tree = !name.is_empty() && svg_ancestry.last().copied().unwrap_or(true);
                 let mut clean =
                     BytesStart::new(String::from_utf8_lossy(element.name().as_ref()).into_owned());
                 for attribute in element.attributes() {
@@ -666,21 +708,24 @@ pub(crate) fn renderer_source(source: &[u8]) -> Result<Vec<u8>, GuardError> {
                         clean.push_attribute(attribute);
                     }
                 }
-                writer
-                    .write_event(if matches!(event, Event::Empty(_)) {
-                        Event::Empty(clean)
-                    } else {
-                        Event::Start(clean)
-                    })
-                    .map_err(write_error)?;
+                if matches!(event, Event::Start(_)) {
+                    svg_ancestry.push(in_svg_tree);
+                    writer
+                        .write_event(Event::Start(clean))
+                        .map_err(write_error)?;
+                    if !in_svg_tree && element.local_name().as_ref() == b"style" {
+                        writer
+                            .write_event(inert_stylesheet_marker())
+                            .map_err(write_error)?;
+                    }
+                } else {
+                    writer
+                        .write_event(Event::Empty(clean))
+                        .map_err(write_error)?;
+                }
             }
-            // usvg scans every local-name style element, even in foreign
-            // namespaces. Preserve the XML structure, but not foreign content
-            // that it could incorrectly treat as a stylesheet.
-            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
-                if active.last() == Some(&false) => {}
             Event::End(end) => {
-                active.pop();
+                svg_ancestry.pop();
                 writer.write_event(Event::End(end)).map_err(write_error)?;
             }
             Event::Eof => break,
@@ -694,6 +739,7 @@ fn annotate_element<'a>(
     element: BytesStart<'a>,
     target: bool,
     index: usize,
+    filtered: bool,
     reader: &NsReader<&[u8]>,
 ) -> Result<(BytesStart<'static>, Option<ElementMeta>), GuardError> {
     if attribute_value(&element, KEY_ATTRIBUTE, reader)?.is_some() {
@@ -714,6 +760,7 @@ fn annotate_element<'a>(
         id,
         tag: name,
         text: String::new(),
+        filtered,
     });
     Ok((rewritten, meta))
 }
@@ -792,6 +839,8 @@ fn variant_style(
             Some("clip-path:none!important;mask:none!important".into())
         }
         Variant::Unclip => None,
+        Variant::MuteText if is_target => Some("opacity:0!important".into()),
+        Variant::MuteText => None,
         Variant::Remove if is_target => Some("display:none!important".to_string()),
         Variant::Remove => None,
         Variant::IsolateText | Variant::IsolateStroke if hide_sibling => {
@@ -959,41 +1008,58 @@ fn write_error(error: std::io::Error) -> GuardError {
     GuardError(format!("cannot rewrite SVG: {error}"))
 }
 
-// Local references are resolved by usvg before variants can hide source nodes.
-pub(crate) fn has_local_references(source: &[u8]) -> Result<bool, GuardError> {
-    let mut reader = NsReader::from_reader(source);
-    loop {
-        match reader
-            .read_event()
-            .map_err(|error| GuardError(error.to_string()))?
+// This is a traversal boundary, not an XML filter: IDs and descendant
+// characters remain available to references originating outside the subtree.
+fn is_scene_element(name: &str) -> bool {
+    !matches!(name, "" | "title" | "desc" | "metadata" | "style")
+}
+
+fn has_fragment_href(
+    element: &BytesStart<'_>,
+    reader: &NsReader<&[u8]>,
+) -> Result<bool, GuardError> {
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|error| GuardError(error.to_string()))?;
+        if attribute.key.local_name().as_ref() == b"href"
+            && meaningful_attribute(attribute.key, reader)?
         {
-            Event::Start(ref element) | Event::Empty(ref element) => {
-                if svg_name(element.name(), &reader)?.is_empty() {
-                    continue;
-                }
-                for attribute in element.attributes() {
-                    let attribute = attribute.map_err(|error| GuardError(error.to_string()))?;
-                    if meaningful_attribute(attribute.key, &reader)?
-                        && attribute.key.local_name().as_ref() == b"href"
-                    {
-                        let value = attribute
-                            .decode_and_unescape_value(reader.decoder())
-                            .map_err(|error| GuardError(error.to_string()))?;
-                        if value.trim().starts_with('#') {
-                            return Ok(true);
-                        }
-                    }
-                }
+            let value = attribute
+                .decode_and_unescape_value(reader.decoder())
+                .map_err(|error| GuardError(error.to_string()))?;
+            if value.trim().starts_with('#') {
+                return Ok(true);
             }
-            Event::Eof => return Ok(false),
-            _ => {}
         }
     }
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Variant, annotate, rewrite};
+
+    #[test]
+    fn reference_graph_uses_svg_names_and_scoped_href_namespaces() {
+        let depth = |body: &str| {
+            let svg = format!(
+                "<s:svg xmlns:s='http://www.w3.org/2000/svg' xmlns:m='urn:metadata' xmlns:l='http://www.w3.org/1999/xlink'><s:defs><s:g id='target'><s:rect/></s:g></s:defs>{body}</s:svg>"
+            );
+            super::normalized_reference_depth(svg.as_bytes(), 0).unwrap()
+        };
+        for body in [
+            "<m:use href='#target'/>",
+            "<s:use m:href='#target'/>",
+            "<s:use xmlns:l='urn:metadata' l:href='#target'/>",
+            "<s:use href='#missing' l:href='#target'/>",
+        ] {
+            assert_eq!(depth(body), 3, "{body}");
+        }
+        for body in ["<s:use href='#target'/>", "<s:use l:href='#target'/>"] {
+            assert_eq!(depth(body), 4, "{body}");
+        }
+        let island = "<m:data><s:g id='shape'><s:use href='#target'/></s:g></m:data>";
+        assert_eq!(depth(&format!("{island}<s:use href='#shape'/>")), 6);
+    }
 
     #[test]
     fn reference_cycles_are_rejected_without_entering_usvg() {

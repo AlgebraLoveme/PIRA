@@ -165,7 +165,7 @@ fn analyze_with_mask_budget(
         // a possible upgrade if this conservative allocation ceiling is too low.
         let next_mask_bytes =
             checked_mask_bytes(retained_mask_bytes, final_image.data().len(), mask_budget)?;
-        let isolated = scene.text(&meta.key)?;
+        let isolated = scene.text(meta)?;
         let unclipped_alpha = isolated.unclipped_alpha()?;
         let mask = isolated.painted()?;
         if unclipped_alpha > alpha_sum(&mask) {

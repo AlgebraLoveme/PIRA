@@ -3,7 +3,7 @@ use crate::{
     Config, GuardError, alpha_sum,
     artwork::{AnnotatedArtwork, Artwork, renderer::Renderer},
     ensure_same_size,
-    xml::{self, ElementMeta, Variant},
+    xml::{ElementMeta, Variant},
 };
 use resvg::{tiny_skia::Pixmap, usvg};
 
@@ -37,7 +37,7 @@ pub(crate) fn prepare(source: Vec<u8>, config: &Config) -> Result<PreparedScene,
         return Err(GuardError("unsupported scene analysis: style normalization changes pixels; simplify author styles".into()));
     }
     let mut annotated = normalized.annotated()?;
-    if has_scene_effects(tree.root()) || xml::has_local_references(annotated.source.as_bytes())? {
+    if has_scene_effects(tree.root()) || annotated.has_scene_reference {
         // Resolve instance inheritance, dependencies and original effect bounds
         // before any analysis rewrite, even when no href appears in the source.
         let resolved = tree.serialized();
@@ -80,32 +80,60 @@ impl PreparedScene {
         self.render(&self.annotated.source.rewrite(key, Variant::IsolateStroke)?)
     }
 
-    pub(super) fn text(&self, key: &str) -> Result<IsolatedText<'_>, GuardError> {
+    pub(super) fn text<'a>(
+        &'a self,
+        meta: &'a ElementMeta,
+    ) -> Result<IsolatedText<'a>, GuardError> {
         Ok(IsolatedText {
             scene: self,
-            source: self.annotated.source.rewrite(key, Variant::IsolateText)?,
+            meta,
+            source: self
+                .annotated
+                .source
+                .rewrite(&meta.key, Variant::IsolateText)?,
         })
     }
 }
 
 pub(super) struct IsolatedText<'a> {
     scene: &'a PreparedScene,
+    meta: &'a ElementMeta,
     source: Artwork,
 }
 
 impl IsolatedText<'_> {
+    fn render(&self, source: &Artwork) -> Result<Pixmap, GuardError> {
+        if self.meta.filtered {
+            // Mute only the final text composite. Removing the node would change
+            // group bounds; muting the group would suppress the filter itself.
+            let muted = source.rewrite(&self.meta.key, Variant::MuteText)?;
+            if self
+                .scene
+                .render(&muted)?
+                .pixels()
+                .iter()
+                .any(|p| p.alpha() != 0)
+            {
+                return Err(GuardError(format!(
+                    "unsupported scene analysis: ancestor filter contributes pixels independent of glyph paint for {}; simplify the label's filter",
+                    self.meta.label()
+                )));
+            }
+        }
+        self.scene.render(source)
+    }
+
     pub(super) fn unclipped_alpha(&self) -> Result<u64, GuardError> {
         let unclipped = self.source.rewrite("", Variant::Unclip)?;
-        Ok(alpha_sum(&self.scene.render(&unclipped)?))
+        Ok(alpha_sum(&self.render(&unclipped)?))
     }
 
     pub(super) fn painted(&self) -> Result<Pixmap, GuardError> {
-        self.scene.render(&self.source)
+        self.render(&self.source)
     }
 
     pub(super) fn coverage(&self) -> Result<Pixmap, GuardError> {
-        self.scene
-            .render(&self.source.rewrite("", Variant::TextCoverage)?)
+        self.render(&self.source.rewrite("", Variant::TextCoverage)?)
     }
 }
 
@@ -201,7 +229,7 @@ mod tests {
                 panic!("expected one text label: {content}");
             };
             assert_eq!(label.text, content);
-            let actual = scene.text(&label.key).unwrap().coverage().unwrap();
+            let actual = scene.text(label).unwrap().coverage().unwrap();
             assert!(
                 actual.data() == expected.data(),
                 "full run pixels differ: {content}"

@@ -6,6 +6,7 @@ use crate::{
 pub(crate) mod renderer;
 
 pub(super) struct AnnotatedArtwork {
+    pub(super) has_scene_reference: bool,
     pub(super) source: Artwork,
     pub(super) texts: Vec<ElementMeta>,
     pub(super) candidates: Vec<ElementMeta>,
@@ -30,6 +31,7 @@ impl Artwork {
     pub(super) fn annotated(&self) -> Result<AnnotatedArtwork, GuardError> {
         let annotated = xml::annotate(&self.0)?;
         Ok(AnnotatedArtwork {
+            has_scene_reference: annotated.has_scene_reference,
             source: Self(annotated.source),
             texts: annotated.texts,
             candidates: annotated.candidates,

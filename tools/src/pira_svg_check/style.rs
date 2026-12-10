@@ -169,7 +169,6 @@ pub(super) fn normalize(source: &[u8]) -> Result<Vec<u8>, GuardError> {
     let mut reader = Reader::from_reader(source.as_slice());
     let mut writer = Writer::new(Vec::with_capacity(source.len()));
     let mut index = 0;
-    let mut stack = Vec::new();
     loop {
         let event = reader.read_event().map_err(error)?;
         match event {
@@ -203,20 +202,17 @@ pub(super) fn normalize(source: &[u8]) -> Result<Vec<u8>, GuardError> {
                     rewritten.push_attribute(("style", style.as_str()));
                 }
                 if matches!(event, Event::Start(_)) {
-                    stack.push(index);
                     writer.write_event(Event::Start(rewritten)).map_err(error)?;
+                    if nodes[index].name == "style" {
+                        // Rules have been flattened, but tref can still read the CSS as text.
+                        writer
+                            .write_event(crate::xml::inert_stylesheet_marker())
+                            .map_err(error)?;
+                    }
                 } else {
                     writer.write_event(Event::Empty(rewritten)).map_err(error)?;
                 }
                 index += 1;
-            }
-            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
-                if stack
-                    .last()
-                    .is_some_and(|&index| nodes[index].name == "style") => {}
-            Event::End(end) => {
-                stack.pop();
-                writer.write_event(Event::End(end)).map_err(error)?;
             }
             Event::Eof => break,
             other => writer.write_event(other).map_err(error)?,
