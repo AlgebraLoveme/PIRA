@@ -908,6 +908,64 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(sum("# Implementation\n" in p for p in phases), 1)
         self.assertEqual(sum("REVIEW STAGE ONLY" in p for p in phases), 1)
 
+    def test_combined_cold_resume_requires_retained_review_checkpoint(self):
+        self.env["TEAM_REVIEW_CANDIDATE"] = json.dumps({
+            "status": "needs_decision", "format": "markdown", "content": "Need review scope",
+        })
+        first = self.launch("Review and implement", "--inject-review", "--inject-implement")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        receipt = json.loads(first.stdout)
+        self.assertEqual(receipt["status"], "needs_decision")
+        run = Path(receipt["run_root"])
+        del self.env["TEAM_REVIEW_CANDIDATE"]
+        second = self.access("resume", run.name)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        manifest_path = run / "manifest.json"
+        saved = manifest_path.read_bytes()
+        manifest = json.loads(saved)
+        self.assertEqual(manifest["stage"], "implementation")
+        checkpoint = Path(manifest["review_checkpoint"])
+        self.assertEqual(checkpoint.parent.parent, run / "revisions/000002")
+        content = checkpoint.read_bytes()
+
+        for recorded, data, reason in (
+            (str(checkpoint), None, "inspect managed file"),
+            (str(checkpoint), b"\xff", "checkpoint UTF-8"),
+            (None, content, "missing recorded checkpoint path"),
+            (manifest["result"], content, "not in a managed review artifact directory"),
+        ):
+            with self.subTest(reason=reason):
+                manifest["review_checkpoint"] = recorded
+                manifest_path.write_text(json.dumps(manifest))
+                if data is None:
+                    checkpoint.unlink()
+                else:
+                    checkpoint.write_bytes(data)
+                before = manifest_path.read_bytes()
+                refused = self.access("resume", run.name)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn("retained review checkpoint", refused.stderr)
+                self.assertIn(reason, refused.stderr)
+                self.assertEqual(manifest_path.read_bytes(), before)
+                self.assertFalse((run / "revisions/000003").exists())
+
+        # The existing checkpoint layout and legacy review control remain valid.
+        recorded = str(checkpoint)
+        if os.name == "nt":
+            # Migration can retain the Win32 spelling, while Team uses a verbatim run root.
+            unc = recorded.removeprefix("\\\\?\\UNC\\")
+            recorded = "\\\\" + unc if unc != recorded else recorded.removeprefix("\\\\?\\")
+        manifest["review_checkpoint"] = recorded
+        manifest_path.write_text(json.dumps(manifest))
+        (checkpoint.parent.parent / "candidate.txt").write_text('{"status":"completed","format":"markdown"}')
+        resumed = self.access("resume", run.name)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        latest = self.metadata(json.loads(resumed.stdout))
+        self.assertEqual([a["stage"] for a in latest["attempts"]], ["implementation"])
+        self.assertEqual(latest["review_checkpoint"], recorded)
+        self.assertEqual(checkpoint.read_bytes(), content)
+
     def test_combined_missing_usage_does_not_invent_stage_totals(self):
         self.env["TEAM_NO_USAGE"] = "1"
         result = self.launch("Review and fix", "--inject-review", "--inject-implement", "--output", "answer")
@@ -1099,12 +1157,18 @@ class TeamTests(unittest.TestCase):
         second = self.access("resume", first["run_id"], "--task", "Implement fixes")
         self.assertEqual(second.returncode, 0, second.stderr)
         receipt = json.loads(second.stdout)
+        published = Path(receipt["handoff_path"])
         self.assertEqual(Path(first["handoff_path"]).read_bytes(), original)
-        self.assertEqual((Path(receipt["handoff_path"]).parent.parent / "policy.md").read_bytes(), prefix)
+        self.assertEqual((published.parent.parent / "policy.md").read_bytes(), prefix)
         self.assertNotEqual(first["handoff_path"], receipt["handoff_path"])
-        phase = (Path(receipt["handoff_path"]).parent.parent / "phase.md").read_text()
-        self.assertIn(receipt["handoff_path"], phase)
-        self.assertIn(self.metadata(receipt)["completion_gate"], phase)
+        phase = (published.parent.parent / "phase.md").read_text()
+        contract = json.loads(phase.partition("Latest assignment contract")[2].splitlines()[1])
+        draft = Path(contract["handoff_path"])
+        self.assertNotEqual(draft, published)
+        self.assertEqual(draft.parent, published.parent)
+        self.assertEqual(draft.read_bytes(), b"ANSWER Implement fixes")
+        self.assertEqual(published.read_bytes(), b"ANSWER Implement fixes")
+        self.assertEqual(contract["completion_gate"], self.metadata(receipt)["completion_gate"])
         self.assertNotIn("# Coding technical rules", phase)
 
     def test_missing_gate_rejected_before_launch_or_revision_mutation(self):

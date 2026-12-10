@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const INSTRUCTIONS: &str = include_str!("docs/handoff.md");
@@ -120,26 +121,20 @@ impl Contract {
         }
     }
 
-    pub fn validate_file(&self, candidate: &str, path: &Path) -> Result<Artifact, String> {
+    pub fn validate_submission(&self, candidate: &str, bytes: &[u8]) -> Result<Artifact, String> {
         let (status, format) = Self::control(candidate)?;
         if self.format != "auto" && self.format != format {
             return Err(format!("expected format {}", self.format));
         }
-        let content = read_handoff(path)?;
-        self.validate_content(status, &format, &content)
+        let content = std::str::from_utf8(bytes).map_err(|e| format!("handoff UTF-8: {e}"))?;
+        self.validate_content(status, &format, content)
     }
 
     pub fn control(candidate: &str) -> Result<(&'static str, String), String> {
-        if candidate.len() > 4096 {
-            return Err("control response exceeds 4 KiB".into());
-        }
-        let value: Value =
-            serde_json::from_str(candidate).map_err(|e| format!("control JSON: {e}"))?;
-        let object = value
-            .as_object()
-            .ok_or("control response must be an object")?;
-        if object.len() != 2 {
-            return Err("control requires exactly status and format".into());
+        let value = parse_control(candidate)?;
+        handoff_sha256(&value)?;
+        if value.as_object().unwrap().len() != 3 {
+            return Err("control requires exactly status, format and handoff_sha256".into());
         }
         let status = match value["status"].as_str() {
             Some("completed") => "completed",
@@ -160,9 +155,7 @@ impl Contract {
         format: &str,
         content: &str,
     ) -> Result<Artifact, String> {
-        if content.trim().is_empty() || content.contains('\0') {
-            return Err("content must be nonempty UTF-8 text without NUL".into());
-        }
+        validate_text(content)?;
         match format {
             "json" => {
                 let data: Value =
@@ -214,11 +207,56 @@ impl Contract {
     }
 }
 
-pub fn read_handoff(path: &Path) -> Result<String, String> {
-    String::from_utf8(read_handoff_bytes(path)?).map_err(|e| format!("handoff UTF-8: {e}"))
+fn validate_text(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() || content.contains('\0') {
+        return Err("content must be nonempty UTF-8 text without NUL".into());
+    }
+    Ok(())
 }
 
-pub fn read_handoff_bytes(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn validate_review_checkpoint(path: &Path) -> Result<(), String> {
+    let bytes = read_handoff_bytes(path)?;
+    let content = std::str::from_utf8(&bytes).map_err(|e| format!("checkpoint UTF-8: {e}"))?;
+    validate_text(content)
+}
+
+fn parse_control(candidate: &str) -> Result<Value, String> {
+    if candidate.len() > 4096 {
+        return Err("control response exceeds 4 KiB".into());
+    }
+    let value: Value = serde_json::from_str(candidate).map_err(|e| format!("control JSON: {e}"))?;
+    if !value.is_object() {
+        return Err("control response must be an object".into());
+    }
+    Ok(value)
+}
+
+fn handoff_sha256(control: &Value) -> Result<&str, String> {
+    let hash = control
+        .get("handoff_sha256")
+        .ok_or("missing handoff submission: final control lacks handoff_sha256")?;
+    hash.as_str()
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "invalid handoff submission: handoff_sha256 must be 64 hex digits".into())
+}
+
+pub fn submitted_bytes(candidate: &str, path: &Path) -> Result<Vec<u8>, String> {
+    let control =
+        parse_control(candidate).map_err(|e| format!("invalid handoff submission: {e}"))?;
+    let expected = handoff_sha256(&control)?;
+    let bytes = read_handoff_bytes(path)
+        .map_err(|e| format!("cannot read submitted handoff draft: {e}"))?;
+    let actual: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err("invalid handoff submission: handoff_sha256 does not match draft bytes".into());
+    }
+    Ok(bytes)
+}
+
+fn read_handoff_bytes(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     crate::lifecycle::private_path(path.parent().ok_or("missing handoff directory")?, true)?;
     crate::lifecycle::private_path(path, false)?;
@@ -252,20 +290,25 @@ mod tests {
     use super::*;
     #[test]
     fn control_outcome_is_available_before_handoff_content_validation() {
+        let hash = "0".repeat(64);
         for status in ["completed", "needs_decision", "incomplete"] {
-            let candidate = json!({"status":status,"format":"json"}).to_string();
+            let candidate =
+                json!({"status":status,"format":"json","handoff_sha256":hash}).to_string();
             assert_eq!(
                 Contract::control(&candidate).unwrap(),
                 (status, "json".into())
             );
         }
         for candidate in [
-            "not JSON",
-            r#"{"status":"completed","format":"xml"}"#,
-            r#"{"status":"failed","format":"text"}"#,
-            r#"{"status":"completed","format":"text","extra":true}"#,
+            "not JSON".to_owned(),
+            json!({"status":"completed","format":"text"}).to_string(),
+            json!({"status":"completed","format":"text","handoff_sha256":"invalid"}).to_string(),
+            json!({"status":"completed","format":"xml","handoff_sha256":hash}).to_string(),
+            json!({"status":"failed","format":"text","handoff_sha256":hash}).to_string(),
+            json!({"status":"completed","format":"text","handoff_sha256":hash,"extra":true})
+                .to_string(),
         ] {
-            assert!(Contract::control(candidate).is_err());
+            assert!(Contract::control(&candidate).is_err());
         }
         assert!(
             Contract::control(&" ".repeat(4097))

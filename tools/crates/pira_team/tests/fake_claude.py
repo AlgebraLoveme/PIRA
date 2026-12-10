@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic Claude stream-json peer; never calls a model."""
+import hashlib
 import json, sys, os, threading
 from pathlib import Path
 args=sys.argv[1:]
@@ -9,6 +10,12 @@ def send(value):
     with output_lock:
         print(json.dumps(value), flush=True)
 settings=json.loads(option('--settings'))
+def submit(content):
+    data = content.encode('utf-8')
+    Path(settings['env']['PIRA_TEAM_HANDOFF']).write_bytes(data)
+    return json.dumps({'status': 'completed', 'format': 'text',
+                       'handoff_sha256': hashlib.sha256(data).hexdigest()})
+
 attempt=Path(settings['env']['PIRA_TEAM_ATTEMPT'])
 temporary = Path(settings['env']['TMPDIR'])
 assert temporary.is_dir()
@@ -41,9 +48,8 @@ for line in sys.stdin:
             import subteam_fixture
             def complete_service(status='completed'):
                 handoff = json.loads(os.environ['TEAM_CANDIDATE'])['content']
-                Path(settings['env']['PIRA_TEAM_HANDOFF']).write_text(handoff)
                 send({'type':'result','session_id':session,'subtype':'success','is_error':False,
-                      'result':json.dumps({'status':'completed','format':'text'}),
+                      'result':submit(handoff),
                       'usage':{'input_tokens':2,'cache_read_input_tokens':3,'cache_creation_input_tokens':5,'output_tokens':7}})
                 send({'type':'system','subtype':'session_state_changed','state':'idle','session_id':session})
             shell = dict(os.environ)
@@ -91,6 +97,5 @@ for line in sys.stdin:
             handoff = json.dumps(checks)
         else:
             handoff = json.dumps(history) if task == 'recall' else 'ANSWER ' + task
-        Path(settings['env']['PIRA_TEAM_HANDOFF']).write_text(handoff)
-        send({'type':'result','session_id':('wrong' if task=='wrong-session' else session),'subtype':'success','is_error':task=='error-result','result':json.dumps({'status':'completed','format':'text'}),'usage':{'input_tokens':2,'cache_read_input_tokens':3,'cache_creation_input_tokens':5,'output_tokens':7}})
+        send({'type':'result','session_id':('wrong' if task=='wrong-session' else session),'subtype':'success','is_error':task=='error-result','result':submit(handoff),'usage':{'input_tokens':2,'cache_read_input_tokens':3,'cache_creation_input_tokens':5,'output_tokens':7}})
         send({"type":"system","subtype":"session_state_changed","state":"idle","session_id":session})

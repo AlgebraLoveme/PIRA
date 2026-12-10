@@ -1,5 +1,6 @@
 """No inference: exercise Team through its CLI and synthetic app-server peer."""
 import json
+from pathlib import Path
 import subprocess
 import time
 import unittest
@@ -44,10 +45,77 @@ class GoalLifetimeTests(unittest.TestCase):
         self.assertEqual(peer["turns"], 2)
         self.assertEqual(len(peer["native_turns"]), 1)
         self.assertEqual(len(self.starts(run)), 1)
+        draft = Path(peer["native_turns"][0]["handoff"])
+        publication = Path(json.loads(result.stdout)["handoff_path"])
+        self.assertNotEqual(publication, draft)
+        draft.write_bytes(b"changed draft after settlement")
+        self.assertEqual(publication.read_bytes(), b"ANSWER goal final")
         self.assertEqual(manifest["thread_id"], peer["thread"])
         self.assertEqual(manifest["usage"]["input_tokens"], 34)
         self.assertEqual(manifest["usage"]["output_tokens"], 10)
         self.assertFalse((run / "repair").exists())
+
+    def test_duplicate_lifecycle_events_do_not_readmit_ended_turns(self):
+        for timing in ("gap", "active"):
+            with self.subTest(timing=timing):
+                f = TeamFixture(self.addCleanup)
+                f.env.update(TEAM_GOAL_MODE="continue", TEAM_REPEAT_TURN_EVENTS=timing)
+                result = f.launch("proof with repeated lifecycle notifications")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                run = Path(receipt["run_root"])
+                self.assertEqual(result.stderr.count("pira_team native continuation:"), 1)
+                self.assertEqual(len(self.starts(run)), 1)
+                self.assertEqual(self.peer(run)["turns"], 2)
+                self.assertEqual(receipt["status"], "completed")
+                self.assertEqual(f.access("read", run.name).stdout, "ANSWER goal final")
+
+    def test_unsubmitted_goal_draft_never_becomes_final_or_review_checkpoint(self):
+        for mode, binding, error in (
+            ("continue", "unsubmitted", "final control lacks handoff_sha256"),
+            ("continue", "wrong", "handoff_sha256 does not match draft bytes"),
+            ("stage", "unsubmitted", "final control lacks handoff_sha256"),
+        ):
+            with self.subTest(mode=mode, binding=binding):
+                f = TeamFixture(self.addCleanup)
+                f.env.update(TEAM_GOAL_MODE=mode, TEAM_GOAL_KEEP_DRAFT=binding)
+                flags = ("--inject-review", "--inject-implement") if mode == "stage" else ()
+                result = f.launch("first turn leaves a draft", *flags)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(result.stdout, "")
+                run, = (f.root / "logs").glob("*/manifest.json")
+                manifest = self.manifest(run.parent)
+                self.assertIn(error, manifest["error"])
+                self.assertIsNone(manifest.get("artifact"))
+                self.assertIsNone(manifest.get("review_checkpoint"))
+                peer = self.peer(run.parent)
+                self.assertEqual(peer["turns"], 2)
+                retained = Path(peer["native_turns"][0]["handoff"])
+                self.assertEqual(retained.read_bytes(), b"CHECKPOINT first turn leaves a draft")
+                self.assertEqual(len(self.starts(run.parent)), 1)
+                self.assertFalse((run.parent / "artifacts/handoff").exists())
+                self.assertFalse((run.parent / "artifacts/review-checkpoint.md").exists())
+                self.assertFalse((run.parent / "repair").exists())
+                self.assertFalse((run.parent / "implementation").exists())
+                self.assertNotEqual(f.access("read", run.parent.name).returncode, 0)
+
+    def test_native_successor_can_explicitly_adopt_identical_draft_bytes(self):
+        self.f.env.update(TEAM_GOAL_MODE="continue", TEAM_GOAL_KEEP_DRAFT="adopt")
+        result = self.f.launch("keep these bytes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = self.run_path()
+        self.assertEqual(self.f.access("read", run.name).stdout, "CHECKPOINT keep these bytes")
+        self.assertEqual(self.peer(run)["turns"], 2)
+        self.assertEqual(len(self.starts(run)), 1)
+
+    def test_unattributed_final_message_cannot_submit_draft(self):
+        self.f.env.update(TEAM_GOAL_MODE="continue", TEAM_GOAL_KEEP_DRAFT="unattributed")
+        result = self.f.launch("draft with an unattributed reply")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        run = self.run_path()
+        self.assertEqual(self.peer(run)["turns"], 2)
+        self.assertIsNone(self.manifest(run).get("artifact"))
+        self.assertNotEqual(self.f.access("read", run.name).returncode, 0)
 
     def test_no_goal_is_one_turn_including_older_backend(self):
         self.f.env["TEAM_BAD_BACKEND"] = "no-goals"
@@ -58,9 +126,24 @@ class GoalLifetimeTests(unittest.TestCase):
         self.assertEqual(len(self.starts(run)), 1)
         self.assertFalse(any(r["method"] == "thread/read" for r in self.requests(run)))
         self.assertEqual(self.f.access("read", run.name).stdout, "ANSWER ordinary")
+        published = Path(json.loads(result.stdout)["handoff_path"])
+        old_control = '{"status":"completed","format":"markdown"}'
+        old_policy = (run / "policy.md").read_text() + (
+            "\nWrite to the injected handoff_path. Return exactly status and format: " + old_control
+        )
+        (run / "policy.md").write_text(old_policy)
+        (run / "candidate.txt").write_text(old_control)
         resumed = self.f.access("resume", run.name)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual(self.peer(run)["turns"], 2)
+        second = run / "revisions/000002"
+        self.assertEqual((second / "policy.md").read_text(), old_policy)
+        phase = (second / "phase.md").read_text()
+        self.assertIn("supersedes prior phase/output instructions", phase)
+        self.assertIn("handoff_sha256", phase)
+        self.assertNotEqual(Path(json.loads(resumed.stdout)["handoff_path"]), published)
+        self.assertEqual(published.read_bytes(), b"ANSWER ordinary")
+        self.assertEqual(self.f.access("read", run.name, "candidate.txt").stdout, old_control)
 
     def test_idle_grace_reads_status_preserves_goal_and_taskless_resume_has_no_kickoff(self):
         self.f.env["TEAM_GOAL_MODE"] = "gap"
@@ -91,6 +174,7 @@ class GoalLifetimeTests(unittest.TestCase):
             (run / "revisions/000002/policy.md").read_text() + "\n\n"))
         self.assertTrue(resumption["params"]["baseInstructions"].endswith(
             (run / "revisions/000002/phase.md").read_text()))
+        self.assertIn("handoff_sha256", resumption["params"]["baseInstructions"])
         self.assertEqual(self.f.access("read", run.name).stdout, "ANSWER goal final")
         # Replacing the task while an active goal persists must fail BEFORE resume.
         self.assertEqual(goal["objective"], self.peer(run)["goal"]["objective"])
@@ -333,6 +417,20 @@ class GoalLifetimeTests(unittest.TestCase):
         self.assertEqual(len(self.starts(run)), 2)
         self.assertEqual(len(self.manifest(run)["attempts"]), 2)
         self.assertEqual(self.f.access("read", run.name).stdout, '{"ok":true}')
+
+    def test_unsubmitted_repair_cannot_publish_its_seed_draft(self):
+        self.f.env.update(
+            TEAM_CANDIDATE=self.f.candidate('{"ok":true}', format="text"),
+            TEAM_REPAIRED='{"status":"completed","format":"json"}',
+        )
+        result = self.f.launch("submit JSON", "--format", "json")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        run = self.run_path()
+        manifest = self.manifest(run)
+        self.assertEqual([a["status"] for a in manifest["attempts"]], ["invalid", "invalid"])
+        self.assertIn("final control lacks handoff_sha256", manifest["error"])
+        self.assertFalse((run / "artifacts/handoff.json").exists())
+        self.assertNotEqual(self.f.access("read", run.name).returncode, 0)
 
 
 if __name__ == "__main__":

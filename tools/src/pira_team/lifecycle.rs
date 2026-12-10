@@ -199,6 +199,7 @@ pub(super) fn owner(run: &Path) -> Result<Owner, String> {
 }
 
 const FIX_TASK: &str = include_str!("docs/fix_task.md");
+const REVIEW_CHECKPOINT_NAME: &str = "review-checkpoint.md";
 
 pub fn launch(options: Options) -> Result<(), String> {
     crate::harness::Harness::for_model(&options.model)
@@ -549,6 +550,13 @@ fn existing_inner(
             return Err("goal continuation requires the retained current worker policy; run ordinary taskless resume first; no goal mutation sent".into());
         }
     }
+    if manifest["stage"] == "implementation" {
+        require_retained_review_checkpoint(&run, &manifest).map_err(|error| {
+            format!(
+                "cannot resume implementation without a valid retained review checkpoint: {error}"
+            )
+        })?;
+    }
     if let Some(action) = goal_action {
         // Preflight never admits/reopens a subtree and never mutates the goal.
         // Activation itself happens only in the published, bound runtime below.
@@ -885,6 +893,41 @@ fn settle_revision(run: &Path, manifest: &mut Value) -> Result<(), String> {
     })
 }
 
+fn require_retained_review_checkpoint(run: &Path, manifest: &Value) -> Result<(), String> {
+    let recorded = Path::new(
+        manifest["review_checkpoint"]
+            .as_str()
+            .ok_or("missing recorded checkpoint path")?,
+    );
+    let relative = recorded.strip_prefix(run);
+    #[cfg(windows)]
+    let relative = relative.or_else(|error| {
+        // Store migration may record an ordinary Win32 path instead of the
+        // verbatim path returned by Rust canonicalization.
+        let Some(run) = run.to_str() else {
+            return Err(error);
+        };
+        if let Some(unc) = run.strip_prefix(r"\\?\UNC\") {
+            recorded.strip_prefix(format!(r"\\{unc}"))
+        } else if let Some(disk) = run.strip_prefix(r"\\?\") {
+            recorded.strip_prefix(disk)
+        } else {
+            Err(error)
+        }
+    });
+    let relative = relative.map_err(|_| "checkpoint path is outside its run")?;
+    let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
+    if !matches!(
+        parts.as_slice(),
+        ["artifacts", REVIEW_CHECKPOINT_NAME]
+            | ["revisions", _, "artifacts", REVIEW_CHECKPOINT_NAME]
+    ) {
+        return Err("checkpoint path is not in a managed review artifact directory".into());
+    }
+    let checkpoint = storage::managed_path(run, relative)?;
+    artifact::validate_review_checkpoint(&checkpoint)
+}
+
 // Keep fallible generation separate so every failure returns through revision finalization.
 fn generate_artifact(
     options: &Options,
@@ -932,7 +975,7 @@ fn policy_bundle(
     manifest: &Value,
     review_stage: bool,
 ) -> (String, (bool, bool, bool, bool)) {
-    let mut common = format!("{}\n\n{}", crate::POLICY, artifact::INSTRUCTIONS);
+    let mut common = crate::POLICY.to_owned();
     if options.allow_subteam {
         common.push_str("\n\n");
         common.push_str(crate::subteam::POLICY);
@@ -1021,12 +1064,13 @@ fn generate_stage(
     let artifacts = dir.join("artifacts");
     private_dir(&artifacts).map_err(|e| e.to_string())?;
     let final_handoff = artifacts.join(options.contract.handoff_name());
-    let checkpoint = artifacts.join("review-checkpoint.md");
-    let handoff = if review_stage {
-        &checkpoint
+    let checkpoint = artifacts.join(REVIEW_CHECKPOINT_NAME);
+    let draft_name = if review_stage {
+        REVIEW_CHECKPOINT_NAME
     } else {
-        &final_handoff
+        options.contract.handoff_name()
     };
+    let mut handoff = artifacts.join(format!(".draft-{draft_name}"));
     for store in [&options.ctx_store, &options.dec_store] {
         fs::create_dir_all(store).map_err(|e| format!("create tool store: {e}"))?;
     }
@@ -1078,6 +1122,8 @@ fn generate_stage(
                 initial_policy.exists(),
             )
         };
+        // The submission protocol lives in the current phase, not the retained
+        // policy prefix. A cold goal resume receives this phase before it can run.
         let phase = format!(
             include_str!("docs/assignment_contract.md"),
             migration,
@@ -1094,7 +1140,8 @@ fn generate_stage(
                 include_str!("docs/implementation_stage.md")
             } else {
                 include_str!("docs/edit_authority.md")
-            }
+            },
+            artifact::INSTRUCTIONS,
         );
         create(&attempt_dir.join("policy.md"))?
             .write_all(policy.as_bytes())
@@ -1117,7 +1164,7 @@ fn generate_stage(
             dir: &attempt_dir,
             task: &task,
             manifest,
-            handoff,
+            handoff: &handoff,
             guidance,
             continuation,
         }) {
@@ -1158,16 +1205,27 @@ fn generate_stage(
             manifest["attempts"][attempt]["error"] = json!(error);
             return Err(error);
         }
-        // A checkpoint has its own minimal contract, never the final schema/columns.
-        // Invalid checkpoints fail closed without spending the final format repair.
-        if review_stage && index == 0 && artifact::Contract::control(&candidate)?.0 == "completed" {
-            let checkpoint_contract = artifact::Contract::new("markdown".into(), None, None)?;
-            let result = checkpoint_contract.validate_file(&candidate, handoff)?;
-            manifest["review_checkpoint"] = json!(checkpoint);
-            manifest["attempts"][attempt]["status"] = json!("checkpoint_validated");
-            return Ok(result.content);
-        }
-        match options.contract.validate_file(&candidate, handoff) {
+        let submission = artifact::submitted_bytes(&candidate, &handoff);
+        // A completed review uses a markdown checkpoint, not the final schema or repair.
+        let checkpoint_outcome = review_stage
+            && index == 0
+            && submission.is_ok()
+            && artifact::Contract::control(&candidate)?.0 == "completed";
+        let result = submission.as_ref().map_err(Clone::clone).and_then(|bytes| {
+            if checkpoint_outcome {
+                artifact::Contract::new("markdown".into(), None, None)?
+                    .validate_submission(&candidate, bytes)
+            } else {
+                options.contract.validate_submission(&candidate, bytes)
+            }
+        });
+        match result {
+            Ok(result) if checkpoint_outcome => {
+                publish_handoff(&attempt_dir, &checkpoint, &result.content)?;
+                manifest["review_checkpoint"] = json!(checkpoint);
+                manifest["attempts"][attempt]["status"] = json!("checkpoint_validated");
+                return Ok(result.content);
+            }
             Ok(result) => {
                 if review_stage && result.status == "completed" {
                     return Err(
@@ -1175,12 +1233,7 @@ fn generate_stage(
                     );
                 }
                 let path = &final_handoff;
-                if review_stage {
-                    // Publish only the blocker report, keeping the checkpoint internal.
-                    create(path)?
-                        .write_all(result.content.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                }
+                publish_handoff(&attempt_dir, path, &result.content)?;
                 manifest["attempts"][attempt]["status"] = json!("validated");
                 manifest["result"] = json!(path);
                 manifest["artifact"] = json!(
@@ -1194,9 +1247,9 @@ fn generate_stage(
                 return Ok(result.content);
             }
             Err(error) => {
-                if let Ok(content) = artifact::read_handoff_bytes(handoff) {
+                if let Ok(content) = &submission {
                     create(&attempt_dir.join("rejected-handoff.txt"))?
-                        .write_all(&content)
+                        .write_all(content)
                         .map_err(|e| e.to_string())?;
                 }
                 let diagnostics = attempt_dir.join("validation.json");
@@ -1206,11 +1259,27 @@ fn generate_stage(
                 save_json(&run.join("manifest.json"), manifest)?;
                 if continuation.native_only() {
                     manifest["status"] = json!("incomplete");
-                    return Err("native-only goal handoff failed validation; no ordinary format repair or client turn admitted".into());
+                    return Err(format!(
+                        "native-only goal handoff failed validation: {error}; no ordinary format repair or client turn admitted"
+                    ));
+                }
+                let Ok(bytes) = submission else {
+                    // No bytes selected by this turn are eligible for format repair.
+                    return Err(error);
+                };
+                if checkpoint_outcome {
+                    return Err(error);
                 }
                 if index == 1 {
-                    return Err("artifact validation failed after one repair; inspect candidate and validation.json".into());
+                    return Err(format!(
+                        "artifact validation failed after one repair: {error}; inspect candidate and validation.json"
+                    ));
                 }
+                // Seed from the bound snapshot, not a second read of the mutable draft.
+                handoff = artifacts.join(format!(".repair-{draft_name}"));
+                create(&handoff)?
+                    .write_all(&bytes)
+                    .map_err(|e| e.to_string())?;
                 task = format!(
                     include_str!("docs/repair_task.md"),
                     json!(candidate_path),
@@ -1221,6 +1290,26 @@ fn generate_stage(
         }
     }
     unreachable!()
+}
+
+fn publish_handoff(attempt_dir: &Path, path: &Path, content: &str) -> Result<(), String> {
+    // Only the revision owner publishes. Keep partial writes out of the managed
+    // artifact directory and never replace an existing artifact.
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(format!(
+                "handoff publication path already exists: {}",
+                path.display()
+            ));
+        }
+        Err(error) => return Err(format!("inspect handoff publication path: {error}")),
+    }
+    let staging = attempt_dir.join("handoff-publication.tmp");
+    create(&staging)?
+        .write_all(content.as_bytes())
+        .map_err(|e| e.to_string())?;
+    fs::rename(staging, path).map_err(|e| format!("publish handoff: {e}"))
 }
 
 #[cfg(test)]
@@ -1244,9 +1333,8 @@ mod tests {
                 (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0)
             );
             let mut expected = format!(
-                "{}\n\n{}{}",
+                "{}{}",
                 crate::POLICY,
-                artifact::INSTRUCTIONS,
                 include_str!("docs/ordinary_worker.md")
             );
             for (enabled, text) in [

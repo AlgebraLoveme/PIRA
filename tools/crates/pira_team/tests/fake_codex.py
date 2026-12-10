@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic protocol peer, not a model; all writes simulate runtime metadata."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -226,6 +227,7 @@ def goal_update(status):
 def native_goal_start():
     global active, due, goal_turns, task, repair
     assert active is None
+    previous = str(state["turns"])
     goal_turns += 1
     state["turns"] += 1
     active = str(state["turns"])
@@ -240,6 +242,9 @@ def native_goal_start():
         due = None
         return
     notify("turn/started", {"turn": {"id": active, "status": "inProgress"}})
+    if os.environ.get("TEAM_REPEAT_TURN_EVENTS") == "active":
+        notify("turn/started", {"turnId": previous, "turn": {"id": previous, "status": "inProgress"}})
+        notify("turn/completed", {"turnId": previous, "turn": {"id": previous, "status": "completed"}})
     # Control mode stays silent until steer/interrupt. Status mode deliberately
     # runs longer than the admission grace; this is not a running-turn timeout.
     due = None if goal_mode == "control" or os.environ.get("TEAM_GOAL_HOLD_SUCCESSOR") else time.monotonic() + (5.4 if goal_mode == "status-active" else .001)
@@ -328,21 +333,32 @@ def finish(status="completed"):
                 candidate["content"] = json.dumps(results)
             if os.environ.get("TEAM_CANDIDATE"):
                 candidate = json.loads(os.environ["TEAM_CANDIDATE"])
-            if handoff.name == "review-checkpoint.md" and os.environ.get("TEAM_REVIEW_CANDIDATE"):
+            if handoff.name.endswith("review-checkpoint.md") and os.environ.get("TEAM_REVIEW_CANDIDATE"):
                 candidate = json.loads(os.environ["TEAM_REVIEW_CANDIDATE"])
             if repair and os.environ.get("TEAM_REPAIRED"):
                 candidate = json.loads(os.environ["TEAM_REPAIRED"])
             if isinstance(candidate, dict) and "content" in candidate:
+                keep_draft = os.environ.get("TEAM_GOAL_KEEP_DRAFT") if goal_turns > 1 else None
+                content = candidate["content"].encode("utf-8")
                 if os.environ.get("TEAM_HANDOFF_SYMLINK"):
                     if not handoff.is_symlink(): handoff.symlink_to(os.environ["TEAM_HANDOFF_SYMLINK"])
                 elif os.environ.get("TEAM_HANDOFF_HARDLINK"):
                     if not handoff.exists(): os.link(os.environ["TEAM_HANDOFF_HARDLINK"], handoff)
-                elif not os.environ.get("TEAM_SKIP_HANDOFF"):
-                    handoff.write_text(candidate["content"])
-                final = json.dumps({"status":candidate.get("status", "completed"), "format":candidate["format"]})
+                elif not os.environ.get("TEAM_SKIP_HANDOFF") and not keep_draft:
+                    handoff.write_bytes(content)
+                control = {"status": candidate.get("status", "completed"), "format": candidate["format"]}
+                if keep_draft in ("adopt", "unattributed"):
+                    control["handoff_sha256"] = hashlib.sha256(handoff.read_bytes()).hexdigest().upper()
+                elif keep_draft != "unsubmitted":
+                    control["handoff_sha256"] = hashlib.sha256(content).hexdigest()
+                final = json.dumps(control)
             else:
                 final = candidate if isinstance(candidate, str) else json.dumps(candidate)
-            notify("item/completed", {"item":{"type":"agentMessage", "phase":"final_answer", "text":final}})
+            item = {"type": "agentMessage", "phase": "final_answer", "text": final}
+            if goal_turns > 1 and os.environ.get("TEAM_GOAL_KEEP_DRAFT") == "unattributed":
+                send({"method": "item/completed", "params": {"threadId": state["thread"], "item": item}})
+            else:
+                notify("item/completed", {"item": item})
     state_path.write_text(json.dumps(state))
     turn = {"id": active, "status": "failed" if status == "capacity" else status}
     if status == "capacity":
@@ -354,6 +370,9 @@ def finish(status="completed"):
             or (error_stage == "repair" and repair)):
         turn["error"] = {"message": "fixture native completion error"}
     notify("turn/completed", {"turn": turn})
+    if status == "completed" and os.environ.get("TEAM_REPEAT_TURN_EVENTS") == "gap":
+        notify("turn/started", {"turn": {"id": active, "status": "inProgress"}})
+        notify("turn/completed", {"turn": turn})
     active, due = None, None
     if status == "completed" and goal_turns == 1:
         if goal_mode == "exit":

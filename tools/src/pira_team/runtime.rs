@@ -1102,7 +1102,9 @@ impl Server {
         }
         match value["method"].as_str() {
             Some("item/completed")
-                if p["item"]["type"] == "agentMessage"
+                // Thread-scoped usage is valid, but a handoff must name a turn.
+                if p["turnId"].as_str().is_some_and(|id| !id.is_empty())
+                    && p["item"]["type"] == "agentMessage"
                     && (p["item"]["phase"].is_null() || p["item"]["phase"] == "final_answer") =>
             {
                 self.text = p["item"]["text"].as_str().map(str::to_owned);

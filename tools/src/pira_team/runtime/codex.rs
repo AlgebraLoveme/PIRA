@@ -1,5 +1,6 @@
 //! Codex native app-server turn protocol.
 use super::*;
+use std::collections::HashSet;
 
 // PIRA: readiness threshold, not proof that native continuation is permanently
 // suppressed. Only between turns; a running turn has no lifetime deadline.
@@ -227,7 +228,9 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
         let mut idle_outcome: Option<(String, Option<String>)> = None;
         let mut goal_read = None;
         let mut metadata_deadline: Option<Instant> = None;
+        let mut admitted_turns = HashSet::new();
         if !turn_id.is_empty() {
+            admitted_turns.insert(turn_id.clone());
             server.turn_id = Some(turn_id.clone());
             manifest["active_turn"] = json!(turn_id);
             lifecycle::save_json(&run.join("manifest.json"), manifest)?;
@@ -714,7 +717,8 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             let id = p["turn"]["id"]
                                 .as_str()
                                 .ok_or("missing native continuation turn ID")?;
-                            if id == turn_id {
+                            // Clearing the active target does not make an ended turn new.
+                            if id == turn_id || admitted_turns.contains(id) {
                                 continue;
                             }
                             if (!goal_engaged
@@ -736,6 +740,7 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             deferred_terminal = None;
                             final_control_deadline = None;
                             turn_id = id.to_owned();
+                            admitted_turns.insert(turn_id.clone());
                             between = None;
                             idle_outcome = None;
                             // Outstanding metadata replies describe the previous
@@ -749,7 +754,9 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                             endpoint.activate(&turn_id)?;
                             crate::notice(format_args!("pira_team native continuation: {turn_id}"));
                         }
-                        Some("turn/completed") if p["turn"]["id"] == turn_id => {
+                        Some("turn/completed")
+                            if !turn_id.is_empty() && p["turn"]["id"] == turn_id =>
+                        {
                             let native = p["turn"]["status"].as_str().unwrap_or("failed");
                             let status = stopping.map(|s| s.0).unwrap_or(native).to_owned();
                             let error = (!p["turn"]["error"].is_null())

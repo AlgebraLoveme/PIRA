@@ -74,8 +74,11 @@ No rollback/merge is automatic; failure/interruption may leave partial edits.
 --code-review and --allow-fix are deprecated aliases with no permission/eligibility gate;
 explicit task instructions prevail. --navigation nav remains accepted; shell is deprecated.
 
-The launcher gives the worker a direct file path in artifacts/ for its handoff. Each resume
-has a new immutable-by-contract revision artifact. Default stdout is a JSON receipt with
+The worker writes to a draft in artifacts/. For final handoffs and review checkpoints,
+the settling turn must submit the draft's SHA-256 in its control response. It may
+explicitly select unchanged bytes; an interim draft alone is never eligible. Team
+publishes a separate snapshot of the validated bytes. Each resume uses a new draft
+and a new publication path, preserving earlier handoffs. Default stdout is a JSON receipt with
 only run_id, status, run_root and handoff_path. --output answer prints exact
 handoff bytes. Nothing is automatically published into the project workspace.
 If final stdout delivery fails, run/resume exits 1 after owner cleanup without

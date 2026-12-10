@@ -57,9 +57,12 @@ invocation; use interrupt for a hung worker. Failure can leave partial edits.
 Team follows an active Codex goal across turns. If no continuation starts within
 five seconds and Codex is still idle, Team reports incomplete and retains the
 goal for resume. This check does not limit a running turn.
-The JSON receipt contains run_id, status, run_root, and handoff_path. Format checks
-validate delivery/format, not findings or completion. At most one format repair
-preserves substantive work. needs_decision/incomplete bypass schema/columns.
+The worker's handoff_path is a draft. Only the settling turn can submit its exact
+bytes, including for a review checkpoint. An unsubmitted draft cannot publish or
+start implementation. The JSON receipt contains run_id, status, run_root, and the
+published handoff_path. At most one repair fixes a submitted draft's format, not
+its substance. Checks do not verify findings or completion. needs_decision and
+incomplete bypass schema/columns.
 Final stdout delivery failure exits 1 after cleanup; the retained outcome and
 handoff remain available through read. Warnings are best-effort on stderr.
 
@@ -147,6 +150,8 @@ overridden; caller defaults are not reapplied. Current verified caller permissio
 still apply. Resume retains guidance and stage; standalone runs do not become
 staged retroactively. Format, cwd, and label are not resume options.
 Resume an active Codex goal without a replacement task or execution changes.
+Resume uses a new draft and publishes to a new revision path; earlier handoffs
+remain unchanged.
 Concurrent resumes or unsettled running state fail closed. --timeout is rejected.
 Inspect partial work and external effects before explicit resume. See help recovery
 for guarded settlement and legacy migration, and help remote for retained routes.

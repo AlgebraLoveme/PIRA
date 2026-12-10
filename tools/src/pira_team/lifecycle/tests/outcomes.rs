@@ -2,11 +2,13 @@
 fn settlement_tree_read_failure_rejects_validated_completion() {
     let (_dir, run, mut manifest, _) = resume_fixture();
     let prior = fs::read(run.join("revisions/000001/manifest.json")).unwrap();
-    let handoff = run.join("handoff");
-    fs::write(&handoff, "valid report").unwrap();
     let result = artifact::Contract::new("text".into(), None, None)
         .unwrap()
-        .validate_file(r#"{"status":"completed","format":"text"}"#, &handoff)
+        .validate_submission(
+            &json!({"status":"completed","format":"text","handoff_sha256":"0".repeat(64)})
+                .to_string(),
+            b"valid report",
+        )
         .unwrap();
     manifest["status"] = json!(result.status);
     assert_eq!(manifest["status"], "completed");
