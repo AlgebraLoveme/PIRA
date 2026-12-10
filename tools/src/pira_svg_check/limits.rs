@@ -21,7 +21,8 @@ fn surface(width: f64, height: f64, kind: &str) -> Result<(), GuardError> {
 // Read dimensions only, never invoke a pixel decoder here. Check the frame as
 // well as the canvas for container formats; malformed small images retain the
 // renderer's existing omission behavior except unsafe WebP chunk lengths.
-pub(super) fn raster(data: &[u8]) -> Result<(), GuardError> {
+// On success, report whether the signature is a supported raster (for MIME sniffing).
+pub(super) fn raster(data: &[u8]) -> Result<bool, GuardError> {
     fn le16(b: &[u8]) -> u32 {
         u16::from_le_bytes([b[0], b[1]]) as u32
     }
@@ -42,7 +43,7 @@ pub(super) fn raster(data: &[u8]) -> Result<(), GuardError> {
         }
     } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
         if data.len() < 13 {
-            return Ok(());
+            return Ok(true);
         }
         check(le16(&data[6..8]), le16(&data[8..10]))?;
         let mut i = 13
@@ -145,8 +146,10 @@ pub(super) fn raster(data: &[u8]) -> Result<(), GuardError> {
                 chunks = rest;
             }
         }
+    } else {
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn tree(tree: &usvg::Tree, scale: f32, canvas: (u32, u32)) -> Result<(), GuardError> {
@@ -271,6 +274,22 @@ pub(super) fn tree(tree: &usvg::Tree, scale: f32, canvas: (u32, u32)) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raster_signatures_report_recognition_independently_of_mime() {
+        for signature in [
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            b"GIF87a",
+            b"GIF89a",
+            b"\xff\xd8",
+            b"RIFF\0\0\0\0WEBP",
+        ] {
+            assert!(raster(signature).unwrap(), "{signature:?}");
+        }
+        for other in [b"<svg/>".as_slice(), b"RIFF\0\0\0\0WAVE", b"GIF89"] {
+            assert!(!raster(other).unwrap(), "{other:?}");
+        }
+    }
 
     #[test]
     fn raster_dimensions_are_bounded_before_any_pixel_decode() {

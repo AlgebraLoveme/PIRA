@@ -492,6 +492,21 @@ fn clipping_loss_is_independent_of_declaration_location_and_references() {
     }
 }
 
+// A successful parse alone could leave no glyphs. Force a warning that
+// requires measured coverage for the same, supported text run.
+fn assert_measured_text(path: &Path, config: &Config, source: &str, content: &str) {
+    let faint = source.replace("<text ", "<text fill='#eee' ");
+    std::fs::write(path, faint).unwrap();
+    let report = analyze_file(path, config).unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.code == "low-contrast" && w.text.as_deref() == Some(content)),
+        "{content}: {report:?}"
+    );
+}
+
 #[test]
 fn isolated_fonts_require_inventory_and_report_missing_selection_and_glyphs() {
     use resvg::usvg::fontdb::Database;
@@ -519,14 +534,41 @@ fn isolated_fonts_require_inventory_and_report_missing_selection_and_glyphs() {
     // in this mode. Like the existing rendering tests, this test needs host fonts.
     let mut database = Database::new();
     database.load_system_fonts();
-    let face = database
+    // Establish support independently of analyze_file, using only the bytes
+    // that will be copied (a collection can contain more than one face).
+    let (family, bytes) = database
         .faces()
-        .next()
-        .expect("render tests require a system font");
-    let family = face.families[0].0.clone();
-    let bytes = database
-        .with_face_data(face.id, |data, _| data.to_vec())
-        .unwrap();
+        .find_map(|face| {
+            let family = &face.families.first()?.0;
+            let bytes = database.with_face_data(face.id, |data, _| data.to_vec())?;
+            let mut options = resvg::usvg::Options::default();
+            options.fontdb_mut().load_font_data(bytes.clone());
+            let source = svg(&quick_xml::escape::escape(family), "Hello");
+            let tree = resvg::usvg::Tree::from_str(&source, &options).ok()?;
+            let [resvg::usvg::Node::Text(text)] = tree.root().children() else {
+                return None;
+            };
+            let mut covered = String::new();
+            for glyph in text
+                .layouted()
+                .iter()
+                .flat_map(|span| &span.positioned_glyphs)
+            {
+                if glyph.id.0 == 0
+                    || !tree
+                        .fontdb()
+                        .face(glyph.font)?
+                        .families
+                        .iter()
+                        .any(|(name, _)| name == family)
+                {
+                    return None;
+                }
+                covered.push_str(&glyph.text);
+            }
+            (covered == "Hello").then(|| (family.clone(), bytes))
+        })
+        .expect("render tests require an installed font that shapes Hello");
     std::fs::write(directory.join("font.ttf"), bytes).unwrap();
     let mut isolated_database = Database::new();
     isolated_database.load_fonts_dir(&directory);
@@ -583,6 +625,7 @@ fn isolated_fonts_require_inventory_and_report_missing_selection_and_glyphs() {
             .unwrap()
             .contains("cannot read isolated font directory")
     );
+    assert_measured_text(&path, &config, &svg(&family, "Hello"), "Hello");
     std::fs::write(&path, svg(&family, "Hello &#x10FFFF;")).unwrap();
     assert!(
         analyze_file(&path, &config)
@@ -690,7 +733,9 @@ fn isolated_final_shaping_rejects_unresolved_complex_clusters() {
             )
         };
         std::fs::write(&path, svg(content)).unwrap();
-        assert!(analyze_file(&path, &config).is_ok(), "covered {content}");
+        let covered = analyze_file(&path, &config);
+        assert!(covered.is_ok(), "covered {content}: {covered:?}");
+        assert_measured_text(&path, &config, &svg(content), content);
         std::fs::write(&path, svg(&format!("{content} &#x10FFFF;"))).unwrap();
         let error = analyze_file(&path, &config).unwrap_err().to_string();
         assert!(
@@ -699,6 +744,14 @@ fn isolated_final_shaping_rejects_unresolved_complex_clusters() {
                 && error.contains("--font-dir"),
             "{content}: {error}"
         );
+        // The pattern case below uses exactly this run and already requires
+        // final-glyph rejection. The attributed codepoints need not be identical.
+        if content == "لا" {
+            assert!(
+                error.contains("unresolved shaped glyph"),
+                "{content}: {error}"
+            );
+        }
     }
     // Text in paint/dependency subtrees must be validated too, not only labels.
     std::fs::write(&path, "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='100'><defs><pattern id='p' patternUnits='userSpaceOnUse' width='300' height='100'><text x='20' y='50' font-size='24' font-family='Georgia'>لا &#x10FFFF;</text></pattern></defs><rect width='300' height='100' fill='url(#p)'/></svg>").unwrap();

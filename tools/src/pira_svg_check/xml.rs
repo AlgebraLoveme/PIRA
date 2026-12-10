@@ -100,7 +100,10 @@ pub(crate) fn render_depth(source: &[u8], parent_depth: usize) -> Result<usize, 
 // Include containment as well as references: a referenced subtree can itself
 // reference another definition. Definitions are entered by reference, not by
 // ordinary painting. Inheritable paints must also be checked in their consumers.
-pub(crate) fn reference_depth(source: &[u8], parent_depth: usize) -> Result<usize, GuardError> {
+pub(crate) fn normalized_reference_depth(
+    normalized: &[u8],
+    parent_depth: usize,
+) -> Result<usize, GuardError> {
     use std::collections::HashMap;
     const PROPERTIES: &[&str] = &[
         "fill",
@@ -112,8 +115,7 @@ pub(crate) fn reference_depth(source: &[u8], parent_depth: usize) -> Result<usiz
         "marker-mid",
         "marker-end",
     ];
-    let normalized = crate::style::normalize(source)?;
-    let mut reader = quick_xml::Reader::from_reader(normalized.as_slice());
+    let mut reader = quick_xml::Reader::from_reader(normalized);
     let mut stack: Vec<usize> = Vec::new();
     let mut edges: Vec<Vec<usize>> = Vec::new();
     let mut links: Vec<Vec<String>> = Vec::new();
@@ -382,14 +384,14 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
     let mut defs_depth = 0_usize;
     let mut text_depth = 0_usize;
     let mut node_count = 0_usize;
-    let mut keys = HashSet::new();
 
     loop {
         let event = reader
             .read_event_into(&mut buffer)
             .map_err(|error| GuardError(format!("invalid SVG XML: {error}")))?;
+        let empty = matches!(event, Event::Empty(_));
         match event {
-            Event::Start(element) => {
+            Event::Start(element) | Event::Empty(element) => {
                 node_count += 1;
                 check_node_limit(node_count)?;
                 let mut name = svg_name(element.name(), &reader)?;
@@ -400,11 +402,6 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
                 let target = target_kind(&name, inside_defs, text_depth);
                 let (rewritten, meta) = annotate_element(element, target, node_count, &reader)?;
                 let text_index = if let Some(meta) = meta {
-                    if !keys.insert(meta.key.clone()) {
-                        return Err(GuardError(
-                            "duplicate internal PIRA SVG check key".to_string(),
-                        ));
-                    }
                     if name == "text" {
                         texts.push(meta);
                         Some(texts.len() - 1)
@@ -415,41 +412,26 @@ pub(crate) fn annotate(source: &[u8]) -> Result<AnnotatedSvg, GuardError> {
                 } else {
                     None
                 };
-                writer
-                    .write_event(Event::Start(rewritten))
-                    .map_err(write_error)?;
-                stack.push(Frame {
-                    name: name.clone(),
-                    started_target: false,
-                    text_index,
-                });
-                if is_definition_container(&name) {
-                    defs_depth += 1;
-                }
-                if name == "text" {
-                    text_depth += 1;
-                }
-            }
-            Event::Empty(element) => {
-                node_count += 1;
-                check_node_limit(node_count)?;
-                let mut name = svg_name(element.name(), &reader)?;
-                if stack.last().is_some_and(|frame| frame.name.is_empty()) {
-                    name.clear();
-                }
-                let inside_defs = defs_depth > 0 || is_definition_container(&name);
-                let target = target_kind(&name, inside_defs, text_depth);
-                let (rewritten, meta) = annotate_element(element, target, node_count, &reader)?;
-                if let Some(meta) = meta {
-                    if name == "text" {
-                        texts.push(meta);
-                    } else {
-                        candidates.push(meta);
+                if empty {
+                    writer
+                        .write_event(Event::Empty(rewritten))
+                        .map_err(write_error)?;
+                } else {
+                    writer
+                        .write_event(Event::Start(rewritten))
+                        .map_err(write_error)?;
+                    if is_definition_container(&name) {
+                        defs_depth += 1;
                     }
+                    if name == "text" {
+                        text_depth += 1;
+                    }
+                    stack.push(Frame {
+                        name,
+                        started_target: false,
+                        text_index,
+                    });
                 }
-                writer
-                    .write_event(Event::Empty(rewritten))
-                    .map_err(write_error)?;
             }
             Event::Text(text) => {
                 if let Some(index) = stack
@@ -554,8 +536,9 @@ pub(crate) fn rewrite(
         let event = reader
             .read_event_into(&mut buffer)
             .map_err(|error| GuardError(format!("cannot rewrite SVG variant: {error}")))?;
+        let empty = matches!(event, Event::Empty(_));
         match event {
-            Event::Start(element) => {
+            Event::Start(element) | Event::Empty(element) => {
                 node_count += 1;
                 let mut name = svg_name(element.name(), &reader)?;
                 if stack.last().is_some_and(|frame| frame.name.is_empty()) {
@@ -574,43 +557,26 @@ pub(crate) fn rewrite(
                     variant,
                 );
                 let rewritten = with_style(element, style.as_deref(), &reader)?;
-                writer
-                    .write_event(Event::Start(rewritten))
-                    .map_err(write_error)?;
-                stack.push(Frame {
-                    name: name.clone(),
-                    started_target: is_target,
-                    text_index: None,
-                });
-                if is_definition_container(&name) {
-                    defs_depth += 1;
+                if empty {
+                    writer
+                        .write_event(Event::Empty(rewritten))
+                        .map_err(write_error)?;
+                } else {
+                    writer
+                        .write_event(Event::Start(rewritten))
+                        .map_err(write_error)?;
+                    if is_definition_container(&name) {
+                        defs_depth += 1;
+                    }
+                    if is_target {
+                        target_depth += 1;
+                    }
+                    stack.push(Frame {
+                        name,
+                        started_target: is_target,
+                        text_index: None,
+                    });
                 }
-                if is_target {
-                    target_depth += 1;
-                }
-            }
-            Event::Empty(element) => {
-                node_count += 1;
-                let mut name = svg_name(element.name(), &reader)?;
-                if stack.last().is_some_and(|frame| frame.name.is_empty()) {
-                    name.clear();
-                }
-                let is_target = attribute_value(&element, KEY_ATTRIBUTE, &reader)?.as_deref()
-                    == Some(target_key);
-                let inside_defs = defs_depth > 0 || is_definition_container(&name);
-                let inside_target = target_depth > 0 || is_target;
-                let style = variant_style(
-                    &name,
-                    inside_defs,
-                    inside_target,
-                    is_target,
-                    target_path.contains(&node_count),
-                    variant,
-                );
-                let rewritten = with_style(element, style.as_deref(), &reader)?;
-                writer
-                    .write_event(Event::Empty(rewritten))
-                    .map_err(write_error)?;
             }
             Event::End(end) => {
                 let frame = stack
@@ -1040,7 +1006,7 @@ mod tests {
                 "<svg xmlns='http://www.w3.org/2000/svg'><defs><{tag} id='a'><rect {property}='url(#b)'/></{tag}><{tag} id='b'><rect {property}='url(#c)'/></{tag}><{tag} id='c'><rect {property}='url(#a)'/></{tag}></defs></svg>"
             );
             assert!(
-                super::reference_depth(source.as_bytes(), 0)
+                crate::artwork::reference_depth(source.as_bytes(), 0)
                     .unwrap_err()
                     .to_string()
                     .contains("reference cycle"),
@@ -1060,7 +1026,7 @@ mod tests {
                 body.to_string()
             };
             let source = format!("<svg xmlns='http://www.w3.org/2000/svg'>{body}</svg>");
-            let result = super::reference_depth(source.as_bytes(), 0);
+            let result = crate::artwork::reference_depth(source.as_bytes(), 0);
             assert!(
                 result
                     .as_ref()
@@ -1087,23 +1053,23 @@ mod tests {
                 count - 1
             )
         };
-        assert!(super::reference_depth(chain(12).as_bytes(), 0).is_ok());
+        assert!(crate::artwork::reference_depth(chain(12).as_bytes(), 0).is_ok());
         assert!(
-            super::reference_depth(chain(24).as_bytes(), 0)
+            crate::artwork::reference_depth(chain(24).as_bytes(), 0)
                 .unwrap_err()
                 .to_string()
                 .contains("reference traversal limit")
         );
         assert!(
-            super::reference_depth(chain(12).as_bytes(), 40)
+            crate::artwork::reference_depth(chain(12).as_bytes(), 40)
                 .unwrap_err()
                 .to_string()
                 .contains("reference traversal limit")
         );
         let ordinary = b"<svg xmlns='http://www.w3.org/2000/svg' fill='url(#p)'><defs><pattern id='p'><rect fill='red'/></pattern></defs><rect/><a id='a' href='#a'><text>Link</text></a></svg>";
-        assert!(super::reference_depth(ordinary, 0).is_ok());
+        assert!(crate::artwork::reference_depth(ordinary, 0).is_ok());
         let overridden = b"<svg xmlns='http://www.w3.org/2000/svg'><style>#a {fill:url(#a);fill:black}</style><rect id='a'/></svg>";
-        assert!(super::reference_depth(overridden, 0).is_ok());
+        assert!(crate::artwork::reference_depth(overridden, 0).is_ok());
     }
 
     #[test]

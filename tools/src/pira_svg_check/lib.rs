@@ -1,9 +1,12 @@
+mod artwork;
 mod css;
 mod limits;
+mod scene;
 mod style;
 mod xml;
 
-use resvg::tiny_skia::{Pixmap, Transform};
+use resvg::tiny_skia::Pixmap;
+#[cfg(test)]
 use resvg::usvg;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -12,9 +15,13 @@ use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use crate::xml::{AnnotatedSvg, ElementMeta, Variant};
+#[cfg(test)]
+use artwork::renderer::Renderer;
+use scene::PreparedScene;
+use xml::ElementMeta;
+#[cfg(test)]
+use xml::Variant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_PIXELS: u64 = 16_000_000;
@@ -122,239 +129,6 @@ struct TextRegion {
     protected_bounds: Bounds,
 }
 
-struct Renderer {
-    fontdb: Arc<usvg::fontdb::Database>,
-    scale: f32,
-    isolated_fonts: bool,
-}
-
-impl Renderer {
-    fn new(config: &Config) -> Self {
-        let mut database = usvg::fontdb::Database::new();
-        if !config.isolated_fonts {
-            database.load_system_fonts();
-        }
-        for directory in &config.font_dirs {
-            database.load_fonts_dir(directory);
-        }
-        Self {
-            fontdb: Arc::new(database),
-            scale: config.scale,
-            isolated_fonts: config.isolated_fonts,
-        }
-    }
-
-    fn parse(&self, source: &[u8]) -> Result<usvg::Tree, GuardError> {
-        let depth = xml::render_depth(source, 0)?.max(xml::reference_depth(source, 0)?);
-        let resource_state = Mutex::new((depth, 0_usize, None));
-        let data_resolver = usvg::ImageHrefResolver::default_data_resolver();
-        let issues = Mutex::new(Vec::new());
-        let select = usvg::FontResolver::default_font_selector();
-        let fallback = usvg::FontResolver::default_fallback_selector();
-        let resolver = usvg::FontResolver {
-            select_font: Box::new(|font, db| {
-                let id = select(font, db).filter(|id| {
-                    if !self.isolated_fonts {
-                        return true;
-                    }
-                    let face = db.face(*id).unwrap();
-                    font.families().iter().any(|family| {
-                        use usvg::fontdb::Family;
-                        let family = match family {
-                            usvg::FontFamily::Named(name) => Family::Name(name),
-                            usvg::FontFamily::Serif => Family::Serif,
-                            usvg::FontFamily::SansSerif => Family::SansSerif,
-                            usvg::FontFamily::Monospace => Family::Monospace,
-                            usvg::FontFamily::Cursive => Family::Cursive,
-                            usvg::FontFamily::Fantasy => Family::Fantasy,
-                        };
-                        face.families
-                            .iter()
-                            .any(|(name, _)| name == db.family_name(&family))
-                    })
-                });
-                if self.isolated_fonts && id.is_none() {
-                    issues
-                        .lock()
-                        .unwrap()
-                        .push(format!("missing font family {:?}", font.families()));
-                }
-                id
-            }),
-            select_fallback: Box::new(|ch, used, db| {
-                let id = fallback(ch, used, db);
-                if self.isolated_fonts && id.is_none() {
-                    issues
-                        .lock()
-                        .unwrap()
-                        .push(format!("missing glyph U+{:04X}", u32::from(ch)));
-                }
-                id
-            }),
-        };
-        let options = usvg::Options {
-            font_resolver: resolver,
-            fontdb: self.fontdb.clone(),
-            resources_dir: None,
-            // A fragment or malformed data URL must never become a cwd-relative
-            // filename. usvg resolves supported scene fragments before this hook.
-            image_href_resolver: usvg::ImageHrefResolver {
-                resolve_string: Box::new(|_, _| None),
-                resolve_data: Box::new(|mime, data, options| {
-                    // text/plain is also sniffed as SVG by usvg, except for these
-                    // supported raster signatures. Other MIME types never parse XML.
-                    let raster = data.starts_with(b"\x89PNG\r\n\x1a\n")
-                        || data.starts_with(b"\xff\xd8")
-                        || data.starts_with(b"GIF87a")
-                        || data.starts_with(b"GIF89a")
-                        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"));
-                    if mime != "image/svg+xml" && (mime != "text/plain" || raster) {
-                        if let Err(error) = limits::raster(&data) {
-                            resource_state.lock().unwrap().2 = Some(error);
-                            return None;
-                        }
-                        return data_resolver(mime, data, options);
-                    }
-                    let (parent_depth, layers) = {
-                        let state = resource_state.lock().unwrap();
-                        (state.0, state.1)
-                    };
-                    let checked = if layers >= 4 {
-                        Err(GuardError(
-                            "SVG exceeds the embedded SVG nesting limit (4)".into(),
-                        ))
-                    } else {
-                        xml::render_depth(&data, parent_depth).and_then(|depth| {
-                            xml::validate_resources(&data)?;
-                            let depth = depth.max(xml::reference_depth(&data, parent_depth)?);
-                            Ok((depth, xml::renderer_source(&data)?))
-                        })
-                    };
-                    let (depth, data) = match checked {
-                        Ok(checked) => checked,
-                        Err(error) => {
-                            resource_state.lock().unwrap().2 = Some(error);
-                            return None;
-                        }
-                    };
-                    {
-                        let mut state = resource_state.lock().unwrap();
-                        state.0 = depth;
-                        state.1 = layers + 1;
-                    }
-                    let image = data_resolver(mime, data.into(), options);
-                    let mut state = resource_state.lock().unwrap();
-                    state.0 = parent_depth;
-                    state.1 = layers;
-                    image
-                }),
-            },
-            ..usvg::Options::default()
-        };
-        let source = xml::renderer_source(source)?;
-        let tree = usvg::Tree::from_data(&source, &options)
-            .map_err(|error| GuardError(format!("cannot parse SVG for rendering: {error}")))?;
-        if let Some(error) = resource_state.lock().unwrap().2.take() {
-            return Err(error);
-        }
-        let issues = issues.lock().unwrap();
-        if !issues.is_empty() {
-            return Err(GuardError(format!(
-                "isolated fonts: {}; supply matching fonts with --font-dir",
-                issues.join("; ")
-            )));
-        }
-        if self.isolated_fonts {
-            validate_glyphs(tree.root())?;
-        }
-        Ok(tree)
-    }
-
-    fn render(&self, source: &[u8], canvas: Option<(u32, u32)>) -> Result<Pixmap, GuardError> {
-        self.render_tree(&self.parse(source)?, canvas)
-    }
-
-    fn render_tree(
-        &self,
-        tree: &usvg::Tree,
-        canvas: Option<(u32, u32)>,
-    ) -> Result<Pixmap, GuardError> {
-        // Keep the original raster extent without changing SVG viewport coordinates.
-        let (width, height) = canvas.unwrap_or_else(|| {
-            (
-                (tree.size().width() * self.scale).ceil() as u32,
-                (tree.size().height() * self.scale).ceil() as u32,
-            )
-        });
-        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return Err(GuardError(
-                "rendered SVG exceeds the pixel limit".to_string(),
-            ));
-        }
-        limits::tree(tree, self.scale, (width, height))?;
-        let mut pixmap = Pixmap::new(width, height)
-            .ok_or_else(|| GuardError("cannot allocate SVG render buffer".to_string()))?;
-        resvg::render(
-            tree,
-            Transform::from_scale(self.scale, self.scale),
-            &mut pixmap.as_mut(),
-        );
-        Ok(pixmap)
-    }
-}
-
-// A fallback callback can succeed while usvg abandons reshaping. Check the
-// actual positioned output, not the availability of a candidate font.
-fn validate_glyphs(group: &usvg::Group) -> Result<(), GuardError> {
-    for node in group.children() {
-        match node {
-            usvg::Node::Text(text) => {
-                for span in text.layouted() {
-                    for glyph in &span.positioned_glyphs {
-                        if glyph.id.0 == 0 {
-                            let codepoints = if glyph.text.is_empty() {
-                                "cluster not attributed by renderer".to_string()
-                            } else {
-                                glyph
-                                    .text
-                                    .chars()
-                                    .map(|ch| format!("U+{:04X}", u32::from(ch)))
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            };
-                            return Err(GuardError(format!(
-                                "isolated fonts: unresolved shaped glyph ({codepoints}); supply a font covering the entire text run with --font-dir or simplify its shaping"
-                            )));
-                        }
-                    }
-                }
-            }
-            usvg::Node::Group(child) => validate_glyphs(child)?,
-            _ => {}
-        }
-        let mut result = Ok(());
-        node.subroots(|root| {
-            if result.is_ok() {
-                result = validate_glyphs(root);
-            }
-        });
-        result?;
-    }
-    Ok(())
-}
-
-// Source variants cannot preserve effects whose coordinates depend on the
-// original group bounds. usvg's writer serializes their resolved geometry.
-fn has_scene_effects(group: &usvg::Group) -> bool {
-    group.clip_path().is_some()
-        || group.mask().is_some()
-        || !group.filters().is_empty()
-        || group.children().iter().any(|node| match node {
-            usvg::Node::Group(child) => has_scene_effects(child),
-            _ => false,
-        })
-}
-
 /// Analyze SVG input, returning advisory warnings or an input, font, resource, or unsupported-analysis error.
 pub fn analyze_file(path: &Path, config: &Config) -> Result<Report, GuardError> {
     analyze_with_mask_budget(path, config, MAX_TEXT_MASK_BYTES)
@@ -370,37 +144,13 @@ fn analyze_with_mask_budget(
         .map_err(|error| GuardError(format!("cannot read {}: {error}", path.display())))?;
     let source = read_svg(file, config.max_svg_bytes)
         .map_err(|error| GuardError(format!("cannot read {}: {error}", path.display())))?;
-    xml::validate_resources(&source)?;
-    // Match author selectors before introducing any bookkeeping or overrides.
-    let renderer = Renderer::new(config);
-    let tree = renderer.parse(&source)?;
-    let final_image = renderer.render_tree(&tree, None)?;
-    let canvas = Some((final_image.width(), final_image.height()));
-    let normalized = style::normalize(&source)?;
-    if renderer.render(&normalized, canvas)?.data() != final_image.data() {
-        return Err(GuardError("unsupported scene analysis: style normalization changes pixels; simplify author styles".into()));
-    }
-    let mut annotated = xml::annotate(&normalized)?;
-    if has_scene_effects(tree.root()) || xml::has_local_references(&annotated.source)? {
-        // Resolve instance inheritance, dependencies and original effect bounds
-        // before any analysis rewrite, even when no href appears in the source.
-        let resolved = tree.to_string(&usvg::WriteOptions {
-            preserve_text: true,
-            ..usvg::WriteOptions::default()
-        });
-        let resolved_image = renderer.render(resolved.as_bytes(), canvas)?;
-        if resolved_image.data() != final_image.data() {
-            return Err(GuardError("unsupported scene analysis: renderer serialization changes pixels; simplify the artwork or its text/effects".into()));
-        }
-        annotated = xml::annotate(resolved.as_bytes())?;
-    }
-    drop(tree);
-    let variant_source = &annotated.source;
+    let scene = scene::prepare(source, config)?;
+    let final_image = &scene.baseline;
     let mut warnings = Vec::new();
     let mut regions = Vec::new();
     let mut retained_mask_bytes = 0;
 
-    if annotated.texts.is_empty() {
+    if scene.texts().is_empty() {
         warnings.push(warning(
             "no-semantic-text",
             "No visible semantic <text> elements were found.",
@@ -410,16 +160,14 @@ fn analyze_with_mask_budget(
         ));
     }
 
-    for meta in &annotated.texts {
+    for meta in scene.texts() {
         // PIRA: bound full-canvas text masks, not total RSS. Cropped masks are
         // a possible upgrade if this conservative allocation ceiling is too low.
         let next_mask_bytes =
             checked_mask_bytes(retained_mask_bytes, final_image.data().len(), mask_budget)?;
-        let isolated = xml::rewrite(variant_source, &meta.key, Variant::IsolateText)?;
-        // Sequential probes preserve the retained-plus-next-mask resource envelope.
-        let unclipped = xml::rewrite(&isolated, "", Variant::Unclip)?;
-        let unclipped_alpha = alpha_sum(&renderer.render(&unclipped, canvas)?);
-        let mask = renderer.render(&isolated, canvas)?;
+        let isolated = scene.text(&meta.key)?;
+        let unclipped_alpha = isolated.unclipped_alpha()?;
+        let mask = isolated.painted()?;
         if unclipped_alpha > alpha_sum(&mask) {
             warnings.push(warning(
                 "text-clipped",
@@ -429,7 +177,7 @@ fn analyze_with_mask_budget(
                 None,
             ));
         }
-        ensure_same_size(&final_image, &mask)?;
+        ensure_same_size(final_image, &mask)?;
         let maximum_alpha = mask
             .data()
             .chunks_exact(4)
@@ -451,8 +199,7 @@ fn analyze_with_mask_budget(
         // alpha cannot define glyph cores when spans have different opacities.
         // Drop it before the coverage render to preserve retained-plus-next bytes.
         drop(mask);
-        let coverage = xml::rewrite(&isolated, "", Variant::TextCoverage)?;
-        let mask = renderer.render(&coverage, canvas)?;
+        let mask = isolated.coverage()?;
         let maximum_alpha = mask
             .data()
             .chunks_exact(4)
@@ -485,14 +232,9 @@ fn analyze_with_mask_budget(
             ));
         }
 
-        let removed_source = xml::rewrite(variant_source, &meta.key, Variant::Remove)?;
-        let without_text = renderer.render(
-            &removed_source,
-            Some((final_image.width(), final_image.height())),
-        )?;
-        ensure_same_size(&final_image, &without_text)?;
+        let without_text = scene.without(&meta.key)?;
         let (low_fraction, minimum) = contrast_summary(
-            &final_image,
+            final_image,
             &without_text,
             &mask,
             core_threshold,
@@ -523,14 +265,7 @@ fn analyze_with_mask_budget(
     }
 
     warnings.extend(text_overlap_warnings(&regions));
-    warnings.extend(stroke_intrusion_warnings(
-        &annotated,
-        variant_source,
-        &regions,
-        &final_image,
-        &renderer,
-        config,
-    )?);
+    warnings.extend(stroke_intrusion_warnings(&scene, &regions, config)?);
     deduplicate(&mut warnings);
     let status = if warnings.is_empty() {
         "clear"
@@ -617,23 +352,16 @@ fn validate_config(config: &Config) -> Result<(), GuardError> {
 }
 
 fn stroke_intrusion_warnings(
-    annotated: &AnnotatedSvg,
-    variant_source: &[u8],
+    scene: &PreparedScene,
     regions: &[TextRegion],
-    final_image: &Pixmap,
-    renderer: &Renderer,
     config: &Config,
 ) -> Result<Vec<GuardWarning>, GuardError> {
     let mut warnings = Vec::new();
     if regions.is_empty() {
         return Ok(warnings);
     }
-    for candidate in &annotated.candidates {
-        let isolated_source = xml::rewrite(variant_source, &candidate.key, Variant::IsolateStroke)?;
-        let stroke = renderer.render(
-            &isolated_source,
-            Some((final_image.width(), final_image.height())),
-        )?;
+    for candidate in scene.candidates() {
+        let stroke = scene.stroke(&candidate.key)?;
         let Some(stroke_bounds) = alpha_bounds(&stroke, 24) else {
             continue;
         };
@@ -644,16 +372,11 @@ fn stroke_intrusion_warnings(
         if nearby.is_empty() {
             continue;
         }
-        let removed_source = xml::rewrite(variant_source, &candidate.key, Variant::Remove)?;
-        let without_candidate = renderer.render(
-            &removed_source,
-            Some((final_image.width(), final_image.height())),
-        )?;
-        ensure_same_size(final_image, &without_candidate)?;
+        let without_candidate = scene.without(&candidate.key)?;
         for region in nearby {
             if let Some(reason) = stroke_intrusion_reason(
                 &stroke,
-                final_image,
+                &scene.baseline,
                 &without_candidate,
                 region,
                 config.crossing_ratio,
@@ -1062,6 +785,7 @@ System fonts are loaded by default. Unsupported scene analysis and missing isola
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artwork::renderer::tests::{font_backed_budget_fixture, with_available_font};
     use std::io::Cursor;
 
     #[test]
@@ -1073,7 +797,7 @@ mod tests {
         });
         let cycle = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><defs><clipPath id='a' clip-path='url(#b)'><rect width='10' height='10'/></clipPath><clipPath id='b' clip-path='url(#c)'><rect width='10' height='10'/></clipPath><clipPath id='c' clip-path='url(#a)'><rect width='10' height='10'/></clipPath></defs><rect width='10' height='10' clip-path='url(#a)'/></svg>";
         // Establish rejection before exercising the wired parser entry point.
-        assert!(xml::reference_depth(cycle.as_bytes(), 0).is_err());
+        assert!(artwork::reference_depth(cycle.as_bytes(), 0).is_err());
         assert!(
             renderer
                 .parse(cycle.as_bytes())
@@ -1529,93 +1253,6 @@ mod tests {
         assert_eq!(checked_mask_bytes(4, 4, 8).unwrap(), 8);
         assert!(checked_mask_bytes(4, 4, 7).is_err());
         assert!(checked_mask_bytes(usize::MAX, 1, usize::MAX).is_err());
-    }
-
-    // Mask accounting depends on visible glyphs, not the host's default family
-    // alias. This selects actual installed faces; it never skips the test.
-    fn with_available_font(source: &str, renderer: &Renderer) -> Result<String, String> {
-        for face in renderer.fontdb.faces() {
-            for (family, _) in &face.families {
-                let family = quick_xml::escape::escape(family);
-                let source = source.replace("<text ", &format!("<text font-family=\"{family}\" "));
-                if let Ok(image) = renderer.render(source.as_bytes(), None)
-                    && alpha_sum(&image) > 0
-                {
-                    return Ok(source);
-                }
-            }
-        }
-        Err(format!(
-            "SVG render tests require a usable installed font: loaded faces={}, default family={}, serif mapping={}. On Debian/Ubuntu provision fontconfig and fonts-dejavu-core before cargo test; do not skip mask-budget tests.",
-            renderer.fontdb.len(),
-            usvg::Options::default().font_family,
-            renderer.fontdb.family_name(&usvg::fontdb::Family::Serif)
-        ))
-    }
-
-    fn font_backed_budget_fixture(name: &str) -> PathBuf {
-        let source = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures")
-                .join(name),
-        )
-        .unwrap();
-        let mut renderer = Renderer::new(&Config::default());
-        // Validate the named family and final glyph coverage, not fallback to an
-        // unrelated host default. The test database was intentionally discovered.
-        renderer.isolated_fonts = true;
-        let source =
-            with_available_font(&source, &renderer).unwrap_or_else(|error| panic!("{error}"));
-        let path =
-            std::env::temp_dir().join(format!("pira-svg-budget-{}-{name}", std::process::id()));
-        fs::write(&path, source).unwrap();
-        path
-    }
-
-    #[test]
-    fn font_prerequisite_distinguishes_empty_inventory_from_unmapped_defaults() {
-        let source = include_str!("../../crates/pira_svg_check/tests/fixtures/two_labels.svg");
-        let empty = Renderer {
-            fontdb: Arc::new(usvg::fontdb::Database::new()),
-            scale: 1.0,
-            isolated_fonts: false,
-        };
-        assert_eq!(
-            alpha_sum(&empty.render(source.as_bytes(), None).unwrap()),
-            0
-        );
-        assert!(
-            with_available_font(source, &empty)
-                .unwrap_err()
-                .contains("loaded faces=0")
-        );
-
-        let mut renderer = Renderer::new(&Config::default());
-        let database = Arc::make_mut(&mut renderer.fontdb);
-        let defaults: Vec<_> = database
-            .faces()
-            .filter(|face| {
-                face.families
-                    .iter()
-                    .any(|(name, _)| name == "Times New Roman")
-            })
-            .map(|face| face.id)
-            .collect();
-        for id in defaults {
-            database.remove_face(id);
-        }
-        database.set_serif_family("PiraUnavailableDefault");
-        // Reproduce the same transparent masks with a NONEMPTY font database.
-        // A font-count check alone would not establish the CI prerequisite.
-        assert_eq!(
-            alpha_sum(&renderer.render(source.as_bytes(), None).unwrap()),
-            0
-        );
-        renderer.isolated_fonts = true;
-        let explicit =
-            with_available_font(source, &renderer).unwrap_or_else(|error| panic!("{error}"));
-        assert!(!renderer.fontdb.is_empty());
-        assert!(alpha_sum(&renderer.render(explicit.as_bytes(), None).unwrap()) > 0);
     }
 
     #[test]
