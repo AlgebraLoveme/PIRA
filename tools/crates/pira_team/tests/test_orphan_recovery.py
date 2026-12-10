@@ -458,7 +458,9 @@ class OrphanRecoveryTests(unittest.TestCase):
             if os.name == "nt":
                 self.keep_windows_schema_job_open(manifest["attempts"][-1]["logs"])
             process.kill()
-            self.wait(process)
+            # The paused schema may hold the pipe writers open after the
+            # launcher exits. Cleanup drains them after releasing the schema.
+            process.wait(timeout=15)
             original = (path / "manifest.json").read_bytes()
             result = self.root_command("interrupt", run)
             self.assertNotEqual(result.returncode, 0)

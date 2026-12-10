@@ -14,14 +14,15 @@ class RetainedOutcomeTests(unittest.TestCase):
         # Only the temporary peer is changed. The watcher still reads a healthy
         # tree; the final settlement cannot open its lock after validation.
         peer = self.f.root / "codex"
-        original = peer.read_text()
-        needle = '    notify("turn/completed", {"turn": turn})'
-        self.assertEqual(original.count(needle), 1)
-        peer.write_text(original.replace(needle, '''    if status == "completed" and task == "settlement-failure":
+        lines = peer.read_text().splitlines(keepends=True)
+        needle = '    notify("turn/completed", {"turn": turn})\n'
+        self.assertEqual(lines.count(needle), 1)
+        lines.insert(lines.index(needle), '''    if status == "completed" and task == "settlement-failure":
         lock = home.parent / "tree.lock"
         lock.unlink()
         lock.mkdir()
-''' + needle))
+''')
+        peer.write_text("".join(lines))
         process, active_run, _ = self.f.start_control_fixture(extra=("--allow-subteam",))
         steered = self.f.access("steer", active_run.name,
                                 "--task", "settlement-failure")
