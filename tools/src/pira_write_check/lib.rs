@@ -1,5 +1,7 @@
 //! Literal English lexical review markers, not semantic judgments or rewrites.
+mod report;
 use regex::Regex;
+use report::{ReportView, WarningView, emit};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -58,61 +60,10 @@ pub struct Report {
     pub errors: Vec<InputError>,
 }
 
-// CLI reports share each matched line and borrow lexicon strings, so input files
-// can be dropped after scanning. Public owned structs remain API-compatible.
-#[derive(Serialize)]
-struct OccurrenceView<'a> {
-    column: usize,
-    span: String,
-    marker: &'a str,
-    category: &'a str,
-}
-#[derive(Serialize)]
-struct WarningView<'a> {
-    #[serde(serialize_with = "serialize_shared_str")]
-    path: Rc<str>,
-    line: usize,
-    column: usize,
-    span: String,
-    #[serde(serialize_with = "serialize_shared_str")]
-    context: Rc<str>,
-    matches: Vec<OccurrenceView<'a>>,
-    prompt: &'static str,
-}
-#[derive(Serialize)]
-struct ReportView<'a> {
-    advisory: &'static str,
-    warnings: Vec<WarningView<'a>>,
-    errors: Vec<InputError>,
-}
-fn serialize_shared_str<S: serde::Serializer>(
-    value: &Rc<str>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(value)
-}
-
-impl From<WarningView<'_>> for Warning {
-    fn from(view: WarningView<'_>) -> Self {
-        Self {
-            path: view.path.as_ref().into(),
-            line: view.line,
-            column: view.column,
-            span: view.span,
-            context: view.context.as_ref().into(),
-            matches: view
-                .matches
-                .into_iter()
-                .map(|hit| Occurrence {
-                    column: hit.column,
-                    span: hit.span,
-                    marker: hit.marker.into(),
-                    category: hit.category.into(),
-                })
-                .collect(),
-            prompt: view.prompt,
-        }
-    }
+struct LineHit<'a> {
+    start: usize,
+    end: usize,
+    cue: &'a Cue,
 }
 
 fn literal_expression(marker: &str) -> String {
@@ -203,68 +154,41 @@ impl Lexicon {
         let mut warnings = Vec::new();
         // PIRA: raw lines, not Markdown or semantic cue scope. No context exemptions.
         for (index, line) in source_lines(text).into_iter().enumerate() {
-            let mut context = None;
-            let mut hits = Vec::new();
-            for cue in &self.cues {
-                let mut offset = 0;
-                while let Some(found) = cue.expression.find_at(line, offset) {
-                    let start = found.start();
-                    let end = found.end();
-                    if !self.is_word(line[..start].chars().next_back())
-                        && !self.is_word(line[end..].chars().next())
-                    {
-                        hits.push((start, end, cue));
-                    }
-                    // Advance from the start, not end: retain self-overlapping phrases.
-                    offset = start + line[start..].chars().next().unwrap().len_utf8();
-                }
-            }
-            hits.sort_by(|a, b| {
-                (&a.0, &a.2.category, &a.2.marker).cmp(&(&b.0, &b.2.category, &b.2.marker))
-            });
-            let mut group: Option<WarningView<'_>> = None;
-            let mut group_end = 0;
-            let mut previous_start = 0;
-            let mut column = 1;
-            for (start, end, cue) in hits {
-                // Sorted starts let us count each Unicode scalar prefix once,
-                // rather than rescanning from the line start for every hit.
-                column += line[previous_start..start].chars().count();
-                previous_start = start;
-                let hit = OccurrenceView {
-                    column,
-                    span: line[start..end].into(),
-                    marker: &cue.marker,
-                    category: &cue.category,
-                };
-                if group.is_none() || start >= group_end {
-                    if let Some(previous) = group.take() {
-                        warnings.push(previous);
-                    }
-                    group_end = end;
-                    group = Some(WarningView {
-                        path: Rc::clone(&path),
-                        line: index + 1,
-                        column,
-                        span: hit.span.clone(),
-                        context: Rc::clone(context.get_or_insert_with(|| Rc::from(line))),
-                        matches: vec![hit],
-                        prompt: PROMPT,
-                    });
-                } else {
-                    // Append only the newly covered bytes, including UTF-8 and spacing.
-                    if end > group_end {
-                        group.as_mut().unwrap().span.push_str(&line[group_end..end]);
-                        group_end = end;
-                    }
-                    group.as_mut().unwrap().matches.push(hit);
-                }
-            }
-            if let Some(previous) = group {
-                warnings.push(previous);
-            }
+            report::append_line(
+                &mut warnings,
+                &path,
+                index + 1,
+                line,
+                self.ordered_hits(line),
+            );
         }
         warnings
+    }
+
+    fn ordered_hits(&self, line: &str) -> Vec<LineHit<'_>> {
+        let mut hits = Vec::new();
+        for cue in &self.cues {
+            let mut offset = 0;
+            while let Some(found) = cue.expression.find_at(line, offset) {
+                let start = found.start();
+                let end = found.end();
+                if !self.is_word(line[..start].chars().next_back())
+                    && !self.is_word(line[end..].chars().next())
+                {
+                    hits.push(LineHit { start, end, cue });
+                }
+                // Advance from the start, not end: retain self-overlapping phrases.
+                offset = start + line[start..].chars().next().unwrap().len_utf8();
+            }
+        }
+        hits.sort_by(|a, b| {
+            (a.start, &a.cue.category, &a.cue.marker).cmp(&(
+                b.start,
+                &b.cue.category,
+                &b.cue.marker,
+            ))
+        });
+        hits
     }
 }
 
@@ -349,50 +273,6 @@ fn quote(value: &str) -> io::Result<String> {
     }
     Ok(output)
 }
-fn emit(report: &ReportView<'_>, json: bool, output: &mut dyn Write) -> io::Result<()> {
-    if json {
-        serde_json::to_writer_pretty(&mut *output, report).map_err(io::Error::other)?;
-        return writeln!(output);
-    }
-    for warning in &report.warnings {
-        writeln!(
-            output,
-            "{}:{}:{}: {}: {}",
-            quote(&warning.path)?,
-            warning.line,
-            warning.column,
-            quote(&warning.span)?,
-            warning.prompt
-        )?;
-        for hit in &warning.matches {
-            let category = quote(&hit.category)?;
-            writeln!(
-                output,
-                "  column {} [{}] {} (marker: {})",
-                hit.column,
-                &category[1..category.len() - 1],
-                quote(&hit.span)?,
-                quote(&hit.marker)?
-            )?;
-        }
-        writeln!(output, "  context: {}", quote(&warning.context)?)?;
-    }
-    for error in &report.errors {
-        writeln!(
-            output,
-            "{}: input error: {}",
-            quote(&error.path)?,
-            quote(&error.reason)?
-        )?;
-    }
-    let count: usize = report.warnings.iter().map(|w| w.matches.len()).sum();
-    writeln!(
-        output,
-        "{count} marker occurrence(s), {} review group(s), {} input error(s). {ADVISORY}",
-        report.warnings.len(),
-        report.errors.len()
-    )
-}
 fn usage_error(reason: &str, diagnostics: &mut dyn Write) -> io::Result<i32> {
     writeln!(
         diagnostics,
@@ -435,6 +315,40 @@ fn run_inner(
     output: &mut dyn Write,
     diagnostics: &mut dyn Write,
 ) -> io::Result<i32> {
+    match parse_args(args)? {
+        Action::Help => {
+            write!(
+                output,
+                "pira_write_check {VERSION}\n\n{}",
+                include_str!("help.md")
+            )?;
+            Ok(0)
+        }
+        Action::Version => {
+            writeln!(output, "pira_write_check {VERSION}")?;
+            Ok(0)
+        }
+        Action::UsageError(reason) => usage_error(&reason, diagnostics),
+        Action::Scan {
+            json,
+            lexicon,
+            files,
+        } => scan(json, lexicon, files, output),
+    }
+}
+
+enum Action {
+    Help,
+    Version,
+    UsageError(String),
+    Scan {
+        json: bool,
+        lexicon: Option<String>,
+        files: Vec<String>,
+    },
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
     let mut args = args.into_iter().skip(1);
     let mut json = false;
     let mut lexicon = None;
@@ -442,46 +356,53 @@ fn run_inner(
     let mut options = true;
     while let Some(arg) = args.next() {
         let Some(arg) = arg.to_str() else {
-            return usage_error("arguments must be valid Unicode", diagnostics);
+            return Ok(Action::UsageError("arguments must be valid Unicode".into()));
         };
         match arg {
             "--" if options => options = false,
-            "--help" | "-h" if options => {
-                write!(
-                    output,
-                    "pira_write_check {VERSION}\n\n{}",
-                    include_str!("help.md")
-                )?;
-                return Ok(0);
-            }
-            "--version" | "-V" if options => {
-                writeln!(output, "pira_write_check {VERSION}")?;
-                return Ok(0);
-            }
+            "--help" | "-h" if options => return Ok(Action::Help),
+            "--version" | "-V" if options => return Ok(Action::Version),
             "--json" if options => json = true,
             "--lexicon" if options => {
                 let Some(path) = args.next() else {
-                    return usage_error("--lexicon requires a file", diagnostics);
+                    return Ok(Action::UsageError("--lexicon requires a file".into()));
                 };
                 let Some(path) = path.to_str() else {
-                    return usage_error("lexicon path must be valid Unicode", diagnostics);
+                    return Ok(Action::UsageError(
+                        "lexicon path must be valid Unicode".into(),
+                    ));
                 };
                 lexicon = Some(path.to_owned());
             }
             _ if options && arg.starts_with("--lexicon=") => lexicon = Some(arg[10..].into()),
             _ if options && arg.starts_with('-') => {
                 let escaped = quote(arg)?;
-                return usage_error(
-                    &format!("unknown option: {}", &escaped[1..escaped.len() - 1]),
-                    diagnostics,
-                );
+                return Ok(Action::UsageError(format!(
+                    "unknown option: {}",
+                    &escaped[1..escaped.len() - 1]
+                )));
             }
             _ => files.push(arg.to_owned()),
         }
     }
     if files.is_empty() {
-        return usage_error("at least one explicit FILE is required", diagnostics);
+        return Ok(Action::UsageError(
+            "at least one explicit FILE is required".into(),
+        ));
     }
+    Ok(Action::Scan {
+        json,
+        lexicon,
+        files,
+    })
+}
+
+fn scan(
+    json: bool,
+    lexicon: Option<String>,
+    files: Vec<String>,
+    output: &mut dyn Write,
+) -> io::Result<i32> {
     let cues = lexicon.as_ref().map_or_else(
         || Lexicon::parse(DEFAULT_LEXICON),
         |path| read_file(path).and_then(|s| Lexicon::parse(&s)),
