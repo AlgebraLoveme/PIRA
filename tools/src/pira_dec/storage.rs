@@ -200,7 +200,7 @@ impl<'a> StagedRecord<'a> {
 impl Drop for StagedRecord<'_> {
     fn drop(&mut self) {
         if !self.published {
-            let _ = fs::remove_file(self.path);
+            util::discard_file(self.path);
         }
     }
 }
@@ -434,6 +434,9 @@ fn publish_with_cleanup(
 
 fn effective_store_dir(option: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = option {
+        if path.as_os_str().is_empty() {
+            return Err("--store-dir must not be empty".into());
+        }
         return Ok(path.to_path_buf());
     }
     // An empty variable is unset, matching pira_team's store resolution.
@@ -441,11 +444,11 @@ fn effective_store_dir(option: Option<&Path>) -> Result<PathBuf, String> {
         return Ok(PathBuf::from(path));
     }
     #[cfg(target_os = "windows")]
-    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(path) = std::env::var_os("LOCALAPPDATA").filter(|base| !base.is_empty()) {
         return Ok(PathBuf::from(path).join("PIRA").join("decision"));
     }
     #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").filter(|base| !base.is_empty()) {
         return Ok(PathBuf::from(home)
             .join("Library")
             .join("Application Support")
@@ -460,7 +463,7 @@ fn effective_store_dir(option: Option<&Path>) -> Result<PathBuf, String> {
         {
             return Ok(path.join("pira").join("decision"));
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|base| !base.is_empty()) {
             return Ok(PathBuf::from(home)
                 .join(".local")
                 .join("share")
@@ -1032,6 +1035,55 @@ mod tests {
         assert!(publish_no_clobber(&staged, &destination).is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"original");
         assert_eq!(fs::read(&staged).unwrap(), b"new");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn discarded_stage_warns_only_on_cleanup_failure_and_preserves_publish_error() {
+        const CASE: &str = "PIRA_DEC_TEST_DISCARDED_STAGE_CASE";
+        if let Some(case) = std::env::var_os(CASE) {
+            let sandbox = Sandbox::new();
+            let path = sandbox.0.join("staged.tmp");
+            let stage = StagedRecord::write(&path, b"owned").unwrap();
+            fs::remove_file(&path).unwrap();
+            if case == "unlink-fails" {
+                // A directory at the owned name makes remove_file fail on all
+                // supported platforms, independent of privileges and timing.
+                fs::create_dir(&path).unwrap();
+            }
+            let destination = sandbox.0.join("missing-parent").join("record");
+            let error = stage.publish(&destination).unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "cannot atomically publish {} using a hard link:",
+                    destination.display()
+                )),
+                "{error}"
+            );
+            assert!(!destination.exists());
+            assert_eq!(path.is_dir(), case == "unlink-fails");
+            return;
+        }
+
+        // Capture the real Drop diagnostic without redirecting other tests' stderr.
+        for case in ["unlink-fails", "already-absent"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "storage::tests::discarded_stage_warns_only_on_cleanup_failure_and_preserves_publish_error"])
+                .env(CASE, case)
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            if case == "unlink-fails" {
+                assert!(
+                    stderr.starts_with("pira_dec: warning: cannot discard "),
+                    "{stderr:?}"
+                );
+                assert!(stderr.contains("staged.tmp: "), "{stderr:?}");
+            } else {
+                assert!(stderr.is_empty(), "{stderr:?}");
+            }
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

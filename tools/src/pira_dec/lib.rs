@@ -309,7 +309,7 @@ fn parse_time_window(
     }
     // Records have millisecond precision. Ceiling both bounds preserves >= and <
     // membership, but window validity must be checked before rounding.
-    let ceil_ms = |time: jiff::Timestamp| ((time.as_nanosecond() + 999_999) / 1_000_000) as u64;
+    let ceil_ms = |time: jiff::SignedDuration| ((time.as_nanos() + 999_999) / 1_000_000) as u64;
     Ok((since_time.map(ceil_ms), until_time.map(ceil_ms)))
 }
 

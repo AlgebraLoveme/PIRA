@@ -22,26 +22,42 @@ pub fn now_ms() -> Result<u64, String> {
     Ok(millis)
 }
 
-pub fn parse_time_bound(value: &str, now_ms: u64) -> Result<jiff::Timestamp, String> {
+pub fn parse_time_bound(value: &str, now_ms: u64) -> Result<jiff::SignedDuration, String> {
     if value == "now" {
-        return jiff::Timestamp::from_millisecond(now_ms as i64).map_err(|e| e.to_string());
+        return Ok(jiff::SignedDuration::from_millis(now_ms as i64));
     }
     if let Some((amount, multiplier)) = parse_age(value)? {
         let age_ms = amount
             .checked_mul(multiplier)
             .ok_or_else(|| format!("search time {value:?} is too large"))?;
-        return jiff::Timestamp::from_millisecond(now_ms.saturating_sub(age_ms) as i64)
-            .map_err(|e| e.to_string());
+        return Ok(jiff::SignedDuration::from_millis(
+            now_ms.saturating_sub(age_ms) as i64,
+        ));
     }
-    let timestamp = value.parse::<jiff::Timestamp>().map_err(|_| {
+    // Jiff reserves the last day of 9999 for zone-offset conversions. Parse
+    // that year as the preceding (also non-leap) year, then restore the exact
+    // UTC duration. The same parser still validates the time, offset and suffix.
+    let shifted = value
+        .strip_prefix("9999")
+        .map(|rest| format!("9998{rest}"))
+        .or_else(|| {
+            value
+                .strip_prefix("+009999")
+                .map(|rest| format!("+009998{rest}"))
+        });
+    let parsed = shifted.as_deref().unwrap_or(value).parse::<jiff::Timestamp>().map_err(|_| {
         format!(
             "search time {value:?} must be RFC 3339, `now`, or a relative age such as 30m, 24h, or 7d"
         )
     })?;
-    if timestamp.as_nanosecond() < 0 {
+    let mut timestamp = parsed.duration_since(jiff::Timestamp::UNIX_EPOCH);
+    if shifted.is_some() {
+        timestamp += jiff::SignedDuration::from_hours(365 * 24);
+    }
+    if timestamp.as_nanos() < 0 {
         return Err("search timestamps before 1970 are unsupported".into());
     }
-    let millis = timestamp.as_millisecond() as u64;
+    let millis = timestamp.as_millis() as u64;
     validate_timestamp(millis)?;
     Ok(timestamp)
 }
@@ -306,6 +322,25 @@ pub fn check_private_file(_file: &std::fs::File) -> Result<(), String> {
 }
 
 pub fn write_private_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_private_new_with(
+        path,
+        |file| {
+            check_private_file(file)?;
+            file.write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| error.to_string())
+        },
+        |path| fs::remove_file(path),
+        stderr_line,
+    )
+}
+
+fn write_private_new_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+    warn: impl FnOnce(std::fmt::Arguments<'_>),
+) -> Result<(), String> {
     require_write_support()?;
     #[cfg(windows)]
     let opened = crate::windows::create_new_file(path);
@@ -327,17 +362,28 @@ pub fn write_private_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
             format!("create output {}: {error}", path.display())
         }
     })?;
-    let result = check_private_file(&file).and_then(|()| {
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| error.to_string())
-    });
+    let result = write(&mut file);
     drop(file);
     if let Err(error) = result {
-        let _ = fs::remove_file(path);
+        report_discard(path, remove(path), warn);
         return Err(format!("write output {}: {error}", path.display()));
     }
     Ok(())
+}
+
+pub(crate) fn discard_file(path: &Path) {
+    report_discard(path, fs::remove_file(path), stderr_line);
+}
+
+fn report_discard(path: &Path, result: io::Result<()>, warn: impl FnOnce(std::fmt::Arguments<'_>)) {
+    if let Err(error) = result
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        warn(format_args!(
+            "pira_dec: warning: cannot discard {}: {error}",
+            escape_diagnostic(&path.display().to_string())
+        ));
+    }
 }
 
 fn output_error(error: io::Error) -> String {
@@ -491,21 +537,48 @@ mod tests {
             ("1w", 604_800_000),
         ] {
             assert_eq!(
-                parse_time_bound(age, now).unwrap().as_millisecond(),
-                (now - milliseconds) as i64,
+                parse_time_bound(age, now).unwrap().as_millis(),
+                (now - milliseconds) as i128,
                 "{age}"
             );
         }
         assert_eq!(
-            parse_time_bound("now", now).unwrap().as_millisecond(),
-            now as i64
+            parse_time_bound("now", now).unwrap().as_millis(),
+            now as i128
         );
 
         let timestamp = parse_time_bound("2026-07-21T10:00:00+08:00", now).unwrap();
         assert_eq!(
-            format_rfc3339(timestamp.as_millisecond() as u64).unwrap(),
+            format_rfc3339(timestamp.as_millis() as u64).unwrap(),
             "2026-07-21T02:00:00.000Z"
         );
+    }
+
+    #[test]
+    fn parses_final_persisted_date_without_relaxing_timestamp_grammar() {
+        let last = i128::from(MAX_TIMESTAMP_MS) * 1_000_000;
+        for (bound, nanos) in [
+            ("9999-12-31T23:59:59.999Z", last),
+            ("9999-12-31T22:59:59.999000001-01:00", last + 1),
+            ("9999-12-31T00:00:00+01:00", last - 89_999_999_000_000),
+            ("now", last),
+        ] {
+            assert_eq!(
+                parse_time_bound(bound, MAX_TIMESTAMP_MS)
+                    .unwrap()
+                    .as_nanos(),
+                nanos
+            );
+        }
+        for invalid in [
+            "9999-12-31",
+            "9999-12-31T00:00:00",
+            "9999-02-29T00:00:00Z",
+            "9999-12-31T23:59:59-00:01",
+            "9999-12-31T00:00:00Zjunk",
+        ] {
+            assert!(parse_time_bound(invalid, 0).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -520,9 +593,63 @@ mod tests {
         assert_eq!(
             parse_time_bound("1970-01-01T00:00:00Z", 0)
                 .unwrap()
-                .as_nanosecond(),
+                .as_nanos(),
             0
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn failed_private_write_preserves_error_and_reports_only_failed_discard() {
+        for already_absent in [false, true] {
+            let path = std::env::temp_dir().join(format!("pira-dec-output-{}", nonce_hex()));
+            let mut warnings = Vec::new();
+            let error = write_private_new_with(
+                &path,
+                |file| {
+                    file.write_all(b"partial").unwrap();
+                    file.lock().unwrap();
+                    Err("injected write error".into())
+                },
+                |owned| {
+                    assert_eq!(owned, path);
+                    // A fresh handle can take the original's lock only after release.
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(owned)
+                        .unwrap()
+                        .try_lock()
+                        .expect("private output must close before discard");
+                    if already_absent {
+                        fs::remove_file(owned).unwrap();
+                        fs::remove_file(owned)
+                    } else {
+                        Err(io::Error::other("injected unlink error"))
+                    }
+                },
+                |message| warnings.push(message.to_string()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                format!("write output {}: injected write error", path.display())
+            );
+            if already_absent {
+                assert!(warnings.is_empty());
+                assert!(!path.exists());
+            } else {
+                assert_eq!(
+                    warnings,
+                    [format!(
+                        "pira_dec: warning: cannot discard {}: injected unlink error",
+                        escape_diagnostic(&path.display().to_string())
+                    )]
+                );
+                assert_eq!(fs::read(&path).unwrap(), b"partial");
+                fs::remove_file(&path).unwrap();
+            }
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

@@ -30,7 +30,7 @@ impl Sandbox {
         Self(root.canonicalize().unwrap())
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn base_command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pira_dec"));
         cmd.env_clear().current_dir(&self.0);
         for key in ["SYSTEMROOT", "WINDIR"] {
@@ -40,8 +40,13 @@ impl Sandbox {
         }
         cmd.env("HOME", &self.0)
             .env("USERPROFILE", &self.0)
-            .env("LOCALAPPDATA", &self.0)
-            .arg(args[0])
+            .env("LOCALAPPDATA", &self.0);
+        cmd
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.base_command();
+        cmd.arg(args[0])
             .arg("--store-dir")
             .arg(self.0.join("store"))
             .args(&args[1..]);
@@ -109,6 +114,90 @@ fn add_args<'a>(context: &'a str, choices: &[&'a str], decision: &'a str) -> Vec
     }
     args.extend(["--decision", decision, "--maker", "human"]);
     args
+}
+
+#[test]
+fn store_root_selection_precedes_directory_preparation() {
+    let args = add_args("store selection", &["one", "two"], "1");
+    for (option, env, base, selected) in [
+        (Some(""), "ignored", "base", None),
+        (None, "", "", None),
+        (Some("relative"), "ignored", "", Some("relative")),
+        (None, "override", "", Some("override")),
+        (None, "", "base", Some("base")),
+    ] {
+        let s = Sandbox::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&s.0, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let mut cmd = s.base_command();
+        cmd.env("PIRA_DEC_STORE_DIR", env)
+            .env("HOME", base)
+            .env("LOCALAPPDATA", base)
+            .args(&args);
+        if let Some(value) = option {
+            cmd.args(["--store-dir", value]);
+        }
+        let out = cmd.output().unwrap();
+        let entries: Vec<_> = fs::read_dir(&s.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        if let Some(selected) = selected {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(entries, [selected]);
+        } else {
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(
+                String::from_utf8(out.stderr)
+                    .unwrap()
+                    .contains("--store-dir")
+            );
+            assert!(entries.is_empty());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&s.0).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+    }
+}
+
+#[test]
+fn final_utc_day_bounds_compare_before_rounding() {
+    let s = Sandbox::new();
+    for (since, until, ok) in [
+        (
+            "9999-12-31T23:59:59.999Z",
+            "9999-12-31T23:59:59.999000001Z",
+            true,
+        ),
+        (
+            "9999-12-31T22:59:59.999000001-01:00",
+            "9999-12-31T23:59:59.999000001Z",
+            false,
+        ),
+        (
+            "9999-12-31T23:59:59.999000002Z",
+            "9999-12-31T23:59:59.999000001Z",
+            false,
+        ),
+    ] {
+        let out = s.run(&["list", "--since", since, "--until", until]);
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(
+                String::from_utf8(out.stderr)
+                    .unwrap()
+                    .contains("earlier than")
+            );
+        }
+    }
 }
 
 fn expected(id: &str) -> Value {
