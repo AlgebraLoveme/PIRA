@@ -174,6 +174,37 @@ pub enum Resolution {
     Found(PathBuf),
 }
 
+// Before publication every exit (including a collision retry) discards the stage.
+// After publication the link helper has already attempted cleanup and warned on failure.
+struct StagedRecord<'a> {
+    path: &'a Path,
+    published: bool,
+}
+
+impl<'a> StagedRecord<'a> {
+    fn write(path: &'a Path, bytes: &[u8]) -> Result<Self, String> {
+        util::write_private_new(path, bytes)?;
+        Ok(Self {
+            path,
+            published: false,
+        })
+    }
+
+    fn publish(mut self, destination: &Path) -> Result<(), String> {
+        publish_no_clobber(self.path, destination)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedRecord<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 pub fn add(store_option: Option<&Path>, draft: DecisionDraft) -> Result<DecisionRecord, String> {
     let draft = draft.normalized()?;
     let layout = Layout::current(store_option)?;
@@ -188,54 +219,28 @@ pub fn add(store_option: Option<&Path>, draft: DecisionDraft) -> Result<Decision
             std::process::id(),
             util::nonce_hex()
         ));
-        util::write_private_new(&temporary, &bytes)?;
-        let lock = match WriteLock::acquire(&layout) {
-            Ok(lock) => lock,
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(error);
-            }
-        };
+        let staged = StagedRecord::write(&temporary, &bytes)?;
+        let _lock = WriteLock::acquire(&layout)?;
         // Validate against the same locked state in which the record is published.
-        if let Err(error) = layout
-            .check_legacy()
-            .and_then(|()| validate_relationship_targets(&layout, &draft))
-        {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
-        }
+        layout.check_legacy()?;
+        validate_relationship_targets(&layout, &draft)?;
         let final_path = layout.records_dir.join(format!("{id}.piradec"));
         match fs::symlink_metadata(&final_path) {
             Ok(metadata) if is_link(&metadata) => {
-                drop(lock);
-                let _ = fs::remove_file(&temporary);
                 return Err(format!(
                     "refusing symlinked decision record {}",
                     final_path.display()
                 ));
             }
-            Ok(_) => {
-                drop(lock);
-                let _ = fs::remove_file(&temporary);
-                continue;
-            }
+            Ok(_) => continue,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                drop(lock);
-                let _ = fs::remove_file(&temporary);
-                return Err(error.to_string());
-            }
+            Err(error) => return Err(error.to_string()),
         }
-        if let Err(error) = publish_no_clobber(&temporary, &final_path) {
-            drop(lock);
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
-        }
+        staged.publish(&final_path)?;
         #[cfg(unix)]
         sync_directory(&layout.records_dir).map_err(|error| {
             format!("published decision {id} but could not sync records directory: {error}")
         })?;
-        drop(lock);
         return Ok(record);
     }
 }

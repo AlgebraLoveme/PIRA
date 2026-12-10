@@ -1,4 +1,5 @@
 use crate::model::{DecisionDraft, Maker};
+use crate::selection::{SearchField, SearchMode};
 use std::path::PathBuf;
 
 const MAX_REGEX_BYTES: usize = 4 * 1024;
@@ -151,17 +152,6 @@ impl HelpTopic {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum SearchField {
-    Id,
-    Context,
-    Choice,
-    Decision,
-    Maker,
-    Relation,
-    Timestamp,
-}
-
 impl SearchField {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
@@ -201,8 +191,7 @@ pub enum Command {
         limit: Option<usize>,
     },
     Search {
-        field: Option<SearchField>,
-        pattern: Option<String>,
+        mode: SearchMode<String>,
         since: Option<String>,
         until: Option<String>,
         limit: usize,
@@ -469,20 +458,22 @@ fn parse_search(args: &[String]) -> Result<Config, String> {
                 "QUERY must contain 1..{MAX_REGEX_BYTES} UTF-8 bytes"
             ));
         }
-        if field.is_some() || pattern.is_some() {
-            return Err("QUERY cannot be combined with --field or --regex".into());
+    }
+    let mode = match (query, field, pattern) {
+        (Some(query), None, None) => SearchMode::Literal(query),
+        (Some(_), _, _) => return Err("QUERY cannot be combined with --field or --regex".into()),
+        (None, Some(field), Some(pattern)) => SearchMode::Field(field, pattern),
+        (None, None, None) if browse.since.is_some() || browse.until.is_some() => {
+            SearchMode::TimeOnly
         }
-    }
-    if field.is_some() != pattern.is_some() {
-        return Err("search requires --field and --regex together".into());
-    }
-    if query.is_none() && field.is_none() && browse.since.is_none() && browse.until.is_none() {
-        return Err("search requires QUERY, --field with --regex, --since, or --until".into());
-    }
+        (None, None, None) => {
+            return Err("search requires QUERY, --field with --regex, --since, or --until".into());
+        }
+        _ => return Err("search requires --field and --regex together".into()),
+    };
     Ok(Config {
         command: Command::Search {
-            field,
-            pattern: query.or(pattern),
+            mode,
             since: browse.since,
             until: browse.until,
             limit: browse.limit.unwrap_or(20),
@@ -755,6 +746,14 @@ mod tests {
         assert!(error.contains("does not accept --json"));
     }
 
+    fn search_parts(mode: SearchMode<String>) -> (Option<SearchField>, Option<String>) {
+        match mode {
+            SearchMode::TimeOnly => (None, None),
+            SearchMode::Literal(query) => (None, Some(query)),
+            SearchMode::Field(field, pattern) => (Some(field), Some(pattern)),
+        }
+    }
+
     #[test]
     fn parses_time_only_search() {
         let config = parse_args(&args(&[
@@ -762,8 +761,7 @@ mod tests {
         ]))
         .unwrap();
         let Command::Search {
-            field,
-            pattern,
+            mode,
             since,
             until,
             limit,
@@ -772,6 +770,7 @@ mod tests {
         else {
             panic!("expected search command");
         };
+        let (field, pattern) = search_parts(mode);
         assert!(field.is_none());
         assert!(pattern.is_none());
         assert_eq!(since.as_deref(), Some("7d"));
@@ -793,15 +792,12 @@ mod tests {
         ] {
             let config = parse_args(&args(&argv)).unwrap();
             let Command::Search {
-                field,
-                pattern,
-                since,
-                limit,
-                ..
+                mode, since, limit, ..
             } = config.command
             else {
                 panic!("expected search command");
             };
+            let (field, pattern) = search_parts(mode);
             assert!(field.is_none());
             assert_eq!(pattern.as_deref(), Some(expected));
             assert_eq!(since.as_deref(), Some("7d"));

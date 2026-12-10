@@ -1,14 +1,15 @@
 mod cli;
 mod export;
 mod model;
+mod selection;
 mod storage;
 mod util;
 #[cfg(windows)]
 mod windows;
 
-use cli::{Command, SearchField};
+use cli::Command;
 use model::{DecisionRecord, DecisionView};
-use regex::Regex;
+use selection::{RankedRecord, SearchHit, SearchMode, select_newest, select_recent};
 use serde::Serialize;
 use std::path::Path;
 
@@ -61,21 +62,12 @@ fn real_main() -> Result<i32, String> {
             limit,
         } => run_export(store, &output, since.as_deref(), until.as_deref(), limit),
         Command::Search {
-            field,
-            pattern,
+            mode,
             since,
             until,
             limit,
             json,
-        } => run_search(
-            store,
-            field,
-            pattern.as_deref(),
-            since.as_deref(),
-            until.as_deref(),
-            limit,
-            json,
-        ),
+        } => run_search(store, mode, since.as_deref(), until.as_deref(), limit, json),
         Command::Forget { id, confirmed } => run_forget(store, &id, confirmed),
     }
 }
@@ -88,7 +80,9 @@ fn run_export(
     limit: Option<usize>,
 ) -> Result<i32, String> {
     let (since_ms, until_ms) = parse_time_window("export", since, until)?;
-    let (records, skipped) = load_export_records(store, since_ms, until_ms, limit)?;
+    let ((records, _), skipped) = with_records(store, |records| {
+        select_recent(records, since_ms, until_ms, limit)
+    })?;
     let html = export::render(&records, skipped.len())?;
     util::write_private_new(output, html.as_bytes())?;
     util::stdout_line(&format!(
@@ -184,10 +178,10 @@ fn run_list(
     json: bool,
 ) -> Result<i32, String> {
     let (since_ms, until_ms) = parse_time_window("list", since, until)?;
-    let (records, skipped, has_more) = load_bounded_records(store, limit, |record| {
-        Ok(time_matches(record, since_ms, until_ms))
+    let ((records, has_more), skipped) = with_records(store, |records| {
+        select_recent(records, since_ms, until_ms, Some(limit))
     })?;
-    let decisions = collect_list_decisions(records, since_ms, until_ms, limit)?;
+    let decisions = list_decisions(records.into_iter())?;
     if json {
         let output = ListOutput {
             decisions,
@@ -208,29 +202,20 @@ fn run_list(
     Ok(0)
 }
 
-fn collect_list_decisions(
-    records: Vec<DecisionRecord>,
-    since_ms: Option<u64>,
-    until_ms: Option<u64>,
-    limit: usize,
+fn list_decisions(
+    selected: impl Iterator<Item = DecisionRecord>,
 ) -> Result<Vec<ListDecision>, String> {
-    let mut decisions = Vec::new();
-    for record in records {
-        if !time_matches(&record, since_ms, until_ms) {
-            continue;
-        }
-        let timestamp = util::format_rfc3339(record.timestamp_ms)?;
-        let decision = record.selected_text()?.to_string();
-        decisions.push(ListDecision {
-            id: record.id,
-            timestamp,
-            decision,
-        });
-        if decisions.len() == limit {
-            break;
-        }
-    }
-    Ok(decisions)
+    selected
+        .map(|record| {
+            let timestamp = util::format_rfc3339(record.timestamp_ms)?;
+            let decision = record.selected_text()?.to_string();
+            Ok(ListDecision {
+                id: record.id,
+                timestamp,
+                decision,
+            })
+        })
+        .collect()
 }
 
 fn format_list_row(decision: &ListDecision) -> String {
@@ -243,46 +228,25 @@ fn format_list_row(decision: &ListDecision) -> String {
 
 fn run_search(
     store: Option<&Path>,
-    field: Option<SearchField>,
-    pattern: Option<&str>,
+    mode: SearchMode<String>,
     since: Option<&str>,
     until: Option<&str>,
     limit: usize,
     json: bool,
 ) -> Result<i32, String> {
-    let expression = match (field, pattern) {
-        (Some(field), Some(pattern)) => Some((
-            Some(field),
-            Regex::new(pattern).map_err(|error| format!("invalid regex: {error}"))?,
-        )),
-        (None, Some(query)) => Some((
-            None,
-            regex::RegexBuilder::new(&regex::escape(query))
-                .case_insensitive(true)
-                .build()
-                .map_err(|error| format!("invalid query: {error}"))?,
-        )),
-        (None, None) => None,
-        _ => return Err("search requires --field and --regex together".into()),
-    };
+    let query = mode.compile()?;
     let (since_ms, until_ms) = parse_time_window("search", since, until)?;
-    let (records, skipped, has_more) = load_bounded_records(store, limit, |record| {
-        if !time_matches(record, since_ms, until_ms) {
-            return Ok(false);
-        }
-        match expression.as_ref() {
-            Some((Some(field), regex)) => record_matches(record, *field, regex),
-            Some((None, regex)) => Ok(regex.is_match(&record.context)
-                || record.choices.iter().any(|choice| regex.is_match(choice))),
-            None => Ok(true),
-        }
+    let ((records, has_more), skipped) = with_records(store, |records| {
+        select_newest(records, since_ms, until_ms, limit, |record| {
+            query.find(record)
+        })
     })?;
-    let matches = records
-        .iter()
-        .map(DecisionRecord::view)
-        .collect::<Result<Vec<_>, _>>()?;
-    let found = !matches.is_empty();
+    let found = !records.is_empty();
     if json {
+        let matches = records
+            .into_iter()
+            .map(|r| r.0.view())
+            .collect::<Result<_, _>>()?;
         let output = SearchOutput {
             matches,
             has_more,
@@ -302,29 +266,15 @@ fn run_search(
                 }
             ))?;
         }
-        for record in matches {
-            let evidence = expression.as_ref().and_then(|(field, regex)| match field {
-                None => match_excerpt(&record.context, regex).or_else(|| {
-                    record
-                        .choices
-                        .iter()
-                        .find_map(|choice| match_excerpt(choice, regex))
-                }),
-                Some(SearchField::Context) => match_excerpt(&record.context, regex),
-                Some(SearchField::Choice) => record
-                    .choices
-                    .iter()
-                    .find_map(|choice| match_excerpt(choice, regex)),
-                _ => None,
-            });
+        for RankedRecord(record, hit) in records {
             let mut row = format!(
                 "{} | {} | {}",
                 record.id,
-                record.maker,
-                util::single_line_clip(&record.decision_text, 200)
+                record.maker.as_str(),
+                util::single_line_clip(record.selected_text()?, 200)
             );
-            if let Some(evidence) = evidence {
-                row.push_str(&format!(" | match={evidence}"));
+            if let Some(excerpt) = hit.excerpt(&record) {
+                row.push_str(&format!(" | match={excerpt}"));
             }
             util::stdout_line(&row)?;
         }
@@ -363,22 +313,31 @@ fn parse_time_window(
     Ok((since_time.map(ceil_ms), until_time.map(ceil_ms)))
 }
 
-fn match_excerpt(text: &str, regex: &Regex) -> Option<String> {
-    let matched = regex.find(text)?;
-    let mut start = matched.start().saturating_sub(60);
+impl SearchHit {
+    fn excerpt(&self, record: &DecisionRecord) -> Option<String> {
+        match *self {
+            Self::Plain => None,
+            Self::Context(offset) => Some(match_excerpt(&record.context, offset)),
+            Self::Choice { index, offset } => Some(match_excerpt(&record.choices[index], offset)),
+        }
+    }
+}
+
+fn match_excerpt(text: &str, offset: usize) -> String {
+    let mut start = offset.saturating_sub(60);
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    let mut end = (matched.start() + 140).min(text.len());
+    let mut end = (offset + 140).min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    Some(format!(
+    format!(
         "{}{}{}",
         if start > 0 { "…" } else { "" },
         util::single_line_clip(&text[start..end], 200),
         if end < text.len() { "…" } else { "" }
-    ))
+    )
 }
 
 fn print_limit_notice(limit: usize, has_more: bool) -> Result<(), String> {
@@ -390,103 +349,29 @@ fn print_limit_notice(limit: usize, has_more: bool) -> Result<(), String> {
     Ok(())
 }
 
-struct RankedRecord(DecisionRecord);
-impl PartialEq for RankedRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for RankedRecord {}
-impl PartialOrd for RankedRecord {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for RankedRecord {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.0.timestamp_ms, &self.0.id).cmp(&(other.0.timestamp_ms, &other.0.id))
-    }
-}
-
-fn load_bounded_records(
+fn with_records<T>(
     store: Option<&Path>,
-    limit: usize,
-    mut matches: impl FnMut(&DecisionRecord) -> Result<bool, String>,
-) -> Result<(Vec<DecisionRecord>, Vec<SkippedRecord>, bool), String> {
-    let mut heap = std::collections::BinaryHeap::new();
-    let mut total = 0usize;
-    let skipped = visit_records(store, |record| {
-        if matches(&record)? {
-            total += 1;
-            retain_newest(&mut heap, record, limit);
-        }
-        Ok(())
-    })?;
-    let mut records = heap.into_iter().map(|r| r.0.0).collect::<Vec<_>>();
-    sort_records_newest_first(&mut records);
-    Ok((records, skipped, total > limit))
-}
-
-fn retain_newest(
-    heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedRecord>>,
-    record: DecisionRecord,
-    limit: usize,
-) {
-    heap.push(std::cmp::Reverse(RankedRecord(record)));
-    if heap.len() > limit {
-        heap.pop();
-    }
-}
-
-fn load_export_records(
-    store: Option<&Path>,
-    since_ms: Option<u64>,
-    until_ms: Option<u64>,
-    limit: Option<usize>,
-) -> Result<(Vec<DecisionRecord>, Vec<SkippedRecord>), String> {
-    if let Some(limit) = limit {
-        let (records, skipped, _) = load_bounded_records(store, limit, |record| {
-            Ok(time_matches(record, since_ms, until_ms))
-        })?;
-        return Ok((records, skipped));
-    }
-    let mut records = Vec::new();
-    let skipped = visit_records(store, |record| {
-        if time_matches(&record, since_ms, until_ms) {
-            records.push(record);
-        }
-        Ok(())
-    })?;
-    sort_records_newest_first(&mut records);
-    Ok((records, skipped))
-}
-
-fn visit_records(
-    store: Option<&Path>,
-    mut visit: impl FnMut(DecisionRecord) -> Result<(), String>,
-) -> Result<Vec<SkippedRecord>, String> {
+    select: impl FnOnce(&mut dyn Iterator<Item = DecisionRecord>) -> Result<T, String>,
+) -> Result<(T, Vec<SkippedRecord>), String> {
     let layout = storage::Layout::current(store)?;
     let mut skipped = Vec::new();
-    for path in storage::record_paths(&layout)? {
-        match storage::read_record(&path) {
-            Ok(record) => visit(record)?,
-            Err(storage::ReadFailure::Vanished) => {}
+    let paths = storage::record_paths(&layout)?;
+    let mut records = paths
+        .into_iter()
+        .filter_map(|path| match storage::read_record(&path) {
+            Ok(record) => Some(record),
+            Err(storage::ReadFailure::Vanished) => None,
             Err(storage::ReadFailure::Invalid(error)) => {
                 let filename = filename_only(&path);
+                let error = util::single_line_clip(&error, 300);
                 if skipped.len() < 8 {
-                    util::stderr_line(format_args!(
-                        "pira_dec: skipped {}: {}",
-                        filename,
-                        util::single_line_clip(&error, 300)
-                    ));
+                    util::stderr_line(format_args!("pira_dec: skipped {filename}: {error}"));
                 }
-                skipped.push(SkippedRecord {
-                    filename,
-                    error: util::single_line_clip(&error, 300),
-                });
+                skipped.push(SkippedRecord { filename, error });
+                None
             }
-        }
-    }
+        });
+    let selected = select(&mut records)?;
     if skipped.len() > 8 {
         util::stderr_line(format_args!(
             "pira_dec: skipped={} warnings_omitted={}; use search --json for record details",
@@ -494,21 +379,7 @@ fn visit_records(
             skipped.len() - 8
         ));
     }
-    Ok(skipped)
-}
-
-fn sort_records_newest_first(records: &mut [DecisionRecord]) {
-    records.sort_by(|left, right| {
-        right
-            .timestamp_ms
-            .cmp(&left.timestamp_ms)
-            .then_with(|| right.id.cmp(&left.id))
-    });
-}
-
-fn time_matches(record: &DecisionRecord, since_ms: Option<u64>, until_ms: Option<u64>) -> bool {
-    since_ms.is_none_or(|since| record.timestamp_ms >= since)
-        && until_ms.is_none_or(|until| record.timestamp_ms < until)
+    Ok((selected, skipped))
 }
 
 fn run_forget(store: Option<&Path>, id: &str, confirmed: bool) -> Result<i32, String> {
@@ -531,28 +402,6 @@ fn run_forget(store: Option<&Path>, id: &str, confirmed: bool) -> Result<i32, St
             Ok(1)
         }
     }
-}
-
-fn record_matches(
-    record: &DecisionRecord,
-    field: SearchField,
-    regex: &Regex,
-) -> Result<bool, String> {
-    Ok(match field {
-        SearchField::Id => regex.is_match(&record.id),
-        SearchField::Context => regex.is_match(&record.context),
-        SearchField::Choice => record.choices.iter().any(|choice| regex.is_match(choice)),
-        SearchField::Decision => regex.is_match(record.selected_text()?),
-        SearchField::Maker => regex.is_match(record.maker.as_str()),
-        SearchField::Relation => {
-            record
-                .supersedes
-                .as_deref()
-                .is_some_and(|id| regex.is_match(id))
-                || record.related.iter().any(|id| regex.is_match(id))
-        }
-        SearchField::Timestamp => regex.is_match(&util::format_rfc3339(record.timestamp_ms)?),
-    })
 }
 
 fn print_human_record(record: &DecisionRecord) -> Result<(), String> {
@@ -611,6 +460,7 @@ fn filename_only(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::model::Maker;
+    use crate::selection::time_matches;
 
     fn record(timestamp_ms: u64) -> DecisionRecord {
         DecisionRecord {
@@ -636,13 +486,41 @@ mod tests {
             for index in 0..128 {
                 let mut record = record((index * 13) % 128);
                 record.context = "x".repeat(4_096);
-                retain_newest(&mut heap, record, limit);
+                selection::retain_newest(&mut heap, RankedRecord(record, ()), limit);
                 assert!(heap.len() <= limit);
                 assert!(heap.iter().map(|r| r.0.0.context.len()).sum::<usize>() <= limit * 4_096);
             }
             assert_eq!(heap.len(), limit);
             assert_eq!(heap.peek().unwrap().0.0.timestamp_ms, 128 - limit as u64);
         }
+    }
+
+    #[test]
+    fn bounded_selector_discards_evicted_matches_before_reading_more() {
+        use std::cell::Cell;
+
+        struct Hit<'a>(&'a Cell<usize>);
+        impl Drop for Hit<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let limit = 3;
+        let discarded = Cell::new(0);
+        let records = (0..32).map(|produced| {
+            // Every record matches: produced minus discarded includes both
+            // unread-by-the-predicate records and matches still retained.
+            assert!(produced - discarded.get() <= limit);
+            record(produced as u64)
+        });
+        let (rows, more) =
+            select_newest(records, None, None, limit, |_| Ok(Some(Hit(&discarded)))).unwrap();
+        assert!(more);
+        assert_eq!(
+            rows.iter().map(|r| r.0.timestamp_ms).collect::<Vec<_>>(),
+            [31, 30, 29]
+        );
     }
 
     #[test]
@@ -671,9 +549,10 @@ mod tests {
 
     #[test]
     fn list_is_newest_first_bounded_and_concise() {
-        let mut records = vec![record(1_000), record(3_000), record(2_000)];
-        sort_records_newest_first(&mut records);
-        let decisions = collect_list_decisions(records, Some(2_000), Some(4_000), 1).unwrap();
+        let records = [record(1_000), record(3_000), record(2_000)];
+        let (selected, _) =
+            select_recent(records.into_iter(), Some(2_000), Some(4_000), Some(1)).unwrap();
+        let decisions = list_decisions(selected.into_iter()).unwrap();
         assert_eq!(decisions.len(), 1);
         assert!(decisions[0].id.ends_with("0000000000000bb8"));
 

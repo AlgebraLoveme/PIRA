@@ -12,16 +12,6 @@ pub const MAX_TIMESTAMP_MS: u64 = 253_402_300_799_999;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-struct UtcParts {
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-    millis: u32,
-}
-
 pub fn now_ms() -> Result<u64, String> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -111,7 +101,12 @@ pub fn format_id_timestamp(timestamp_ms: u64) -> Result<String, String> {
     let parts = utc_parts(timestamp_ms)?;
     Ok(format!(
         "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second
+        parts.year(),
+        parts.month(),
+        parts.day(),
+        parts.hour(),
+        parts.minute(),
+        parts.second()
     ))
 }
 
@@ -119,47 +114,24 @@ pub fn format_rfc3339(timestamp_ms: u64) -> Result<String, String> {
     let parts = utc_parts(timestamp_ms)?;
     Ok(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
+        parts.year(),
+        parts.month(),
+        parts.day(),
+        parts.hour(),
+        parts.minute(),
+        parts.second(),
+        parts.millisecond()
     ))
 }
 
-fn utc_parts(timestamp_ms: u64) -> Result<UtcParts, String> {
+fn utc_parts(timestamp_ms: u64) -> Result<jiff::civil::DateTime, String> {
     validate_timestamp(timestamp_ms)?;
-    let seconds = timestamp_ms / 1_000;
-    let days = i64::try_from(seconds / 86_400).map_err(|_| "timestamp is out of range")?;
-    let seconds_of_day = (seconds % 86_400) as u32;
-    let (year, month, day) = civil_from_days(days);
-    Ok(UtcParts {
-        year,
-        month,
-        day,
-        hour: seconds_of_day / 3_600,
-        minute: (seconds_of_day % 3_600) / 60,
-        second: seconds_of_day % 60,
-        millis: (timestamp_ms % 1_000) as u32,
-    })
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
-    let shifted = days_since_epoch + 719_468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    } / 146_097;
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    (
-        (year + i64::from(month <= 2)) as i32,
-        month as u32,
-        day as u32,
-    )
+    // UTC civil arithmetic covers our full persisted range, including the
+    // final day of year 9999 which jiff::Timestamp reserves for zone offsets.
+    jiff::civil::date(1970, 1, 1)
+        .at(0, 0, 0, 0)
+        .checked_add(jiff::SignedDuration::from_millis(timestamp_ms as i64))
+        .map_err(|error| error.to_string())
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -439,6 +411,27 @@ mod tests {
             format_rfc3339(1_784_269_812_345).unwrap(),
             "2026-07-17T06:30:12.345Z"
         );
+    }
+
+    #[test]
+    fn formats_persisted_leap_day_and_last_supported_millisecond() {
+        for (millis, id_time, timestamp) in [
+            (
+                951_782_400_000,
+                "20000229-000000",
+                "2000-02-29T00:00:00.000Z",
+            ),
+            (
+                253_402_300_799_999,
+                "99991231-235959",
+                "9999-12-31T23:59:59.999Z",
+            ),
+        ] {
+            assert_eq!(format_id_timestamp(millis).unwrap(), id_time);
+            assert_eq!(format_rfc3339(millis).unwrap(), timestamp);
+        }
+        assert!(format_id_timestamp(253_402_300_800_000).is_err());
+        assert!(format_rfc3339(253_402_300_800_000).is_err());
     }
 
     #[test]
