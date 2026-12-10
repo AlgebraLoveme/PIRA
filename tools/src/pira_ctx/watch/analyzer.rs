@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(all(test, unix))]
+use std::time::Duration;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::process::ProcessTree;
+use super::attempt::{AttemptError, Helper};
 use super::state::AnalyzerSpec;
 
 const MAX_ANALYZER_BYTES: usize = 1024 * 1024;
@@ -113,7 +115,7 @@ pub fn run(
     store: &Path,
     cwd: &std::path::Path,
     stop: impl Fn() -> bool,
-) -> Result<AnalyzerOutput, String> {
+) -> Result<AnalyzerOutput, AttemptError> {
     let code = resolve_code(store, spec)?;
     let mut command = Command::new("python3");
     command
@@ -122,53 +124,20 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.current_dir(cwd);
-    let mut tree = ProcessTree::spawn(&mut command, "analyzer")?;
+    let mut tree = Helper::Analyzer.spawn(&mut command)?;
     let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
-    let mut stdin = tree
-        .child
-        .stdin
-        .take()
-        .ok_or("analyzer stdin unavailable")?;
-    let stdout = tree
-        .child
-        .stdout
-        .take()
-        .ok_or("analyzer stdout unavailable")?;
-    let stderr = tree
-        .child
-        .stderr
-        .take()
-        .ok_or("analyzer stderr unavailable")?;
+    let mut stdin = tree.take_stdin().ok_or("analyzer stdin unavailable")?;
+    let stdout = tree.take_stdout().ok_or("analyzer stdout unavailable")?;
+    let stderr = tree.take_stderr().ok_or("analyzer stderr unavailable")?;
     let writer = spawn_io(move || stdin.write_all(&bytes).map_err(|e| e.to_string()));
     let stdout_reader = spawn_io(move || read_bounded(stdout, MAX_RESULT_BYTES));
     let stderr_reader = spawn_io(move || read_bounded(stderr, MAX_RESULT_BYTES));
 
-    let started = Instant::now();
-    let (status, stopped, timed_out) = loop {
-        if stop() {
-            break (tree.terminate_and_wait()?, true, false);
-        }
-        if started.elapsed() >= Duration::from_millis(timeout_ms) {
-            break (tree.terminate_and_wait()?, false, true);
-        }
-        if let Some(status) = tree.try_wait().map_err(|e| format!("wait analyzer: {e}"))? {
-            tree.terminate_tree();
-            break (status, false, false);
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-
-    let drain_deadline = Instant::now() + Duration::from_secs(1);
-    let written = receive_io(writer, drain_deadline, "analyzer stdin");
-    let stdout_result = receive_io(stdout_reader, drain_deadline, "analyzer stdout");
-    let stderr_result = receive_io(stderr_reader, drain_deadline, "analyzer stderr");
-    // Drain all started I/O before applying accepted stop precedence.
-    if stopped || stop() {
-        return Err("watch stop requested".into());
-    }
-    if timed_out {
-        return Err("analyzer attempt timed out".into());
-    }
+    let attempt = Helper::Analyzer.wait(&mut tree, timeout_ms, &stop)?;
+    let written = receive_io(writer, attempt.drain_deadline, "analyzer stdin");
+    let stdout_result = receive_io(stdout_reader, attempt.drain_deadline, "analyzer stdout");
+    let stderr_result = receive_io(stderr_reader, attempt.drain_deadline, "analyzer stderr");
+    let status = attempt.status_after_drain(stop)?;
     written?;
     let (stdout, stdout_overflow) = stdout_result?;
     let (stderr, _) = stderr_result?;
@@ -180,7 +149,8 @@ pub fn run(
             "analyzer exit {}: {}",
             crate::util::status_code(status),
             crate::util::single_line_clip(&String::from_utf8_lossy(&stderr), 1000)
-        ));
+        )
+        .into());
     }
     let mut parsed: AnalyzerOutput = serde_json::from_slice(&stdout)
         .map_err(|e| format!("analyzer must emit one JSON object: {e}"))?;
@@ -281,7 +251,7 @@ mod tests {
             || false,
         )
         .unwrap_err();
-        assert_eq!(error, "analyzer attempt timed out");
+        assert_eq!(error.to_string(), "analyzer attempt timed out");
     }
 
     #[cfg(unix)]

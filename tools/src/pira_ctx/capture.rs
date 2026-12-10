@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -10,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 use sha2::{Digest, Sha256};
 
 use crate::model::{CaptureResult, CapturedStream, LineMeta, StreamKind};
+use crate::process::{ProcessTree, StartError};
 use crate::util;
-use crate::watch::process::ProcessTree;
 
 const DEFAULT_MAX_RETAINED_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_MAX_INDEXED_LINES: usize = 1_000_000;
@@ -169,7 +170,7 @@ struct StreamAnalysis {
     non_utf8: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct CollectedLines {
     timeline: Vec<LineMeta>,
     total: usize,
@@ -182,6 +183,43 @@ struct CollectedLines {
     observed_stderr_bytes: u64,
     stdout_line_start: u64,
     stderr_line_start: u64,
+}
+
+impl CollectedLines {
+    /// Preview unfinished stream lines on the periodic snapshot, never on the active index.
+    fn include_partial_lines(&mut self) {
+        if self.truncated {
+            return;
+        }
+        for (stream, start, end) in [
+            (
+                StreamKind::Stdout,
+                self.stdout_line_start,
+                self.stdout_bytes,
+            ),
+            (
+                StreamKind::Stderr,
+                self.stderr_line_start,
+                self.stderr_bytes,
+            ),
+        ] {
+            if start < end {
+                self.total += 1;
+                match stream {
+                    StreamKind::Stdout => self.stdout += 1,
+                    StreamKind::Stderr => self.stderr += 1,
+                }
+                self.timeline.push(LineMeta {
+                    line: self.total,
+                    stream,
+                    offset: start,
+                    length: end - start,
+                    score: 0,
+                    flags: 0,
+                });
+            }
+        }
+    }
 }
 
 struct RetentionBudget {
@@ -295,53 +333,35 @@ pub(crate) fn capture_command_controlled(
     } else {
         (None, None)
     };
-    let mut tree = match ProcessTree::spawn_capture(cmd, redirected_stream) {
+    let mut tree = match spawn_capture(cmd, redirected_stream) {
         Ok(tree) => tree,
-        Err(error) if error.starts_with("__EXIT127__ ") => {
-            remove_initial_checkpoint(live_store_dir, initial_live_id.as_deref());
-            crate::util::diagnostic_line(&format!(
-                "pira_ctx: {}",
-                error.trim_start_matches("__EXIT127__ ")
-            ));
-            return Ok(Err(127));
-        }
-        Err(error) if error.starts_with("__EXIT126__ ") => {
-            remove_initial_checkpoint(live_store_dir, initial_live_id.as_deref());
-            crate::util::diagnostic_line(&format!(
-                "pira_ctx: {}",
-                error.trim_start_matches("__EXIT126__ ")
-            ));
-            return Ok(Err(126));
-        }
         Err(error) => {
             remove_initial_checkpoint(live_store_dir, initial_live_id.as_deref());
-            return Err(error);
+            let (code, message) = match error {
+                StartError::Spawn(error) => match error.kind() {
+                    io::ErrorKind::NotFound => (127, "command not found"),
+                    io::ErrorKind::PermissionDenied => (126, "permission denied/not executable"),
+                    _ => return Err(format!("failed to spawn {}: {error}", cmd[0])),
+                },
+                StartError::Interrupted => return Err(crate::shutdown::INTERRUPTED.into()),
+                StartError::Supervisor(message) => return Err(message),
+            };
+            crate::util::diagnostic_line(&format!("pira_ctx: {message}: {}", cmd[0]));
+            return Ok(Err(code));
         }
     };
     let drain = Arc::new(DrainControl::default());
-    let child_stdout: Box<dyn Read + Send> = match tree.child.stdout.take() {
+    let child_stdout: Box<dyn Read + Send> = match tree.take_stdout() {
         Some(stream) => drain_reader(stream, &drain),
         None if redirected_stream == Some(StreamKind::Stdout) => Box::new(io::empty()),
         None => return Err("failed to capture stdout".into()),
     };
-    let child_stderr: Box<dyn Read + Send> = match tree.child.stderr.take() {
+    let child_stderr: Box<dyn Read + Send> = match tree.take_stderr() {
         Some(stream) => drain_reader(stream, &drain),
         None if redirected_stream == Some(StreamKind::Stderr) => Box::new(io::empty()),
         None => return Err("failed to capture stderr".into()),
     };
-    let collected = Arc::new(Mutex::new(CollectedLines {
-        timeline: Vec::new(),
-        total: 0,
-        stdout: 0,
-        stderr: 0,
-        truncated: false,
-        stdout_bytes: 0,
-        stderr_bytes: 0,
-        observed_stdout_bytes: 0,
-        observed_stderr_bytes: 0,
-        stdout_line_start: 0,
-        stderr_line_start: 0,
-    }));
+    let collected = Arc::new(Mutex::new(CollectedLines::default()));
     let stdout_collected = Arc::clone(&collected);
     let stdout_budget = Arc::clone(&budget);
     let stdout_writer = Arc::clone(&stdout_spool);
@@ -404,7 +424,7 @@ pub(crate) fn capture_command_controlled(
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                let snapshot = {
+                let mut snapshot = {
                     let Ok(state) = collected.lock() else {
                         crate::util::diagnostic_line("pira_ctx: warning: live checkpointing stopped: capture state lock poisoned");
                         break;
@@ -432,40 +452,7 @@ pub(crate) fn capture_command_controlled(
                     }
                 };
                 generation = generation.saturating_add(1);
-                let mut timeline = snapshot.timeline.clone();
-                let mut total_lines = snapshot.total;
-                let mut stdout_lines = snapshot.stdout;
-                let mut stderr_lines = snapshot.stderr;
-                if !snapshot.truncated {
-                    for (stream, start, end) in [
-                        (
-                            StreamKind::Stdout,
-                            snapshot.stdout_line_start,
-                            snapshot.stdout_bytes,
-                        ),
-                        (
-                            StreamKind::Stderr,
-                            snapshot.stderr_line_start,
-                            snapshot.stderr_bytes,
-                        ),
-                    ] {
-                        if start < end {
-                            total_lines += 1;
-                            match stream {
-                                StreamKind::Stdout => stdout_lines += 1,
-                                StreamKind::Stderr => stderr_lines += 1,
-                            }
-                            timeline.push(LineMeta {
-                                line: total_lines,
-                                stream,
-                                offset: start,
-                                length: end - start,
-                                score: 0,
-                                flags: 0,
-                            });
-                        }
-                    }
-                }
+                snapshot.include_partial_lines();
                 let checkpoint = crate::storage::LiveCheckpoint {
                     redirected_stream,
                     command: &command,
@@ -479,10 +466,10 @@ pub(crate) fn capture_command_controlled(
                     stderr_bytes: snapshot.stderr_bytes,
                     observed_stdout_bytes: snapshot.observed_stdout_bytes,
                     observed_stderr_bytes: snapshot.observed_stderr_bytes,
-                    stdout_lines,
-                    stderr_lines,
-                    total_lines,
-                    timeline: &timeline,
+                    stdout_lines: snapshot.stdout,
+                    stderr_lines: snapshot.stderr,
+                    total_lines: snapshot.total,
+                    timeline: &snapshot.timeline,
                     timeline_truncated: snapshot.truncated,
                 };
                 let published = if live_id.is_none() {
@@ -568,10 +555,11 @@ pub(crate) fn capture_command_controlled(
     let stdout_analysis = join_reader(stdout_handle, "stdout");
     let stderr_analysis = join_reader(stderr_handle, "stderr");
     let (live_id, mut live_owner, generation) = checkpoint_result?.unwrap_or((None, None, 0));
-    let collected = collected
-        .lock()
-        .map_err(|_| "capture state lock poisoned".to_string())?
-        .clone();
+    let collected = std::mem::take(
+        &mut *collected
+            .lock()
+            .map_err(|_| "capture state lock poisoned".to_string())?,
+    );
     let mut recovery_id = None;
     if let Some(store) = live_store_dir {
         let snapshot = (|| {
@@ -664,13 +652,35 @@ pub(crate) fn capture_command_controlled(
         duration_ms: elapsed.elapsed().as_millis(),
         cwd,
         cwd_native,
-        live_id,
-        live_store_dir: live_store_dir.map(Path::to_path_buf),
-        _live_owner: live_owner,
-        recovery_id,
-        retire_checkpoint: std::cell::Cell::new(false),
+        checkpoint: crate::model::CaptureCheckpoint::new(
+            live_store_dir,
+            live_id,
+            recovery_id,
+            live_owner,
+        ),
     };
     Ok(Ok(capture))
+}
+
+fn spawn_capture(
+    cmd: &[String],
+    redirected: Option<StreamKind>,
+) -> Result<ProcessTree, StartError> {
+    let mut command = Command::new(&cmd[0]);
+    command
+        .args(&cmd[1..])
+        .stdin(Stdio::inherit())
+        .stdout(if redirected == Some(StreamKind::Stdout) {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if redirected == Some(StreamKind::Stderr) {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        });
+    ProcessTree::spawn(&mut command, "capture")
 }
 
 fn remove_initial_checkpoint(store_dir: Option<&Path>, result_id: Option<&str>) {

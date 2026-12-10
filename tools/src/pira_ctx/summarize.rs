@@ -1275,11 +1275,7 @@ mod tests {
                 duration_ms: 0,
                 cwd: String::new(),
                 cwd_native: crate::native_path::NativePath::from_path(std::path::Path::new(".")),
-                live_id: None,
-                live_store_dir: None,
-                _live_owner: None,
-                recovery_id: None,
-                retire_checkpoint: std::cell::Cell::new(false),
+                checkpoint: Default::default(),
             };
             assert!(
                 !capture

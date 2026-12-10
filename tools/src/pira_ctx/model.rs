@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -190,26 +190,72 @@ pub struct CaptureResult {
     pub duration_ms: u128,
     pub cwd: String,
     pub cwd_native: crate::native_path::NativePath,
-    pub live_id: Option<String>,
-    pub live_store_dir: Option<PathBuf>,
-    pub(crate) _live_owner: Option<crate::storage::LiveOwnerLease>,
-    pub(crate) recovery_id: Option<String>,
-    // Durable publication or successful exact delivery permits retirement.
-    pub(crate) retire_checkpoint: std::cell::Cell<bool>,
+    pub(crate) checkpoint: CaptureCheckpoint,
 }
 
 impl Drop for CaptureResult {
     fn drop(&mut self) {
-        if let Some(store) = &self.live_store_dir {
-            let id = self.live_id.as_ref().or(self.recovery_id.as_ref());
-            if self.retire_checkpoint.get() {
-                if let Some(id) = id {
-                    crate::storage::remove_live_checkpoint(store, id);
-                }
+        self.checkpoint.finish(&mut self.stdout, &mut self.stderr);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CaptureCheckpoint {
+    store: Option<PathBuf>,
+    id: Option<String>,
+    announced_or_periodic: bool,
+    _owner: Option<crate::storage::LiveOwnerLease>,
+    may_retire: std::cell::Cell<bool>,
+}
+
+impl CaptureCheckpoint {
+    pub(crate) fn new(
+        store: Option<&Path>,
+        live_id: Option<String>,
+        recovery_id: Option<String>,
+        owner: Option<crate::storage::LiveOwnerLease>,
+    ) -> Self {
+        Self {
+            store: store.map(Path::to_owned),
+            announced_or_periodic: live_id.is_some(),
+            id: live_id.or(recovery_id),
+            _owner: owner,
+            may_retire: std::cell::Cell::new(false),
+        }
+    }
+
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub(crate) fn live_id(&self) -> Option<&str> {
+        self.id().filter(|_| self.announced_or_periodic)
+    }
+
+    pub(crate) fn delivered(&self) {
+        self.may_retire.set(true);
+    }
+
+    pub(crate) fn published(&self, store: &Path) {
+        self.delivered();
+        self.remove_checkpoint(store);
+    }
+
+    fn remove_checkpoint(&self, store: &Path) {
+        if let Some(id) = self.id() {
+            crate::storage::remove_live_checkpoint(store, id);
+        }
+    }
+
+    // Publication attempts immediate removal; drop retries it before releasing spools/lease.
+    fn finish(&self, stdout: &mut CapturedStream, stderr: &mut CapturedStream) {
+        if let Some(store) = &self.store {
+            if self.may_retire.get() {
+                self.remove_checkpoint(store);
             } else {
-                self.stdout.preserve_file = true;
-                self.stderr.preserve_file = true;
-                if let Some(id) = id {
+                stdout.preserve_file = true;
+                stderr.preserve_file = true;
+                if let Some(id) = self.id() {
                     crate::util::diagnostic_line(&format!(
                         "pira_ctx: capture not published; retained private snapshot {id}; use stats/raw/exec for recovery (snapshot may be stale)"
                     ));
@@ -240,7 +286,8 @@ impl CaptureResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Metadata {
+// Readers own decoded rows; a live writer serializes a prefix of its private snapshot.
+pub struct Metadata<Timeline = Vec<LineMeta>> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirected_stream: Option<StreamKind>,
     #[serde(default = "default_compat_version")]
@@ -300,7 +347,7 @@ pub struct Metadata {
     #[serde(default)]
     pub non_utf8_stderr: bool,
     #[serde(default)]
-    pub line_timeline: Vec<LineMeta>,
+    pub line_timeline: Timeline,
     #[serde(default)]
     pub suggested_keywords: Vec<String>,
     #[serde(default)]
@@ -323,6 +370,24 @@ pub struct Metadata {
     pub stderr_sha256: String,
     #[serde(default)]
     pub timeline_truncated: bool,
+}
+
+impl Metadata {
+    pub(crate) fn compatibility_version(
+        cwd: Option<&crate::native_path::NativePath>,
+        drain_truncated: bool,
+        redirected: Option<StreamKind>,
+    ) -> u32 {
+        if cwd.is_some_and(|path| path.requires_native()) {
+            7
+        } else if drain_truncated {
+            6
+        } else if redirected.is_some() {
+            5
+        } else {
+            4
+        }
+    }
 }
 
 fn default_compat_version() -> u32 {
@@ -412,7 +477,7 @@ enum SectionReader {
         file: File,
         base: u64,
         length: u64,
-        blocks: Vec<BlockDescriptor>,
+        blocks: Arc<[BlockDescriptor]>,
         cache: Option<(usize, Vec<u8>)>,
     },
 }
@@ -523,10 +588,10 @@ impl StreamReaders {
         path: &std::path::Path,
         stdout_base: u64,
         stdout_length: u64,
-        stdout_blocks: Vec<BlockDescriptor>,
+        stdout_blocks: Arc<[BlockDescriptor]>,
         stderr_base: u64,
         stderr_length: u64,
-        stderr_blocks: Vec<BlockDescriptor>,
+        stderr_blocks: Arc<[BlockDescriptor]>,
     ) -> Result<Self, String> {
         Ok(Self {
             stdout: SectionReader::Blocks {
@@ -768,7 +833,8 @@ mod block_lookup_tests {
                 stored_length: 3,
                 payload_offset: 0,
                 content_sha256: None,
-            }],
+            }]
+            .into(),
             cache: None,
         };
         let broken = reader.copy_range(0, 3, &mut FailedWriter(std::io::ErrorKind::BrokenPipe));
@@ -800,7 +866,8 @@ mod block_lookup_tests {
                     stored_length: payload.len() as u64,
                     payload_offset: 0,
                     content_sha256: None,
-                }],
+                }]
+                .into(),
                 cache: None,
             };
             let result = reader.read_range(0, length);
@@ -865,7 +932,7 @@ mod block_lookup_tests {
             file: File::open(&path).unwrap(),
             base: 0,
             length: logical,
-            blocks: blocks.clone(),
+            blocks: blocks.clone().into(),
             cache: None,
         };
         for (offset, len) in [(0, 431), (112, 4), (120, 8), (3, 1), (431, 0), (0, 0)] {
@@ -880,7 +947,7 @@ mod block_lookup_tests {
             file: File::open(&path).unwrap(),
             base: 0,
             length: logical,
-            blocks,
+            blocks: blocks.into(),
             cache: None,
         };
         assert!(corrupt.read_range(113, 1).unwrap_err().contains("checksum"));

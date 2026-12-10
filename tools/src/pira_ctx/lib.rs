@@ -4,6 +4,7 @@ mod events;
 mod help;
 mod model;
 mod native_path;
+mod process;
 mod python_exec;
 mod security;
 mod shutdown;
@@ -129,35 +130,7 @@ fn run_python_exec(config: &Config) -> Result<i32, String> {
             .iter()
             .map(|(name, source)| format!("{name}={}", source.metadata.result_id)),
     );
-    let ranking = ranking_terms(&analysis_config);
-    let mut capture = match capture_program(&analysis_config, &prepared.command, false)? {
-        Ok(capture) => capture,
-        Err(code) => {
-            record_event(&analysis_config, code, 0, None);
-            return Ok(code);
-        }
-    };
-    if !should_retain_output(&capture)? {
-        let replay_risk = inspect_capture_for_context(&capture)?;
-        if replay_risk == security::ContentRisk::default() {
-            record_event(
-                &analysis_config,
-                capture.exit_code,
-                capture.duration_ms,
-                None,
-            );
-            replay_capture(&capture)?;
-            capture.retire_checkpoint.set(true);
-            return Ok(capture.exit_code);
-        }
-    }
-    score_capture(&analysis_config, &mut capture, &ranking)?;
-    let compact = capture.total_bytes() <= AUTO_SUMMARY_THRESHOLD
-        && !capture.stdout.binary
-        && !capture.stderr.binary
-        && !capture.stdout.non_utf8
-        && !capture.stderr.non_utf8;
-    store_and_summarize(&analysis_config, &capture, compact)
+    run_auto_command(&analysis_config, &prepared.command)
 }
 
 fn open_exec_sources(config: &Config) -> Result<Vec<(String, StoredResult)>, String> {
@@ -223,9 +196,7 @@ fn run_exact(config: &Config) -> Result<i32, String> {
         }
         print_summary(&stored.metadata, &capture)?;
     } else {
-        record_event(config, capture.exit_code, capture.duration_ms, None);
-        replay_capture(&capture)?;
-        capture.retire_checkpoint.set(true);
+        return deliver_replay(config, &capture);
     }
     Ok(capture.exit_code)
 }
@@ -336,25 +307,22 @@ fn run_auto(config: &Config) -> Result<i32, String> {
     if io::stdout().is_terminal() || io::stderr().is_terminal() {
         return run_exact(config);
     }
+    run_auto_command(config, &config.cmd)
+}
+
+fn run_auto_command(config: &Config, command: &[String]) -> Result<i32, String> {
     let ranking = ranking_terms(config);
-    let mut capture = match capture_program(config, &config.cmd, false)? {
+    let mut capture = match capture_program(config, command, false)? {
         Ok(capture) => capture,
         Err(code) => {
             record_event(config, code, 0, None);
             return Ok(code);
         }
     };
-    let normally_captured = should_retain_output(&capture)?;
-    let replay_risk = if normally_captured {
-        security::ContentRisk::default()
-    } else {
-        inspect_capture_for_context(&capture)?
-    };
-    if !normally_captured && replay_risk == security::ContentRisk::default() {
-        record_event(config, capture.exit_code, capture.duration_ms, None);
-        replay_capture(&capture)?;
-        capture.retire_checkpoint.set(true);
-        return Ok(capture.exit_code);
+    if !should_retain_output(&capture)?
+        && inspect_capture_for_context(&capture)? == security::ContentRisk::default()
+    {
+        return deliver_replay(config, &capture);
     }
     score_capture(config, &mut capture, &ranking)?;
     let compact = capture.total_bytes() <= AUTO_SUMMARY_THRESHOLD
@@ -362,7 +330,7 @@ fn run_auto(config: &Config) -> Result<i32, String> {
         && !capture.stderr.binary
         && !capture.stdout.non_utf8
         && !capture.stderr.non_utf8;
-    store_and_summarize(config, &capture, compact)
+    store_and_summarize(config, &capture, &ranking, compact)
 }
 
 fn inspect_capture_for_context(capture: &CaptureResult) -> Result<security::ContentRisk, String> {
@@ -435,7 +403,7 @@ fn run_check(config: &Config) -> Result<i32, String> {
         retention
     ))?;
     if capture.exit_code != 0 && !capture.cancelled {
-        let mut display = stored.metadata.clone();
+        let mut display = stored.metadata;
         display.result_id = display_id;
         print_summary(&display, &capture)?;
     }
@@ -448,7 +416,7 @@ fn check_label(exit_code: i32) -> &'static str {
 
 fn should_retain_output(capture: &CaptureResult) -> Result<bool, String> {
     if capture.cancelled
-        || capture.live_id.is_some()
+        || capture.checkpoint.live_id().is_some()
         || capture.timeline_truncated
         || capture.retention_truncated
         || capture.stdout.binary
@@ -484,7 +452,7 @@ fn run_capture(config: &Config) -> Result<i32, String> {
         }
     };
     score_capture(config, &mut capture, &ranking)?;
-    store_and_summarize(config, &capture, false)
+    store_and_summarize(config, &capture, &ranking, false)
 }
 
 fn run_cancel(config: &Config) -> Result<i32, String> {
@@ -503,7 +471,8 @@ fn run_cancel(config: &Config) -> Result<i32, String> {
     Ok(0)
 }
 
-fn replay_capture(capture: &CaptureResult) -> Result<(), String> {
+fn deliver_replay(config: &Config, capture: &CaptureResult) -> Result<i32, String> {
+    record_event(config, capture.exit_code, capture.duration_ms, None);
     shutdown::check()?;
     let mut output = io::BufWriter::with_capacity(64 * 1024, shutdown::Output(false));
     let mut readers = capture.readers()?;
@@ -518,23 +487,25 @@ fn replay_capture(capture: &CaptureResult) -> Result<(), String> {
     }
     output.flush().map_err(util::io_error)?;
     shutdown::check()?;
-    Ok(())
+    capture.checkpoint.delivered();
+    Ok(capture.exit_code)
 }
 
 fn store_and_summarize(
     config: &Config,
     capture: &CaptureResult,
+    ranking: &[String],
     compact: bool,
 ) -> Result<i32, String> {
     let store_dir = effective_store_dir(config.store_dir.as_ref())?;
-    let stored = storage::store_capture(&store_dir, &config.cmd, &ranking_terms(config), capture)?;
+    let stored = storage::store_capture(&store_dir, &config.cmd, ranking, capture)?;
     record_event(
         config,
         capture.exit_code,
         capture.duration_ms,
         Some(&stored.metadata),
     );
-    let mut display = stored.metadata.clone();
+    let mut display = stored.metadata;
     if shutdown::requested() {
         return completed_capture_exit(capture);
     }

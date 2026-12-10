@@ -1,5 +1,5 @@
 mod analyzer;
-pub(crate) mod process;
+mod attempt;
 mod render;
 mod sample;
 mod state;
@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::cli::{Config, WatchAttention};
 use crate::model::ListedEntry;
 use crate::{storage, util};
+use attempt::AttemptError;
 use render::TerminalView;
 use state::{
     AnalyzerSpec, AttemptStatus, AttentionPolicy, ControlState, JobStatus, MonitorStatus,
@@ -36,10 +37,8 @@ pub fn run(config: &Config) -> Result<i32, String> {
         if config.watch_stop {
             return stop(&store, &id);
         }
-        let analyzer_update = config.watch_clear_analyzer
-            || config.watch_analyzer_file.is_some()
-            || config.watch_analyzer_code.is_some();
-        let configuration_update = configuration_update_requested(config);
+        let analyzer_update = config.watch_analyzer_count() != 0;
+        let configuration_update = config.watch_configuration_update();
         if analyzer_update || configuration_update {
             return update_controls(config, &store, &id, analyzer_update, configuration_update);
         }
@@ -229,25 +228,13 @@ fn own(config: &Config, store: &Path, id: &str) -> Result<i32, String> {
     loop {
         let now = state::now_ms();
         if terminal(&watch) {
-            persist(&path, &mut watch)?;
-            return report(&watch, exit_code(&watch));
+            return persist_and_report(&path, &mut watch);
         }
         apply_control(store, &mut watch)?;
-        if watch.monitor == MonitorStatus::Stopped {
-            persist(&path, &mut watch)?;
-            return report(&watch, 23);
-        }
-        if now >= watch.deadline_ms {
-            watch.monitor = MonitorStatus::Deadline;
-            watch.detail = "overall deadline reached".into();
-            persist(&path, &mut watch)?;
-            return report(&watch, 21);
-        }
-        if review_deadline.is_some_and(|deadline| now >= deadline) {
-            watch.monitor = MonitorStatus::Paused;
-            watch.detail = "requested review interval reached".into();
-            persist(&path, &mut watch)?;
-            return report(&watch, 10);
+        if watch.monitor == MonitorStatus::Stopped
+            || apply_expiry(&mut watch, review_deadline, || now)
+        {
+            return persist_and_report(&path, &mut watch);
         }
         if now < watch.next_sample_ms {
             let wake_at = watch
@@ -284,33 +271,14 @@ fn own(config: &Config, store: &Path, id: &str) -> Result<i32, String> {
         watch.attempts = watch.attempts.saturating_add(1);
         let sample = match sample {
             Ok(sample) => sample,
-            Err(error)
-                if error == "watch stop requested" || error == crate::shutdown::INTERRUPTED =>
-            {
-                watch.monitor = MonitorStatus::Stopped;
-                watch.detail = error;
-                persist(&path, &mut watch)?;
-                return report(&watch, 23);
-            }
             Err(error) => {
-                watch.job = JobStatus::Unknown;
-                watch.rendered_reliable = false;
-                if state::now_ms() >= watch.deadline_ms {
-                    watch.monitor = MonitorStatus::Deadline;
-                    watch.detail = "overall deadline reached".into();
-                    persist(&path, &mut watch)?;
-                    return report(&watch, 21);
-                }
-                if review_deadline.is_some_and(|deadline| state::now_ms() >= deadline) {
-                    watch.monitor = MonitorStatus::Paused;
-                    watch.detail = "requested review interval reached".into();
-                    persist(&path, &mut watch)?;
-                    return report(&watch, 10);
-                }
-                watch.monitor = MonitorStatus::Failed;
-                watch.detail = error;
-                persist(&path, &mut watch)?;
-                return report(&watch, 22);
+                return finish_attempt_error(
+                    &path,
+                    &mut watch,
+                    review_deadline,
+                    FailureStage::SampleAcquisition,
+                    error,
+                );
             }
         };
         let observation_complete = sample.reliable;
@@ -324,53 +292,90 @@ fn own(config: &Config, store: &Path, id: &str) -> Result<i32, String> {
         let analyzer_attention =
             match incorporate_sample(&mut watch, sample, store, run_analyzer, analyzer_limit_ms) {
                 Ok(attention) => attention,
-                Err(error)
-                    if error == "watch stop requested" || error == crate::shutdown::INTERRUPTED =>
-                {
-                    watch.monitor = MonitorStatus::Stopped;
-                    watch.detail = error;
-                    persist(&path, &mut watch)?;
-                    return report(&watch, 23);
-                }
                 Err(error) => {
-                    if state::now_ms() >= watch.deadline_ms {
-                        watch.monitor = MonitorStatus::Deadline;
-                        watch.detail = "overall deadline reached".into();
-                        persist(&path, &mut watch)?;
-                        return report(&watch, 21);
-                    }
-                    if review_deadline.is_some_and(|deadline| state::now_ms() >= deadline) {
-                        watch.monitor = MonitorStatus::Paused;
-                        watch.detail = "requested review interval reached".into();
-                        persist(&path, &mut watch)?;
-                        return report(&watch, 10);
-                    }
-                    watch.monitor = MonitorStatus::Failed;
-                    watch.detail = error.clone();
-                    watch.analyzer_error = Some(error);
-                    persist(&path, &mut watch)?;
-                    return report(&watch, 22);
+                    return finish_attempt_error(
+                        &path,
+                        &mut watch,
+                        review_deadline,
+                        FailureStage::Analysis,
+                        error,
+                    );
                 }
             };
         if watch.job == JobStatus::Succeeded {
             watch.monitor = MonitorStatus::Complete;
-            persist(&path, &mut watch)?;
-            return report(&watch, 0);
+            return persist_and_report(&path, &mut watch);
         }
         if watch.job == JobStatus::Failed {
             watch.monitor = MonitorStatus::Complete;
-            persist(&path, &mut watch)?;
-            return report(&watch, 20);
+            return persist_and_report(&path, &mut watch);
         }
         let attention = evaluate_attention(&mut watch, analyzer_attention, observation_complete);
         watch.next_sample_ms = state::now_ms().saturating_add(u128::from(watch.sample_every_ms));
         persist(&path, &mut watch)?;
         if attention && watch.attention_policy == AttentionPolicy::Return {
             watch.monitor = MonitorStatus::Paused;
-            persist(&path, &mut watch)?;
-            return report(&watch, 10);
+            return persist_and_report(&path, &mut watch);
         }
     }
+}
+
+// The control loop uses its pre-control timestamp. A failed attempt checks the
+// current time separately at each boundary, in overall-then-review order.
+fn apply_expiry(
+    watch: &mut WatchState,
+    review_deadline: Option<u128>,
+    now: impl Fn() -> u128,
+) -> bool {
+    if now() >= watch.deadline_ms {
+        watch.monitor = MonitorStatus::Deadline;
+        watch.detail = "overall deadline reached".into();
+    } else if review_deadline.is_some_and(|deadline| now() >= deadline) {
+        watch.monitor = MonitorStatus::Paused;
+        watch.detail = "requested review interval reached".into();
+    } else {
+        return false;
+    }
+    true
+}
+
+enum FailureStage {
+    SampleAcquisition,
+    Analysis,
+}
+
+fn finish_attempt_error(
+    path: &Path,
+    watch: &mut WatchState,
+    review_deadline: Option<u128>,
+    stage: FailureStage,
+    error: AttemptError,
+) -> Result<i32, String> {
+    match error {
+        AttemptError::Stopped(detail) => {
+            watch.monitor = MonitorStatus::Stopped;
+            watch.detail = detail.into();
+        }
+        AttemptError::Failed(error) => {
+            if matches!(stage, FailureStage::SampleAcquisition) {
+                watch.job = JobStatus::Unknown;
+                watch.rendered_reliable = false;
+            }
+            if !apply_expiry(watch, review_deadline, state::now_ms) {
+                watch.monitor = MonitorStatus::Failed;
+                if matches!(stage, FailureStage::Analysis) {
+                    watch.analyzer_error = Some(error.clone());
+                }
+                watch.detail = error;
+            }
+        }
+    }
+    persist_and_report(path, watch)
+}
+
+fn persist_and_report(path: &Path, watch: &mut WatchState) -> Result<i32, String> {
+    persist(path, watch)?;
+    report(watch, exit_code(watch))
 }
 
 fn incorporate_sample(
@@ -379,7 +384,7 @@ fn incorporate_sample(
     store: &Path,
     run_analyzer: bool,
     attempt_limit_ms: u64,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, AttemptError> {
     let now = state::now_ms();
     watch.sample_ms = Some(now);
     watch.job = sample.job;
@@ -697,7 +702,7 @@ fn update_controls(
     store: &Path,
     id: &str,
     analyzer_update: bool,
-    mut configuration_update: bool,
+    configuration_update: bool,
 ) -> Result<i32, String> {
     let code = if let Some(path) = config.watch_analyzer_file.as_ref() {
         Some(analyzer::load_code(path)?)
@@ -719,14 +724,10 @@ fn update_controls(
         } else {
             control.analyzer.is_some() || state.analyzer.is_some()
         };
-        let requested_no_progress = if config.watch_clear_analyzer {
-            if config.watch_no_progress_after_set {
-                config.watch_no_progress_after_ms
-            } else {
-                None
-            }
-        } else if config.watch_no_progress_after_set {
+        let requested_no_progress = if config.watch_no_progress_after_set {
             config.watch_no_progress_after_ms
+        } else if config.watch_clear_analyzer {
+            None
         } else {
             control
                 .configuration
@@ -765,11 +766,8 @@ fn update_controls(
                 code_hash,
                 code: String::new(),
             });
-            if config.watch_clear_analyzer && !config.watch_no_progress_after_set {
-                configuration_update = true;
-            }
         }
-        if !configuration_update {
+        if !configuration_update && !config.watch_clear_analyzer {
             return Ok(());
         }
         let current = control.configuration.as_ref();
@@ -781,11 +779,7 @@ fn update_controls(
         control.configuration_revision = revision;
         control.configuration = Some(WatchConfiguration {
             revision,
-            sample_every_ms: if config.watch_sample_every_set {
-                config.watch_sample_every_ms
-            } else {
-                current.map_or(state.sample_every_ms, |value| value.sample_every_ms)
-            },
+            sample_every_ms: requested_sample_every,
             inactive_after_ms: if config.watch_inactive_after_set {
                 config.watch_inactive_after_ms
             } else {
@@ -796,15 +790,7 @@ fn update_controls(
             } else {
                 current.map_or(state.unchanged_after_ms, |value| value.unchanged_after_ms)
             },
-            no_progress_after_ms: if config.watch_clear_analyzer {
-                None
-            } else if config.watch_no_progress_after_set {
-                config.watch_no_progress_after_ms
-            } else {
-                current.map_or(state.no_progress_after_ms, |value| {
-                    value.no_progress_after_ms
-                })
-            },
+            no_progress_after_ms: requested_no_progress,
             attention_policy: if config.watch_attention_set {
                 match config.watch_attention {
                     WatchAttention::Return => AttentionPolicy::Return,
@@ -824,14 +810,6 @@ fn update_controls(
         "watch {id} update queued:{analyzer}{configuration}"
     ))?;
     Ok(0)
-}
-
-fn configuration_update_requested(config: &Config) -> bool {
-    config.watch_sample_every_set
-        || config.watch_inactive_after_set
-        || config.watch_unchanged_after_set
-        || config.watch_no_progress_after_set
-        || config.watch_attention_set
 }
 
 fn report(w: &WatchState, code: i32) -> Result<i32, String> {

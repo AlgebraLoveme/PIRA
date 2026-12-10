@@ -156,7 +156,7 @@ impl Default for Config {
             watch_analyzer_code: None,
             watch_sample_every_ms: 30_000,
             watch_sample_every_set: false,
-            watch_attempt_timeout_ms: 20_000,
+            watch_attempt_timeout_ms: DEFAULT_ATTEMPT_TIMEOUT_MS,
             watch_deadline_ms: None,
             watch_review_after_ms: None,
             watch_inactive_after_ms: None,
@@ -165,7 +165,7 @@ impl Default for Config {
             watch_unchanged_after_set: false,
             watch_no_progress_after_ms: None,
             watch_no_progress_after_set: false,
-            watch_pending_exit: 75,
+            watch_pending_exit: DEFAULT_PENDING_EXIT,
             watch_attention: WatchAttention::Return,
             watch_attention_set: false,
             stats_targets: vec![],
@@ -563,13 +563,11 @@ fn parse_watch(c: &mut Config, args: &[String]) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let analyzer_count = usize::from(c.watch_analyzer_file.is_some())
-        + usize::from(c.watch_analyzer_code.is_some())
-        + usize::from(c.watch_clear_analyzer);
+    let analyzer_count = c.watch_analyzer_count();
     if analyzer_count > 1 {
         return Err("choose one analyzer update".into());
     }
-    if c.watch_pending_exit <= 0 || c.watch_pending_exit == 2 || c.watch_pending_exit > 255 {
+    if !(1..=255).contains(&c.watch_pending_exit) || c.watch_pending_exit == 2 {
         return Err("--pending-exit must be 1..255 except 2".into());
     }
     let creating = c.watch_capture.is_some() || c.watch_current || !c.cmd.is_empty();
@@ -592,7 +590,7 @@ fn parse_watch(c: &mut Config, args: &[String]) -> Result<(), String> {
             return Err("watch requires WATCH_ID, --capture RESULT, or PROGRAM".into());
         }
         let lifecycle_controls = usize::from(c.watch_latest) + usize::from(c.watch_stop);
-        let mutating = analyzer_count == 1 || watch_configuration_update(c);
+        let mutating = analyzer_count == 1 || c.watch_configuration_update();
         if lifecycle_controls > 1 || (lifecycle_controls == 1 && mutating) {
             return Err("--latest/--stop cannot be combined with watch updates".into());
         }
@@ -602,7 +600,10 @@ fn parse_watch(c: &mut Config, args: &[String]) -> Result<(), String> {
         if (lifecycle_controls > 0 || mutating) && c.watch_review_after_ms.is_some() {
             return Err("--review-after is valid only when owning/resuming a watch".into());
         }
-        if c.watch_attempt_timeout_ms != 20_000 || c.watch_pending_exit != 75 {
+        // Resume historically accepts explicitly supplied creation defaults, not overrides.
+        if c.watch_attempt_timeout_ms != DEFAULT_ATTEMPT_TIMEOUT_MS
+            || c.watch_pending_exit != DEFAULT_PENDING_EXIT
+        {
             return Err("stored watch configuration cannot be changed on resume".into());
         }
     }
@@ -616,12 +617,23 @@ fn parse_watch(c: &mut Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn watch_configuration_update(c: &Config) -> bool {
-    c.watch_sample_every_set
-        || c.watch_inactive_after_set
-        || c.watch_unchanged_after_set
-        || c.watch_no_progress_after_set
-        || c.watch_attention_set
+const DEFAULT_ATTEMPT_TIMEOUT_MS: u64 = 20_000;
+const DEFAULT_PENDING_EXIT: i32 = 75;
+
+impl Config {
+    pub(crate) fn watch_analyzer_count(&self) -> usize {
+        usize::from(self.watch_analyzer_file.is_some())
+            + usize::from(self.watch_analyzer_code.is_some())
+            + usize::from(self.watch_clear_analyzer)
+    }
+
+    pub(crate) fn watch_configuration_update(&self) -> bool {
+        self.watch_sample_every_set
+            || self.watch_inactive_after_set
+            || self.watch_unchanged_after_set
+            || self.watch_no_progress_after_set
+            || self.watch_attention_set
+    }
 }
 
 fn parse_watch_optional_duration(value: &str, option: &str) -> Result<Option<u64>, String> {
@@ -1267,6 +1279,31 @@ mod tests {
     fn a(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
+    #[test]
+    fn watch_latest_accepts_creation_defaults_but_not_overrides() {
+        for options in [
+            vec![],
+            vec!["--attempt-timeout", "20s"],
+            vec!["--pending-exit", "75"],
+        ] {
+            let mut args = vec!["watch", "watch-123", "--latest"];
+            args.extend(options);
+            let c = parse_args(&a(&args)).unwrap();
+            assert!(c.watch_latest);
+            assert_eq!(c.watch_attempt_timeout_ms, 20_000);
+            assert_eq!(c.watch_pending_exit, 75);
+        }
+        for options in [["--attempt-timeout", "4s"], ["--pending-exit", "76"]] {
+            let mut args = vec!["watch", "watch-123", "--latest"];
+            args.extend(options);
+            assert!(
+                parse_args(&a(&args))
+                    .unwrap_err()
+                    .contains("stored watch configuration cannot be changed")
+            );
+        }
+    }
+
     #[test]
     fn relative_result_selectors_are_read_side_and_validated() {
         for args in [

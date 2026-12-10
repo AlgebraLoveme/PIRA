@@ -2,11 +2,13 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(all(test, unix))]
+use std::time::Duration;
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use super::process::ProcessTree;
+use super::attempt::{AttemptError, Helper};
 use super::state::{JobStatus, SourceKind, WatchState};
 use crate::{storage, util};
 
@@ -27,10 +29,10 @@ pub fn collect(
     store: &std::path::Path,
     attempt_timeout_ms: u64,
     stop: impl Fn() -> bool,
-) -> Result<Sample, String> {
+) -> Result<Sample, AttemptError> {
     match state.source_kind {
         SourceKind::Probe => probe(state, attempt_timeout_ms, stop),
-        SourceKind::Capture => capture(state, store),
+        SourceKind::Capture => capture(state, store).map_err(AttemptError::Failed),
     }
 }
 
@@ -95,7 +97,7 @@ fn probe(
     state: &WatchState,
     attempt_timeout_ms: u64,
     stop: impl Fn() -> bool,
-) -> Result<Sample, String> {
+) -> Result<Sample, AttemptError> {
     let mut command = Command::new(state.source.first().ok_or("watch source is empty")?);
     command
         .args(&state.source[1..])
@@ -106,39 +108,18 @@ fn probe(
         state.source_cwd_native.as_ref(),
         &state.source_cwd,
     )?);
-    let mut tree = ProcessTree::spawn(&mut command, "probe")?;
-    let stdout = tree.child.stdout.take().ok_or("probe stdout unavailable")?;
-    let stderr = tree.child.stderr.take().ok_or("probe stderr unavailable")?;
+    let mut tree = Helper::Probe.spawn(&mut command)?;
+    let stdout = tree.take_stdout().ok_or("probe stdout unavailable")?;
+    let stderr = tree.take_stderr().ok_or("probe stderr unavailable")?;
     let out = spawn_reader(move || read_tail(stdout));
     let err = spawn_reader(move || read_tail(stderr));
-    let started = Instant::now();
-    let status = loop {
-        if stop() {
-            let s = tree.terminate_and_wait()?;
-            break (s, true, false);
-        }
-        if started.elapsed() >= Duration::from_millis(attempt_timeout_ms) {
-            let s = tree.terminate_and_wait()?;
-            break (s, false, true);
-        }
-        if let Some(s) = tree.try_wait().map_err(|e| e.to_string())? {
-            tree.terminate_tree();
-            break (s, false, false);
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    let drain_deadline = Instant::now() + Duration::from_secs(1);
-    let stdout_result = receive_reader(out, drain_deadline, "probe stdout");
-    let stderr_result = receive_reader(err, drain_deadline, "probe stderr");
-    if status.1 || stop() {
-        return Err("watch stop requested".into());
-    }
-    if status.2 {
-        return Err("probe attempt timed out".into());
-    }
+    let attempt = Helper::Probe.wait(&mut tree, attempt_timeout_ms, &stop)?;
+    let stdout_result = receive_reader(out, attempt.drain_deadline, "probe stdout");
+    let stderr_result = receive_reader(err, attempt.drain_deadline, "probe stderr");
+    let status = attempt.status_after_drain(stop)?;
     let stdout_result = stdout_result?;
     let stderr_result = stderr_result?;
-    let code = util::status_code(status.0);
+    let code = util::status_code(status);
     let job = if code == 0 {
         JobStatus::Succeeded
     } else if code == 2 {
@@ -146,7 +127,7 @@ fn probe(
     } else if code == state.pending_exit {
         JobStatus::Pending
     } else {
-        return Err(format!("probe exited with unexpected status {code}"));
+        return Err(format!("probe exited with unexpected status {code}").into());
     };
     let mut detail = format!("probe exit {code}");
     for (stream, available) in [
@@ -157,9 +138,9 @@ fn probe(
             // Pending attempts may be sampled repeatedly; do not accumulate
             // blocked readers by treating an unclosed pipe as a retryable sample.
             if job == JobStatus::Pending {
-                return Err(format!(
-                    "probe {stream} did not close after process-tree cleanup"
-                ));
+                return Err(
+                    format!("probe {stream} did not close after process-tree cleanup").into(),
+                );
             }
             detail.push_str(&format!(
                 "; {stream} output incomplete: pipe did not close after process-tree cleanup"
@@ -479,6 +460,7 @@ mod tests {
             probe(&state, 100, || false)
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("source is empty")
         );
         assert!(

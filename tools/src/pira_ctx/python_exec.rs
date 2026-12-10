@@ -294,7 +294,16 @@ fn probe_python(candidate: &[String]) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut tree = crate::watch::process::ProcessTree::spawn(&mut command, "Python preflight")?;
+    let mut tree =
+        crate::process::ProcessTree::spawn(&mut command, "Python preflight").map_err(|error| {
+            match error {
+                crate::process::StartError::Interrupted => shutdown::INTERRUPTED.into(),
+                crate::process::StartError::Spawn(error) => {
+                    format!("start Python preflight: {error}")
+                }
+                crate::process::StartError::Supervisor(message) => message,
+            }
+        })?;
     let status = loop {
         if shutdown::requested() {
             tree.terminate_and_wait()?;

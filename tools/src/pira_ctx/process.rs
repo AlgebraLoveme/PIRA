@@ -1,10 +1,12 @@
 use std::io;
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(all(test, target_os = "macos"))]
+use std::process::Stdio;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// A child isolated so its descendants can be terminated as one attempt.
 pub struct ProcessTree {
-    pub child: Child,
+    child: Child,
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
     cleaned: bool,
@@ -12,46 +14,30 @@ pub struct ProcessTree {
     group_pending: bool,
 }
 
+pub(crate) enum StartError {
+    Interrupted,
+    Spawn(io::Error),
+    Supervisor(String),
+}
+
 impl ProcessTree {
-    pub fn spawn(command: &mut Command, label: &str) -> Result<Self, String> {
-        crate::shutdown::check()?;
+    pub(crate) fn spawn(command: &mut Command, label: &str) -> Result<Self, StartError> {
+        if crate::shutdown::requested() {
+            return Err(StartError::Interrupted);
+        }
         configure(command);
-        let child = command
-            .spawn()
-            .map_err(|error| format!("start {label}: {error}"))?;
-        Self::isolate(child, label)
+        let child = command.spawn().map_err(StartError::Spawn)?;
+        Self::isolate(child, label).map_err(StartError::Supervisor)
     }
 
-    pub fn spawn_capture(
-        cmd: &[String],
-        redirected: Option<crate::model::StreamKind>,
-    ) -> Result<Self, String> {
-        crate::shutdown::check()?;
-        let mut command = Command::new(&cmd[0]);
-        command
-            .args(&cmd[1..])
-            .stdin(Stdio::inherit())
-            .stdout(if redirected == Some(crate::model::StreamKind::Stdout) {
-                Stdio::inherit()
-            } else {
-                Stdio::piped()
-            })
-            .stderr(if redirected == Some(crate::model::StreamKind::Stderr) {
-                Stdio::inherit()
-            } else {
-                Stdio::piped()
-            });
-        configure(&mut command);
-        let child = command.spawn().map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                format!("__EXIT127__ command not found: {}", cmd[0])
-            } else if error.kind() == io::ErrorKind::PermissionDenied {
-                format!("__EXIT126__ permission denied/not executable: {}", cmd[0])
-            } else {
-                format!("failed to spawn {}: {error}", cmd[0])
-            }
-        })?;
-        Self::isolate(child, "capture")
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     fn isolate(child: Child, _label: &str) -> Result<Self, String> {
