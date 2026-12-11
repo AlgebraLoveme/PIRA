@@ -153,6 +153,10 @@ Resume an active Codex goal without a replacement task or execution changes.
 Resume uses a new draft and publishes to a new revision path; earlier handoffs
 remain unchanged.
 Concurrent resumes or unsettled running state fail closed. --timeout is rejected.
+If Codex may have received a resume without confirming its thread and permissions,
+inspect the attempt and external effects. Use --task and --completion-gate to
+start replacement work, specifying any settings without confirmed defaults.
+Pause or clear an active goal before replacing its task.
 Inspect partial work and external effects before explicit resume. See help recovery
 for guarded settlement and legacy migration, and help remote for retained routes.
 

@@ -282,6 +282,7 @@ def refuse_request():
 
 def finish(status="completed"):
     global active, due
+    pause_at("native-finish")
     if status == "completed":
         if state.get("native_turns") and os.environ.get("TEAM_GOAL_SUCCESSOR_END_STATE"):
             goal_update(os.environ["TEAM_GOAL_SUCCESSOR_END_STATE"])
@@ -555,6 +556,11 @@ while True:
             pause_at("first-status")
         assert params == {"threadId": state["thread"], "includeTurns": False}
         admitted = active is not None or ((goal_mode == "status-active" or os.environ.get("TEAM_GOAL_STATUS_SUCCESSOR")) and (state.get("goal") or {}).get("status") == "active")
+        if goal_mode.startswith("active-to-idle") and not state.get("idle_notified"):
+            if goal_mode == "active-to-idle-stale-ack":
+                send({"method":"thread/status/changed","params":{"threadId":state["thread"],"status":{"type":"idle"}}})
+                state["idle_notified"] = True
+            admitted = True
         result = {"thread": {"id": state["thread"], "status": {"type": "active" if admitted else "idle"}}}
     elif method == "thread/inject_items":
         assert params["threadId"] == state["thread"]
@@ -712,6 +718,14 @@ while True:
         if os.environ.get("TEAM_GOAL_STATUS_TECHNICAL_FAILURE"):
             sys.exit(9)
         native_goal_start()
+    if method == "thread/read" and goal_mode.startswith("active-to-idle") and not state.get("idle_notified"):
+        state["idle_notified"] = True
+        if goal_mode == "active-to-idle-goal":
+            goal_update("active")
+        send({"method":"thread/status/changed","params":{"threadId":state["thread"],"status":{"type":"idle"}}})
+        if goal_mode == "active-to-idle-successor":
+            send({"method":"thread/status/changed","params":{"threadId":state["thread"],"status":{"type":"active","activeFlags":[]}}})
+            native_goal_start()
     if method == "thread/read" and goal_mode == "stale-settlement" and not state.get("fresh_notified"):
         state["fresh_notified"] = True
         goal_update("active")

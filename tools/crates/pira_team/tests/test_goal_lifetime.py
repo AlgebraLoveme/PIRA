@@ -284,6 +284,34 @@ class GoalLifetimeTests(unittest.TestCase):
                 self.assertFalse(any(r["method"] == "thread/resume" for r in requests))
                 self.assertEqual(sum(r["method"] == "turn/start" for r in requests), 1)
 
+    def test_active_without_turn_then_native_idle_rechecks_readiness_once(self):
+        for mode in ("active-to-idle", "active-to-idle-goal", "active-to-idle-stale-ack", "active-to-idle-successor"):
+            with self.subTest(mode=mode):
+                self.f = TeamFixture(self.addCleanup)
+                self.f.env["TEAM_GOAL_MODE"] = mode
+                result = self.f.launch("proof")
+                successor = mode == "active-to-idle-successor"
+                run = self.run_path()
+                self.assertEqual(result.returncode, 0 if successor else 1, result.stderr)
+                self.assertEqual(self.manifest(run)["status"], "completed" if successor else "incomplete")
+                if not successor:
+                    self.assertIn("backend status read is idle", self.manifest(run)["error"])
+                reads = [r["id"] for r in self.requests(run) if r["method"] == "thread/read"]
+                self.assertEqual(len(reads), 2)
+                events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+                replies = [next(i for i, e in enumerate(events) if e.get("id") == rid) for rid in reads]
+                idle = next(i for i, e in enumerate(events) if e.get("method") == "thread/status/changed")
+                self.assertEqual(events[replies[0]]["result"]["thread"]["status"]["type"], "active")
+                self.assertEqual(idle < replies[0], mode == "active-to-idle-stale-ack")
+                self.assertLess(idle, replies[1])
+                self.assertEqual(events[replies[1]]["result"]["thread"]["status"]["type"], "idle")
+                self.assertEqual(self.peer(run)["turns"], 2 if successor else 1)
+                if successor:
+                    native_id = self.peer(run)["native_turns"][0]["id"]
+                    ended = next(i for i, e in enumerate(events) if e.get("method") == "turn/completed" and e["params"]["turn"]["id"] == native_id)
+                    self.assertLess(ended, replies[1])
+                    self.assertEqual(self.f.access("read", run.name).stdout, "ANSWER goal final")
+
     def test_status_active_at_threshold_protects_running_turn_without_text(self):
         self.f.env["TEAM_GOAL_MODE"] = "status-active"
         # First admission waits for the authoritative read; successor is silent

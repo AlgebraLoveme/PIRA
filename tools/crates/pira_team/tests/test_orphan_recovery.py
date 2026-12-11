@@ -520,6 +520,67 @@ class OrphanRecoveryTests(unittest.TestCase):
                     raise
             exited()
 
+    def test_crashed_replacement_recovers_context_only_before_resume_delivery(self):
+        for method, model in [("initialize", "test-model"), ("thread/resume", "replacement-model")]:
+            with self.subTest(method=method):
+                first = self.launch("original")
+                self.assertEqual(first.returncode, 0, first.stderr)
+                run = json.loads(first.stdout)["run_id"]
+                boundary = Boundary()
+                self.addCleanup(boundary.close)
+                process = subprocess.Popen([str(self.bin), "resume", run, "--task", "replacement",
+                    "--model", "replacement-model", "--completion-gate", "new gate",
+                    "--store", str(self.root / "logs")], env=dict(self.env, TEAM_PAUSE_AT=method,
+                    **boundary.environment), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.processes.append((process, run))
+                boundary.reached()
+                runtime = json.loads((self.run_path(run) / "runtime.json").read_text())
+                exited = process_exit_waiter(runtime["backend_pid"])
+                process.kill()
+                process.wait(timeout=10)
+                try:
+                    boundary.release()
+                except OSError:
+                    if os.name != "nt":
+                        raise
+                exited()
+                process.communicate(timeout=10)
+                stopped = self.root_command("interrupt", run)
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+                final = self.manifest(run)
+                self.assertEqual(final["model"], model)
+                if method == "thread/resume":
+                    self.assertEqual(final["resume_delivery_uncertain"], 2)
+                    self.assertEqual(final["unadmitted_context"]["model"], "test-model")
+                else:
+                    self.assertNotIn("resume_delivery_uncertain", final)
+                self.assertEqual(final["status"], "interrupted")
+                self.assertEqual(final["task"], "original" if method == "initialize" else "replacement")
+                self.assertEqual(final, json.loads((self.run_path(run) / "revisions/000002/manifest.json").read_text()))
+
+    def test_between_attempts_accepts_only_the_finished_attempts_binding(self):
+        for disposition in ["invalid", "checkpoint_validated"]:
+            with self.subTest(disposition=disposition):
+                process, run = self.start(allow=False)
+                runtime = self.abandon(process, run)
+                path = self.run_path(run)
+                current = self.manifest(run)
+                # Durable gap before a repair/implementation attempt is appended.
+                current["attempts"][-1]["status"] = disposition
+                (path / "manifest.json").write_text(json.dumps(current))
+                (path / "runtime.json").write_text(json.dumps(dict(runtime, attempt_logs=str(path / "other"))))
+                refused = self.root_command("interrupt", run)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("current attempt", refused.stderr)
+                self.assertEqual(self.manifest(run), current)
+                (path / "runtime.json").write_text(json.dumps(runtime))
+                stopped = self.root_command("interrupt", run)
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+                final = self.manifest(run)
+                self.assertEqual(final["status"], "interrupted")
+                self.assertEqual(final["attempts"], current["attempts"])
+                self.assertTrue(final["revisions"][-1]["recovered"])
+
     def test_legacy_single_attempt_binding_remains_supported(self):
         process, run = self.start(allow=False)
         runtime = self.abandon(process, run)

@@ -707,7 +707,28 @@ pub struct Turn {
     pub error: Option<String>,
 }
 
+// The stdout reader timestamps complete protocol frames in wire order, before
+// journal I/O and bounded-channel delivery. The offsets identify those frames;
+// only the reader's monotonic clock decides which side of the cutoff they enter.
+#[derive(Default)]
+struct ProtocolIngress {
+    end: u64,
+    cutoff: Option<(Instant, u64)>,
+}
+
+impl ProtocolIngress {
+    fn record(&mut self, end: u64, now: Instant) {
+        self.end = end;
+        if let Some((deadline, timely_end)) = &mut self.cutoff
+            && now <= *deadline
+        {
+            *timely_end = end;
+        }
+    }
+}
+
 struct Server {
+    ingress: Arc<std::sync::Mutex<ProtocolIngress>>,
     attempt_gate: crate::subteam::AttemptGate,
     child: Child,
     scope: crate::native::process::Scope,
@@ -793,6 +814,8 @@ impl Server {
         let reader_fault = fault.clone();
         let output = sender.clone();
         let reader_stop = pipe_stop.clone();
+        let ingress = Arc::new(std::sync::Mutex::new(ProtocolIngress::default()));
+        let reader_ingress = ingress.clone();
         let reader = std::thread::spawn(move || {
             let mut input = BufReader::new(stdout);
             let mut offset = 0;
@@ -810,14 +833,25 @@ impl Server {
                     if size as u64 > RPC_LIMIT {
                         return Err("app-server event exceeds 16 MiB".into());
                     }
-                    log.write_all(&line).map_err(|e| e.to_string())?;
                     let frame = offset..offset + size as u64;
                     offset = frame.end;
-                    let value: Value =
-                        serde_json::from_slice(&line).map_err(|_| "invalid app-server event")?;
+                    let (value, relevant) = {
+                        // Order receipt with dispatch and deadline inspection before
+                        // decoding, so even a large timely ACK is classified correctly.
+                        let mut ingress = reader_ingress.lock().unwrap();
+                        let at = Instant::now();
+                        let value = serde_json::from_slice::<Value>(&line);
+                        let relevant = value.as_ref().is_ok_and(|v| harness.relevant_event(v));
+                        if relevant {
+                            ingress.record(frame.end, at);
+                        }
+                        (value, relevant)
+                    };
+                    log.write_all(&line).map_err(|e| e.to_string())?;
+                    let value = value.map_err(|_| "invalid app-server event")?;
                     // Persist everything, but commentary/tool completions have no
                     // lifecycle effect. Required events retain wire order under backpressure.
-                    if harness.relevant_event(&value) {
+                    if relevant {
                         deliver_event(&output, Event::Protocol(value, frame), &reader_stop)?;
                     }
                 }
@@ -828,6 +862,7 @@ impl Server {
             }
         });
         Ok(Self {
+            ingress,
             attempt_gate,
             child,
             scope,

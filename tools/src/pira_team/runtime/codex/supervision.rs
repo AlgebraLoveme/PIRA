@@ -15,6 +15,26 @@ pub(super) fn settlement_deadline(now: Instant) -> Instant {
     now + GRACE + RPC_TIMEOUT
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThreadStatus {
+    Active,
+    Idle,
+    NotLoaded,
+    SystemError,
+}
+
+impl ThreadStatus {
+    pub(super) fn parse(kind: Option<&str>) -> Option<Self> {
+        match kind? {
+            "active" => Some(Self::Active),
+            "idle" => Some(Self::Idle),
+            "notLoaded" => Some(Self::NotLoaded),
+            "systemError" => Some(Self::SystemError),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct Turns {
     phase: Phase,
     admitted: HashSet<String>,
@@ -109,6 +129,7 @@ enum Observation {
         id: u64,
         deadline: Instant,
     },
+    Expired,
     Idle(Outcome),
 }
 
@@ -116,6 +137,8 @@ enum Observation {
 pub(super) struct Gap {
     status_after: Option<Instant>,
     observation: Observation,
+    active: bool,
+    inactive_during_read: Option<ThreadStatus>,
     deferred: Option<Outcome>,
     control_deadline: Option<Instant>,
     saw_successor: bool,
@@ -126,13 +149,21 @@ impl Gap {
         self.status_after = Some(now + GRACE);
     }
 
-    pub(super) fn expired(&self, now: impl Fn() -> Instant) -> Option<Result<Outcome, String>> {
+    pub(super) fn expired(&mut self, now: impl Fn() -> Instant) -> Option<Result<Outcome, String>> {
         if matches!(self.observation, Observation::Awaiting { deadline, .. } if now() >= deadline) {
+            self.observation = if self.active {
+                Observation::Unread
+            } else {
+                Observation::Expired
+            };
+        }
+        if matches!(self.observation, Observation::Expired) {
             return Some(Ok(("incomplete".into(), Some("native between-turn metadata acknowledgement deadline expired; no client kickoff; inspect native state and explicitly resume the same thread".into()))));
         }
-        if self
-            .control_deadline
-            .is_some_and(|deadline| now() >= deadline)
+        if !self.active
+            && self
+                .control_deadline
+                .is_some_and(|deadline| now() >= deadline)
         {
             return Some(Err("native goal control/continuation acknowledgement unavailable at bounded settlement; outcome unknown; no client kickoff".into()));
         }
@@ -140,9 +171,9 @@ impl Gap {
     }
 
     pub(super) fn mutation_sent(&mut self, now: impl Fn() -> Instant) {
-        self.goal_changed();
+        self.observation = Observation::Unread;
         self.start_grace(now());
-        self.control_deadline = Some(settlement_deadline(now()));
+        self.control_deadline = (!self.active).then(|| settlement_deadline(now()));
     }
 
     pub(super) fn control_replied(&mut self) {
@@ -150,19 +181,25 @@ impl Gap {
     }
 
     pub(super) fn goal_changed(&mut self) {
+        // Goal metadata does not contradict a positive thread status.
         self.observation = Observation::Unread;
     }
 
     pub(super) fn after_control(&mut self, watch_goal: bool) -> Option<Outcome> {
+        if self.active {
+            return None;
+        }
         self.deferred.take().filter(|_| !watch_goal)
     }
 
     pub(super) fn status_due(&self, now: Instant) -> bool {
-        matches!(self.observation, Observation::Unread)
+        !self.active
+            && matches!(self.observation, Observation::Unread)
             && self.status_after.is_some_and(|deadline| now >= deadline)
     }
 
     pub(super) fn read_sent(&mut self, read: Read, id: u64, deadline: Instant) {
+        self.inactive_during_read = None;
         self.observation = Observation::Awaiting { read, id, deadline };
     }
 
@@ -179,10 +216,47 @@ impl Gap {
         }
     }
 
+    pub(super) fn status_changed(&mut self, status: ThreadStatus, now: Instant) {
+        if status == ThreadStatus::Active {
+            self.active = true;
+            self.control_deadline = None;
+            // Retire a now-stale status read even if its reply never arrives.
+            if !matches!(
+                self.observation,
+                Observation::Awaiting {
+                    read: Read::Goal,
+                    ..
+                }
+            ) {
+                self.observation = Observation::Unread;
+            }
+        } else if std::mem::take(&mut self.active) {
+            self.status_after = Some(now);
+        } else if matches!(
+            self.observation,
+            Observation::Awaiting {
+                read: Read::Status,
+                ..
+            }
+        ) {
+            // An equivalent idle ACK can still settle; a contradicting snapshot
+            // cannot supersede the later notification.
+            self.inactive_during_read = Some(status);
+        }
+    }
+
     pub(super) fn thread_status(&mut self, status: Option<&str>, goal: &Value, text: Option<&str>) {
+        if self
+            .inactive_during_read
+            .take()
+            .is_some_and(|latest| Some(latest) != ThreadStatus::parse(status))
+        {
+            return;
+        }
         match status {
             Some("active") => {
                 // Positive native work has no lifetime bound, even after an unknown ACK.
+                self.active = true;
                 self.status_after = None;
                 self.control_deadline = None;
             }
@@ -200,7 +274,7 @@ impl Gap {
 
     // Only called after replay and the ready queue have both been drained.
     pub(super) fn drained_idle(&mut self, uncertain_control: bool) -> Option<Outcome> {
-        if !matches!(self.observation, Observation::Idle(_)) {
+        if self.active || !matches!(self.observation, Observation::Idle(_)) {
             return None;
         }
         let Observation::Idle(outcome) = std::mem::take(&mut self.observation) else {
@@ -254,11 +328,30 @@ mod tests {
         assert!(gap.expired(|| deadline - Duration::from_nanos(1)).is_none());
         let (status, error) = gap.expired(|| deadline).unwrap().unwrap();
         assert_eq!(status, "incomplete");
+        assert!(gap.take_reply(1).is_none());
         assert!(
             error
                 .unwrap()
                 .contains("metadata acknowledgement deadline expired")
         );
+    }
+
+    #[test]
+    fn active_notification_retires_stale_reads_without_scheduling_more() {
+        let now = Instant::now();
+        let deadline = now + RPC_TIMEOUT;
+        let mut gap = Gap::default();
+        gap.read_sent(Read::Status, 7, deadline);
+        gap.status_changed(ThreadStatus::Active, now);
+        assert!(gap.take_reply(7).is_none());
+        gap.mutation_sent(|| now);
+        gap.read_sent(Read::Goal, 8, deadline);
+        assert!(gap.expired(|| deadline).is_none());
+        assert!(gap.take_reply(8).is_none());
+        assert!(!gap.status_due(deadline + GRACE));
+        gap.status_changed(ThreadStatus::Idle, deadline + GRACE);
+        assert!(gap.expired(|| deadline + GRACE).is_none());
+        assert!(gap.status_due(deadline + GRACE));
     }
 
     #[test]

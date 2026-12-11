@@ -2,10 +2,13 @@
 use super::*;
 pub(super) mod goal;
 mod rpc;
-use rpc::Rpc;
+use rpc::{Rpc, StartupEvidence};
 mod supervision;
 use std::ops::ControlFlow;
-use supervision::{Read as GapRead, Turns};
+use supervision::{Read as GapRead, ThreadStatus, Turns};
+
+// Match the native worker initialization allowance; history hydration can be slow.
+const RESUME_HANDSHAKE: Duration = Duration::from_secs(60);
 
 pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
     let TurnRequest {
@@ -41,6 +44,17 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
         let mut params = json!({"model":options.model,"cwd":options.cwd,"sandbox":options.execution.mode,"config":crate::harness::codex::execution_config(&options.execution),
         "approvalPolicy":"never","baseInstructions":policy,"developerInstructions":""});
         let retained_thread = manifest["thread_id"].as_str().map(str::to_owned);
+        let permissions = |thread: &Value| {
+            if thread["sandbox"] != options.execution.sandbox || thread["approvalPolicy"] != "never"
+            {
+                Err(format!(
+                    "Codex did not confirm {}/approval-never exact caller permissions",
+                    options.execution.mode
+                ))
+            } else {
+                Ok(())
+            }
+        };
         let thread = if let Some(id) = retained_thread.as_deref() {
             // Query the unloaded persisted thread before resume: resume itself can
             // start an active goal. Never send both resume-owned and client kickoff.
@@ -71,7 +85,6 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 {
                     Ok(goal) => goal,
                     Err(error) => {
-                        lifecycle::context::refused(run, manifest)?;
                         return Err(if continuation.native_only() {
                             format!("native goal mutation not sent: state read failed before activation: {error}")
                         } else { error });
@@ -80,7 +93,6 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
             } else if manifest["native_goal"]["status"] == "active"
                 || manifest["goal_control_receipt"]["status"] == "unknown"
             {
-                lifecycle::context::refused(run, manifest)?;
                 return Err("unsupported Codex Goal resume: thread/goal/get unavailable; no model work started".into());
             }
             if let lifecycle::goal::Continuation::Goal(control) = continuation {
@@ -126,7 +138,6 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
             }
             if goal["status"] == "active" {
                 if manifest["goal_resume_safe"] != true || repair || capability.is_err() {
-                    lifecycle::context::refused(run, manifest)?;
                     capability.as_ref().map_err(|e| {
                         format!("unsupported Codex Goal supervision: {e}; no model work started")
                     })?;
@@ -157,11 +168,39 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                     "pira_team warning: Codex schema lacks metadata-only resume; using bounded legacy resume; update Codex to avoid full-history hydration and its 16 MiB event limit"
                 ));
             }
-            let result = server.request("thread/resume", params)?;
-            if result["thread"]["id"].as_str() != Some(id) {
-                return Err("Codex resumed a different thread".into());
-            }
-            result
+            // Persist uncertainty before attempting dispatch: a backend can execute
+            // before its ACK, including if this launcher dies at writer handoff.
+            lifecycle::context::before_dispatch(run, manifest)?;
+            let mut queued = false;
+            let response = server.request_after_enqueue(
+                "thread/resume",
+                params,
+                Some(Instant::now() + RESUME_HANDSHAKE),
+                || {
+                    queued = true;
+                    Ok(())
+                },
+                |evidence| match evidence {
+                    StartupEvidence::Reply(thread) => {
+                        if thread["thread"]["id"].as_str() != Some(id) {
+                            return Err("Codex resumed a different thread".into());
+                        }
+                        permissions(thread)
+                    }
+                    // Only preauthorized native resume delivered the new phase
+                    // and handoff before native execution could start.
+                    StartupEvidence::NativeWork if !goal_engaged => Err("native work observed during ordinary resume; current assignment not admitted; no injection or client kickoff".into()),
+                    StartupEvidence::NativeWork => Ok(()),
+                },
+            );
+            response.map_err(|error| {
+                if queued {
+                    error
+                } else {
+                    lifecycle::context::not_queued(manifest);
+                    format!("thread/resume not queued: {error}")
+                }
+            })?
         } else {
             if continuation.native_only() {
                 return Err(
@@ -169,19 +208,15 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 );
             }
             params["ephemeral"] = json!(false);
-            server.request("thread/start", params)?
+            let thread = server.request("thread/start", params)?;
+            permissions(&thread)?;
+            thread
         };
-        lifecycle::context::accepted(manifest);
-        if thread["sandbox"] != options.execution.sandbox || thread["approvalPolicy"] != "never" {
-            return Err(format!(
-                "Codex did not confirm {}/approval-never exact caller permissions",
-                options.execution.mode
-            ));
-        }
         let thread_id = thread["thread"]["id"]
             .as_str()
             .ok_or("missing Codex thread ID")?
             .to_owned();
+        lifecycle::context::validated(manifest);
         server.thread_id = Some(thread_id.clone());
         manifest["thread_id"] = json!(thread_id);
         lifecycle::save_json(&run.join("manifest.json"), manifest)?;
@@ -189,12 +224,21 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
             && !goal_engaged
             && manifest["phase_instructions"].as_str() != Some(phase.as_str())
         {
-            server.request(
-            "thread/inject_items",
-            json!({"threadId":thread_id,"items":[{
-                "type":"message","role":"developer","content":[{"type":"input_text","text":phase}]
-            }]}),
-        )?;
+            server.request_after_enqueue(
+                "thread/inject_items",
+                json!({"threadId":thread_id,"items":[{
+                    "type":"message","role":"developer","content":[{"type":"input_text","text":phase}]
+                }]}), None, || Ok(()),
+                |evidence| {
+                    if matches!(evidence, StartupEvidence::NativeWork) {
+                        // Injection was already sent, but no task was started by this client.
+                        // Preserve the earlier confirmed settings, bar implicit replay.
+                        lifecycle::context::before_dispatch(run, manifest)?;
+                        return Err("native work observed during phase injection; no client kickoff".into());
+                    }
+                    Ok(())
+                },
+            )?;
             manifest["phase_instructions"] = json!(phase);
             lifecycle::save_json(&run.join("manifest.json"), manifest)?;
         }
@@ -245,9 +289,19 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
             String,
             mpsc::Sender<Value>,
         )> = None;
+        let mut expiry_prefix = None;
         loop {
             if let Some(expired) = turns.gap().and_then(|gap| gap.expired(Instant::now)) {
-                return expired;
+                // A ready successor or status change can supersede this read.
+                // Freeze the prefix: unrelated traffic cannot extend the budget.
+                if !crate::CANCELLED.load(Ordering::SeqCst)
+                    && server.received_end
+                        >= *expiry_prefix.get_or_insert_with(|| server.ingress_end())
+                {
+                    return expired;
+                }
+            } else {
+                expiry_prefix = None;
             }
             if let Some(pending) = pending_goal.as_mut() {
                 if pending.awaiting_reply() && Instant::now() >= pending.deadline {
@@ -457,6 +511,12 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                 }
                 Event::Protocol(value, frame) => {
                     server.received_end = frame.end;
+                    if let Some(status) = server.replayed_resume_status(&frame) {
+                        if let Some(gap) = turns.gap() {
+                            gap.status_changed(status, Instant::now());
+                        }
+                        continue;
+                    }
                     if value.get("method").is_some() && value.get("id").is_some() {
                         server.refuse_server_request(&value["id"])?;
                         return Err("unexpected approval/tool request refused".into());
@@ -606,6 +666,13 @@ pub(crate) fn turn(request: TurnRequest<'_>) -> Result<Turn, String> {
                         continue;
                     }
                     match value["method"].as_str() {
+                        Some("thread/status/changed") => {
+                            if let Some(status) = ThreadStatus::parse(p["status"]["type"].as_str())
+                                && let Some(gap) = turns.gap()
+                            {
+                                gap.status_changed(status, Instant::now());
+                            }
+                        }
                         Some("thread/goal/updated") => {
                             observation = observation
                                 .checked_add(1)
@@ -840,7 +907,9 @@ pub(crate) fn settled_goal(
             );
         }
         match operation {
-            lifecycle::goal::ColdOperation::Inspect => Ok(json!({"goal":before})),
+            lifecycle::goal::ColdOperation::Inspect => {
+                Ok(json!({"status":"inspected","goal":before}))
+            }
             lifecycle::goal::ColdOperation::Mutate => {
                 let receipt = goal::apply(
                     &mut server,
@@ -852,11 +921,6 @@ pub(crate) fn settled_goal(
                     deadline,
                 )?;
                 let receipt = goal::retain(run, manifest, receipt);
-                server.shutdown();
-                if manifest.get("goal_control_pending").is_some() {
-                    goal::recover(run, manifest)?;
-                    return Ok(manifest["goal_control_receipt"].clone());
-                }
                 Ok(receipt)
             }
         }
@@ -864,11 +928,15 @@ pub(crate) fn settled_goal(
     // Drop/shutdown has completed even on preflight/RPC failure. Do not retire
     // unknown deliveries, nor admit another operation, while any scope survives.
     super::settle_metadata(run, &manifest["revision"])?;
-    if manifest.get("goal_control_pending").is_some() {
+    let receipt = outcome?;
+    if receipt["status"] == "unknown"
+        && manifest["goal_control_pending"]["logs"] == json!(dir)
+        && manifest["goal_control_pending"]["request_id"] == receipt["request_id"]
+    {
         goal::recover(run, manifest)?;
         return Ok(manifest["goal_control_receipt"].clone());
     }
-    outcome
+    Ok(receipt)
 }
 
 fn fresh_goal(server: &mut Rpc, thread: &str, deadline: Option<Instant>) -> Result<Value, String> {

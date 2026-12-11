@@ -72,7 +72,7 @@ impl Pending {
     ) -> Result<Option<Value>, String> {
         if let Some(error) = value.get("error") {
             return Ok(Some(
-                json!({"status":"rejected","operation":"goal","action":self.action.name(),"error":error.to_string(),"native_error":error}),
+                json!({"status":"rejected","operation":"goal","action":self.action.name(),"effect_sent":self.sent(),"error":error.to_string(),"native_error":error}),
             ));
         }
         let result = value
@@ -113,14 +113,18 @@ impl Pending {
                         self.action,
                         Action::Set(_) | Action::Edit(_) | Action::Resume
                     );
-                self.id = server.enqueue_under_gate(method, params, |server| {
-                    record_pending(server, run, manifest, &self.action, true)?;
-                    // Interrupt admission uses the same gate lock.
-                    if crate::CANCELLED.load(Ordering::SeqCst) {
-                        return Err("goal mutation not sent: owner cancelled".into());
-                    }
-                    Ok(())
-                })?;
+                self.id = enqueue(
+                    server,
+                    method,
+                    params,
+                    run,
+                    manifest,
+                    &self.action,
+                    true,
+                    self.deadline,
+                    lifecycle::save_json,
+                    crate::storage::sync_directory,
+                )?;
                 self.phase = Phase::Mutate;
                 Ok(None)
             }
@@ -156,13 +160,12 @@ impl Pending {
         self.notify(outcome);
     }
     pub fn failure(&self, error: String) -> Value {
-        json!({"status":if self.sent() {"unknown"} else {"rejected"},"operation":"goal", "action":self.action.name(),"error":error,"request_id":self.id})
+        json!({"status":if self.sent() {"unknown"} else {"rejected"},"operation":"goal", "action":self.action.name(),"error":error,"request_id":self.id,"effect_sent":self.sent()})
     }
 }
 
-fn record_pending(
+fn stage_pending(
     server: &Rpc,
-    run: &Path,
     manifest: &mut Value,
     action: &Action,
     native_live: bool,
@@ -181,10 +184,79 @@ fn record_pending(
             .ok_or("invalid unresolved native control history")?
             .push(retained);
     }
+    // Clear the old receipt only when staging its successor, after archival.
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("goal_control_receipt");
     manifest["goal_control_pending"] = json!({"action":action.name(),
         "objective":match action { Action::Set(s) | Action::Edit(s) => Some(s), _ => None },
         "request_id":server.next_id,"logs":server.dir,"native_live":native_live,"events_offset":server.received_end,"observation":manifest["goal_observation"],"revision":manifest["revision"]});
-    lifecycle::save_json(&run.join("manifest.json"), manifest)
+    Ok(())
+}
+
+// Journal before enqueue for crash recovery. An ordinary admission error is known
+// unsent: roll back only this attempted journal update, preserving older delivery.
+fn enqueue(
+    server: &mut Rpc,
+    method: &str,
+    params: Value,
+    run: &Path,
+    manifest: &mut Value,
+    action: &Action,
+    native_live: bool,
+    deadline: Instant,
+    mut save: impl FnMut(&Path, &Value) -> Result<(), String>,
+    mut sync_parent: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<u64, String> {
+    let path = run.join("manifest.json");
+    let mut publish = |next: &Value| {
+        save(&path, next)?;
+        // Delegated save_json already syncs its parent. Require the same
+        // platform sync for local ledger renames, including a rollback.
+        if crate::remote::delegated_context().is_none() {
+            sync_parent(run).map_err(|e| format!("sync local goal journal directory: {e}"))?;
+        }
+        Ok(())
+    };
+    let mut staged = manifest.clone();
+    let mut prior = None;
+    let sent = server.enqueue_goal(method, params, deadline, |server| {
+        stage_pending(server, &mut staged, action, native_live)?;
+        // The owner's in-memory manifest may include other unpublished changes.
+        prior = Some(lifecycle::read_json(&path)?);
+        publish(&staged)
+    });
+    match sent {
+        Ok(id) => {
+            *manifest = staged;
+            Ok(id)
+        }
+        Err(error) => {
+            if let Some(prior) = prior {
+                // A failed directory sync can follow a successful rename. With
+                // run ownership still held, distinguish it from a pre-rename error.
+                let restored = lifecycle::read_json(&path).and_then(|visible| {
+                    if visible == prior {
+                        Ok(())
+                    } else if visible == staged {
+                        publish(&prior)
+                    } else {
+                        Err(
+                            "manifest differs from both prior and staged state; not overwritten"
+                                .into(),
+                        )
+                    }
+                });
+                if let Err(restore) = restored {
+                    return Err(format!(
+                        "{error}; unsent goal ledger restoration unresolved: {restore}"
+                    ));
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn apply(
@@ -196,18 +268,56 @@ pub(super) fn apply(
     manifest: &mut Value,
     deadline: Instant,
 ) -> Result<Value, String> {
+    apply_using(
+        server,
+        action,
+        before,
+        thread,
+        run,
+        manifest,
+        deadline,
+        lifecycle::save_json,
+        crate::storage::sync_directory,
+    )
+}
+
+pub(super) fn apply_using(
+    server: &mut Rpc,
+    action: &Action,
+    before: &Value,
+    thread: &str,
+    run: &Path,
+    manifest: &mut Value,
+    deadline: Instant,
+    save: impl FnMut(&Path, &Value) -> Result<(), String>,
+    sync_parent: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<Value, String> {
     let (method, params) = native::request(action, before, thread)?;
-    if crate::CANCELLED.load(Ordering::SeqCst) {
-        return Ok(
-            json!({"status":"rejected","operation":"goal","action":action.name(),"error":"goal mutation not sent: owner cancelled"}),
-        );
-    }
-    record_pending(server, run, manifest, action, false)?;
-    let result = match server.request_until(method, params, Some(deadline)) {
+    let id = match enqueue(
+        server,
+        method,
+        params,
+        run,
+        manifest,
+        action,
+        false,
+        deadline,
+        save,
+        sync_parent,
+    ) {
+        Ok(id) => id,
+        Err(error) => {
+            return Ok(
+                json!({"status":"rejected","operation":"goal","action":action.name(),
+            "effect_sent":false,"error":format!("goal mutation not sent: {error}")}),
+            );
+        }
+    };
+    let result = match server.response_until(method, id, Some(deadline)) {
         Ok(result) => result,
         Err(error) => {
             return Ok(
-                json!({"status":if error.starts_with(&format!("Codex {method}:")) || error == "interrupted during worker startup" || error.starts_with("goal mutation not sent:") {"rejected"} else {"unknown"},
+                json!({"status":if error.starts_with(&format!("Codex {method}:")) {"rejected"} else {"unknown"},
             "operation":"goal","action":action.name(),"error":format!("{error}; inspect native goal state before retrying")}),
             );
         }
@@ -216,6 +326,11 @@ pub(super) fn apply(
 }
 
 pub(crate) fn retain(run: &Path, manifest: &mut Value, mut outcome: Value) -> Value {
+    outcome["run_id"] = manifest["run_id"].clone();
+    outcome["revision"] = manifest["revision"].clone();
+    if outcome["effect_sent"] == false {
+        return outcome;
+    }
     if let Some(pending) = manifest.get("goal_control_pending") {
         for key in ["request_id", "logs", "events_offset"] {
             if let Some(value) = pending.get(key) {
@@ -226,8 +341,6 @@ pub(crate) fn retain(run: &Path, manifest: &mut Value, mut outcome: Value) -> Va
     if let Some(goal) = outcome.get("observed_goal").or_else(|| outcome.get("goal")) {
         manifest["native_goal"] = goal.clone();
     }
-    outcome["run_id"] = manifest["run_id"].clone();
-    outcome["revision"] = manifest["revision"].clone();
     if outcome["status"] != "unknown" {
         manifest
             .as_object_mut()
@@ -243,33 +356,36 @@ pub(crate) fn retain(run: &Path, manifest: &mut Value, mut outcome: Value) -> Va
     outcome
 }
 
+// A later revision cannot deliver or replay an earlier pending request.
+pub(in crate::runtime) fn current_pending(manifest: &Value) -> Result<Option<&Value>, String> {
+    let Some(pending) = manifest.get("goal_control_pending") else {
+        return Ok(None);
+    };
+    let revision = |value: &Value| {
+        value
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("invalid goal delivery revision")
+    };
+    if !pending["request_id"].is_u64() {
+        return Err("retained goal delivery lacks revision/request identity".into());
+    }
+    match revision(&pending["revision"])?.cmp(&revision(&manifest["revision"])?) {
+        std::cmp::Ordering::Less => Ok(None),
+        std::cmp::Ordering::Equal => Ok(Some(pending)),
+        std::cmp::Ordering::Greater => {
+            Err("retained goal delivery belongs to a future revision".into())
+        }
+    }
+}
+
 /// Reconcile only logged official acknowledgements after guarded owner settlement.
 /// A missing acknowledgement stays unknown; no native request is replayed.
 pub(crate) fn recover(run: &Path, manifest: &mut Value) -> Result<(), String> {
     crate::runtime::settle_metadata(run, &manifest["revision"])?;
-    let Some(pending) = manifest.get("goal_control_pending").cloned() else {
+    let Some(pending) = current_pending(manifest)? else {
         return Ok(());
     };
-    if !pending["request_id"].is_u64()
-        || !pending["revision"].is_u64()
-        || !manifest["revision"].is_u64()
-    {
-        return Err("retained goal delivery lacks revision/request identity".into());
-    }
-    if pending["revision"]
-        .as_u64()
-        .zip(manifest["revision"].as_u64())
-        .is_some_and(|(pending, current)| pending < current)
-    {
-        // An ordinary new invocation does not own the earlier RPC. Its stopped
-        // delivery identity remains intact, rather than being replayed or erased.
-        return Ok(());
-    }
-    if pending["revision"] != manifest["revision"] || !pending["request_id"].is_u64() {
-        return Err(
-            "retained goal delivery belongs to another revision or lacks request identity".into(),
-        );
-    }
     let action = Action::parse(
         pending["action"]
             .as_str()

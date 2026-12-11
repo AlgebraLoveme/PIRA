@@ -15,10 +15,23 @@ pub(super) struct Overrides {
     pub(super) gate: Option<String>,
 }
 
+pub(super) enum ResumeTask {
+    Continue,
+    LegacyFix,
+    Supplied,
+}
+
+enum Selection {
+    Continue,
+    Replace,
+    Metadata,
+}
+
 struct Retained {
     owner: Owner,
     options: Options,
     manifest: Value,
+    confirmed: Option<Value>,
 }
 
 impl Retained {
@@ -28,6 +41,7 @@ impl Retained {
         target: Option<&Value>,
         overrides: Overrides,
         task: Option<String>,
+        selection: Selection,
     ) -> Result<Self, String> {
         let session = profile::caller_session()?;
         let run = storage::locate_for(&root, reference, &session)?;
@@ -40,33 +54,59 @@ impl Retained {
             runtime::require_goal_target(&run, target)?;
         }
 
-        let mut manifest = read_json(&run.join("manifest.json"))?;
-        // Backfill only after original creator evidence passed the ownership gate.
-        manifest["creator_main_session_id"] = json!(session);
-        if crate::harness::Harness::from_transport(manifest["transport"].as_str().unwrap_or(""))
+        let latest = read_json(&run.join("manifest.json"))?;
+        if crate::harness::Harness::from_transport(latest["transport"].as_str().unwrap_or(""))
             .is_none()
-            || manifest["thread_id"].as_str().is_none()
+            || latest["thread_id"].as_str().is_none()
         {
             return Err(
                 "run has no retained native conversation; legacy ephemeral runs cannot resume"
                     .into(),
             );
         }
-        if manifest["status"] == "running" {
+        if latest["status"] == "running" {
             return Err("run retains unsettled running state; refusing automatic replay; use interrupt -r RUN_ID for guarded settlement, inspect retained diagnostics and external side effects, then explicitly resume".into());
         }
-        if !settlement::terminal(&manifest["status"]) {
+        if !settlement::terminal(&latest["status"]) {
             return Err("run is not in a resumable terminal state".into());
         }
-        runtime::recover_goal(&run, &mut manifest)?;
-        if manifest["transport"] == "app-server" {
+        // Recovery and even metadata-only goal commands can write latest.
+        // Holding run.lock prevents a new reservation after this tree check.
+        let mut settled = crate::subteam::require_settled(&run, &latest, &owner)?;
+        settlement::check_execution_snapshot(&run, &latest, &settled)?;
+        settled["creator_main_session_id"] = json!(session);
+        let confirmed = if context::uncertain(&run, &settled) {
+            if matches!(selection, Selection::Continue) {
+                return Err(context::EXPLICIT_RECOVERY.into());
+            }
+            Some(context::confirmed_before(&run, &settled)?)
+        } else {
+            None
+        };
+        if settled["transport"] == "app-server" {
             private_path(&run.join("codex-home"), true)?;
         }
-        let options = restore_options(root, &run, &manifest, parent, overrides, task)?;
+        let defaults = if matches!(selection, Selection::Replace) {
+            confirmed.as_ref()
+        } else {
+            None
+        };
+        let options = restore_options(
+            root,
+            &run,
+            &settled,
+            defaults.unwrap_or(&settled),
+            parent,
+            overrides,
+            task,
+        )?;
+        let mut manifest = settlement::with_current_goal(settled, &latest);
+        runtime::recover_goal(&run, &mut manifest)?;
         Ok(Self {
             owner,
             options,
             manifest,
+            confirmed,
         })
     }
 
@@ -93,7 +133,12 @@ impl Retained {
     }
 
     fn advance(&mut self, replacement: bool) -> Result<(), String> {
-        context::stage(&self.options, &mut self.manifest, replacement);
+        context::stage(
+            &self.options,
+            &mut self.manifest,
+            replacement,
+            self.confirmed.as_ref(),
+        );
         self.manifest["allow_subteam"] = json!(self.options.allow_subteam);
         self.manifest["schema_version"] = json!(4);
         let next = self.manifest["revision"]
@@ -119,6 +164,7 @@ fn restore_options(
     root: PathBuf,
     run: &Path,
     manifest: &Value,
+    defaults: &Value,
     parent: Value,
     overrides: Overrides,
     task: Option<String>,
@@ -143,9 +189,14 @@ fn restore_options(
     };
     let sources = json!({"model":if model.is_some() {"explicit"} else {"run"},
         "effort":if effort.is_some() {"explicit"} else {"run"}});
+    let setting = |key: &str, explicit: Option<String>| {
+        explicit
+            .or_else(|| defaults[key].as_str().map(str::to_owned))
+            .ok_or_else(|| format!("no confirmed --{key}; specify --{key} on the replacement"))
+    };
     let (model, effort, _, execution) = profile::resolve(
-        Some(model.unwrap_or(text("model")?)),
-        Some(effort.unwrap_or(text("effort")?)),
+        Some(setting("model", model)?),
+        Some(setting("effort", effort)?),
         parent,
     )?;
     if manifest["transport"] != crate::harness::Harness::for_model(&model).transport() {
@@ -154,7 +205,7 @@ fn restore_options(
                 .into(),
         );
     }
-    let output = output.unwrap_or(text("output")?);
+    let output = setting("output", output)?;
     if !["artifact", "answer"].contains(&output.as_str()) {
         return Err("invalid output".into());
     }
@@ -192,9 +243,16 @@ fn restore_options(
         model,
         effort,
         profile_sources: sources,
-        service_tier: service_tier
-            .map(Ok)
-            .unwrap_or_else(|| crate::profile::service_tier::Tier::retained(manifest))?,
+        service_tier: match service_tier {
+            Some(tier) => tier,
+            None if defaults.get("revision").is_none() => {
+                return Err(
+                    "no confirmed --service-tier; specify --service-tier on the replacement".into(),
+                );
+            }
+            // A confirmed revision from before service tiers used standard.
+            None => profile::service_tier::Tier::retained(defaults)?,
+        },
         execution,
         task,
         label: None,
@@ -205,7 +263,7 @@ fn restore_options(
         inject_implement: inject_implement.unwrap_or(false),
         inject_fig: inject_fig.unwrap_or(false),
         inject_write: inject_write.unwrap_or(false),
-        allow_subteam: allow_subteam.unwrap_or(false) || manifest["allow_subteam"] == true,
+        allow_subteam: allow_subteam.unwrap_or(false) || defaults["allow_subteam"] == true,
         authentication: crate::authentication::Authentication::Caller,
         ctx_store,
         dec_store,
@@ -223,12 +281,23 @@ pub(super) fn resume(
     reference: &str,
     overrides: Overrides,
     task: String,
-    replacement: bool,
+    resume_task: ResumeTask,
     deliver: Deliver,
 ) -> Result<(), String> {
-    let mut selected = Retained::select(root, reference, None, overrides, Some(task))?;
+    let mut selected = Retained::select(
+        root,
+        reference,
+        None,
+        overrides,
+        Some(task),
+        if matches!(resume_task, ResumeTask::Supplied) {
+            Selection::Replace
+        } else {
+            Selection::Continue
+        },
+    )?;
     selected.checkpoint()?;
-    selected.advance(replacement)?;
+    selected.advance(!matches!(resume_task, ResumeTask::Continue))?;
     let outcome = admitted_revision(
         &mut selected.options,
         &selected.owner.run,
@@ -246,13 +315,28 @@ pub(super) fn goal(
     action: &goal::Action,
     publish: Option<&goal::ReceiptPublisher<'_>>,
 ) -> Result<Value, String> {
-    let mut selected = Retained::select(root, reference, target, Overrides::default(), None)?;
+    let mut selected = Retained::select(
+        root,
+        reference,
+        target,
+        Overrides::default(),
+        None,
+        if action.starts_work() {
+            Selection::Continue
+        } else {
+            Selection::Metadata
+        },
+    )?;
     if selected.manifest["transport"] != "app-server" {
         return Err("goal control requires a retained Codex App Server thread".into());
     }
     if selected.manifest["execution_permissions"]["sandbox_policy"]
         != selected.options.execution.sandbox
         || selected.manifest["execution_permissions"]["approval_policy"] != "never"
+        || selected.confirmed.as_ref().is_some_and(|prior| {
+            prior["execution_permissions"]["sandbox_policy"] != selected.options.execution.sandbox
+                || prior["execution_permissions"]["approval_policy"] != "never"
+        })
     {
         return Err("current caller permissions differ from retained worker policy; goal rejected without mutation".into());
     }
@@ -280,6 +364,12 @@ pub(super) fn goal(
         return Ok(preflight);
     }
 
+    if preflight["status"] != "inspected" || preflight.get("goal").is_none() {
+        return Err(
+            "native goal inspection did not establish a current snapshot; no revision allocated"
+                .into(),
+        );
+    }
     selected.advance(false)?;
     let outcome = goal::continue_goal(
         &mut selected.options,

@@ -76,3 +76,24 @@ fn metadata_writer_and_reader_share_exact_encoded_boundary() {
     fs::write(&path, vec![b' '; MAX_METADATA_BYTES + 1]).unwrap();
     assert_eq!(read_json(&path).unwrap_err(), "run metadata exceeds 16 MiB");
 }
+
+#[test]
+fn snapshot_failure_leaves_running_latest_and_active_tree() {
+    let (_dir, run, mut working, mut tree) = resume_fixture();
+    working["status"] = json!("running");
+    working["revisions"] = json!([]);
+    save_json(&run.join("manifest.json"), &working).unwrap();
+    tree["members"]["run"]["active"] = json!(true);
+    save_json(&run.join("tree.json"), &tree).unwrap();
+    let snapshot = run.join("revisions/000001/manifest.json");
+    fs::remove_file(&snapshot).unwrap();
+    let obstacle = snapshot.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&obstacle, b"unowned").unwrap();
+    let mut terminal = working.clone();
+    terminal["status"] = json!("completed");
+    assert!(settle_revision(&run, &mut terminal).is_err());
+    assert_eq!(read_json(&run.join("manifest.json")).unwrap(), working);
+    assert_eq!(read_json(&run.join("tree.json")).unwrap(), tree);
+    assert!(!snapshot.exists());
+    assert_eq!(fs::read(obstacle).unwrap(), b"unowned");
+}

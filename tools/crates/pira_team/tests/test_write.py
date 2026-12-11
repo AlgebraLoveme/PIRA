@@ -6,7 +6,9 @@ from pathlib import Path
 import subprocess
 import unittest
 
-from team_fixture import TeamFixture
+from resume_peer_fixture import ResumePeer
+from test_resume_handshake import assert_bad_resume_reply, assert_no_implicit_replay
+from team_fixture import TeamFixture, write_settled_manifest
 
 
 class WriteTests(unittest.TestCase):
@@ -119,7 +121,7 @@ class WriteTests(unittest.TestCase):
                 manifest = json.loads(path.read_text())
                 manifest.pop("inject_write")
                 manifest["worker_policy_version"] = version
-                path.write_text(json.dumps(manifest))
+                write_settled_manifest(path, manifest)
                 prefix = (run / "policy.md").read_bytes()
                 for flags, selected in (((), False), (("--inject-write",), True), ((), True)):
                     resumed = self.resume(first, *flags)
@@ -142,7 +144,7 @@ class WriteTests(unittest.TestCase):
                 self.assertGreater(current, 21)
                 prefix = (run / "policy.md").read_bytes()
                 retained = dict(initial, coordinator_policy_version=current - 1)
-                path.write_text(json.dumps(retained))
+                write_settled_manifest(path, retained)
                 for refreshed in (True, False):
                     resumed = self.resume(first, *(flags if refreshed else ()))
                     manifest = self.metadata(resumed)
@@ -184,6 +186,7 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(Path(manifest["review_checkpoint"]).read_bytes(), checkpoint)
 
     def test_unacknowledged_writing_is_not_marked_received(self) -> None:
+        wire = ResumePeer(self.fixture)
         first = self.launch()
         self.env["TEAM_BAD_PERMISSION"] = "1"
         failed = self.fixture.access("resume", first["run_id"], "--inject-write")
@@ -191,12 +194,17 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(failed.stdout, "")
         self.assertIn("Codex did not confirm", failed.stderr)
         self.assertFalse(self.metadata(first)["inject_write"])
+        run = Path(first["run_root"])
+        assert_bad_resume_reply(self, wire, run)
         self.env.pop("TEAM_BAD_PERMISSION")
-        resumed = self.resume(first)
+        assert_no_implicit_replay(self, wire, self.fixture.access, run)
+        resumed = self.resume(first, "--task", "explicit recovery", "--completion-gate", "Report checks")
         self.assert_writing(self.phase(resumed), 0)
+        self.assert_writing(self.state(resumed)["turn_details"][-1]["phase"], 0)
         self.assertFalse(self.metadata(resumed)["inject_write"])
         retried = self.resume(first, "--inject-write")
         self.assert_writing(self.phase(retried), 1)
+        self.assert_writing(self.state(retried)["turn_details"][-1]["phase"], 1)
         self.assertTrue(self.metadata(retried)["inject_write"])
 
     def test_acknowledged_writing_survives_failed_turn_without_duplicate(self) -> None:

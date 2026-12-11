@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, MagicMock, patch
 import subteam_fixture
-from team_fixture import TeamFixture
+from team_fixture import TeamFixture, write_settled_manifest
 from native_fixture import Boundary, process_exit_waiter, wait_owner
 
 
@@ -361,7 +361,7 @@ class SubteamTests(unittest.TestCase):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         manifest.pop("allow_subteam")
         manifest["worker_policy_version"] = 17
-        path.write_text(json.dumps(manifest), encoding="utf-8")
+        write_settled_manifest(path, manifest)
         original = (path.parent / "policy.md").read_bytes()
         process, _ = self.start(allow=False, resume=coordinator)
         self.assertFalse(self.manifest(coordinator)["allow_subteam"])

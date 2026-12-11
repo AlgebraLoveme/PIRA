@@ -12,6 +12,14 @@ import sys
 from native_fixture import cleanup_temporary, windows_verbatim_path
 
 
+def write_settled_manifest(latest: Path, state: dict) -> None:
+    """Model settlement: the numbered snapshot and latest contain the same state."""
+    snapshot = latest.parent / "revisions" / f"{state['revision']:06}" / "manifest.json"
+    content = json.dumps(state)
+    snapshot.write_text(content, encoding="utf-8")
+    latest.write_text(content, encoding="utf-8")
+
+
 class TeamFixture:
     """Own an isolated session; register teardown before any fallible setup."""
     def __init__(self, add_cleanup: Callable[..., None]) -> None:

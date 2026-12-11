@@ -232,6 +232,111 @@ class GoalControlTests(unittest.TestCase):
         self.assertEqual(self.manifest(run)["result"], before["result"])
         self.assertEqual(self.manifest(run)["revision"], before["revision"])
 
+    def test_new_command_never_returns_older_unknown_delivery(self):
+        self.assertEqual(self.f.launch("ordinary handoff").returncode, 0)
+        run = self.run_path()
+        self.f.env["TEAM_GOAL_MUTATION_REPLY"] = "{}"
+        unknown = json.loads(self.goal(run, "clear", accepted=False).stdout)
+        self.assertEqual(unknown["status"], "unknown")
+        pending = self.manifest(run)["goal_control_pending"]
+        self.f.env.pop("TEAM_GOAL_MUTATION_REPLY")
+        for action in ("pause", "resume", "set"):
+            with self.subTest(action=action):
+                if action == "set":
+                    self.f.env["TEAM_GOAL_REPLY"] = "{}"
+                result = self.goal(run, action, "not admitted" if action == "set" else None, accepted=False)
+                if action == "set":
+                    self.assertIn("missing required native Goal snapshot", result.stderr)
+                else:
+                    rejected = json.loads(result.stdout)
+                    self.assertEqual((rejected["status"], rejected["action"]), ("rejected", action))
+                    self.assertIs(rejected["effect_sent"], False)
+                self.assertEqual(self.manifest(run)["revision"], 1)
+                self.assertEqual(self.manifest(run)["goal_control_pending"], pending)
+        self.assertEqual(sum(r["method"] == "thread/goal/clear" for r in self.requests(run)), 1)
+        self.assertFalse(any(r["method"] == "thread/goal/set" for r in self.requests(run)))
+
+    def test_cold_selection_refuses_reserved_predecessor_before_recovery_or_metadata(self):
+        self.assertEqual(self.f.launch("retained assignment").returncode, 0)
+        run = self.run_path()
+        self.f.env["TEAM_GOAL_MUTATION_REPLY"] = "{}"
+        self.assertEqual(json.loads(self.goal(run, "clear", accepted=False).stdout)["status"], "unknown")
+        self.f.env.pop("TEAM_GOAL_MUTATION_REPLY")
+        tree_path = run / "tree.json"
+        tree = json.loads(tree_path.read_text())
+        member = tree["members"][run.name]
+        member.update(active=True, revision=2, prepublication={"previous":dict(member)})
+        tree_path.write_text(json.dumps(tree))
+        path = run / "manifest.json"
+        # Make the effect of even an unsolicited ACK rescan observable.
+        latest = self.manifest(run)
+        latest["goal_control_receipt"]["error"] = "retained diagnostic from prior owner"
+        path.write_text(json.dumps(latest))
+        before = path.read_bytes(), tree_path.read_bytes(), self.requests(run), self.state(run)
+        for args in [("goal", "clear"), ("goal", "set", "never dispatched"), ("resume",)]:
+            with self.subTest(args=args):
+                result = self.f.access(args[0], run.name, *args[1:])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("guarded recovery", result.stderr)
+                self.assertEqual(before, (path.read_bytes(), tree_path.read_bytes(), self.requests(run), self.state(run)))
+                self.assertFalse((run / "revisions/000002").exists())
+
+    def test_new_goal_archives_older_unknown_pair_and_returns_its_own_ack(self):
+        self.assertEqual(self.f.launch("retained assignment").returncode, 0)
+        run = self.run_path()
+        self.f.env["TEAM_GOAL_MUTATION_REPLY"] = "{}"
+        self.assertEqual(json.loads(self.goal(run, "clear", accepted=False).stdout)["status"], "unknown")
+        self.f.env.pop("TEAM_GOAL_MUTATION_REPLY")
+        # Reconcile the current attempt first, without dispatching a second mutation.
+        self.goal(run, "pause", accepted=False)
+        before = self.manifest(run)
+        pair = {"pending":before["goal_control_pending"], "receipt":before["goal_control_receipt"]}
+        self.assertEqual(pair["receipt"]["status"], "unknown")
+        self.f.env["TEAM_GOAL_MODE"] = "resume"
+        receipt = self.goal(run, "set", "fresh objective")
+        final = self.manifest(run)
+        self.assertEqual((receipt["action"], receipt["revision"], receipt["goal"]["objective"]),
+                         ("set", 2, "fresh objective"))
+        self.assertEqual(final["goal_control_unresolved"], before.get("goal_control_unresolved", []) + [pair])
+        self.assertEqual(final["goal_control_receipt"]["logs"], receipt["logs"])
+        self.assertNotIn("goal_control_pending", final)
+        self.assertEqual([r["method"] for r in self.requests(run)].count("thread/goal/clear"), 1)
+        self.assertEqual([r["method"] for r in self.requests(run)].count("thread/goal/set"), 1)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX native tree lock fixture")
+    def test_deadline_while_waiting_for_enqueue_lock_sends_no_effect(self):
+        import fcntl
+        for live in (False, True):
+            with self.subTest(live=live):
+                self.f = TeamFixture(self.addCleanup)
+                boundary = Boundary()
+                self.addCleanup(boundary.close)
+                self.f.env.update(boundary.environment, TEAM_PAUSE_AT="thread/goal/get")
+                if live:
+                    owner, run, _ = self.f.start_control_fixture()
+                    action = ["edit", "never sent"]
+                else:
+                    self.assertEqual(self.f.launch("ordinary handoff").returncode, 0)
+                    run = self.run_path()
+                    action = ["clear"]
+                command = self.start_cli(run, "goal", run.name, *action)
+                boundary.reached()
+                with (run / "tree.lock").open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    boundary.release()
+                    time.sleep(3.4)  # Hold past the native control's three-second deadline.
+                stdout, stderr = command.communicate(timeout=8)
+                self.assertNotEqual(command.returncode, 0, stderr)
+                receipt = json.loads(stdout)
+                self.assertEqual(receipt["status"], "rejected", receipt)
+                self.assertIs(receipt["effect_sent"], False)
+                self.assertNotIn("goal_control_pending", self.manifest(run))
+                self.assertIsNone(self.state(run).get("goal"))
+                self.assertFalse(any(r["method"] in ("thread/goal/set", "thread/goal/clear") for r in self.requests(run)))
+                if live:
+                    self.f.access("interrupt", run.name)
+                    owner.communicate(timeout=8)
+
     def test_native_budget_limited_pause_reports_effective_status_without_repair(self):
         self.f.env["TEAM_GOAL_MODE"] = "budgetLimited"
         result = self.f.launch("budget-limited goal")

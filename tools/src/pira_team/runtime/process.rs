@@ -157,7 +157,7 @@ pub(crate) fn require_startup_stopped(
     let startup = &manifest["startup"];
     if startup["revision"] != manifest["revision"]
         || startup["state"] != "preparing"
-        || manifest.get("goal_control_pending").is_some()
+        || codex::goal::current_pending(manifest)?.is_some()
     {
         return Err("missing recoverable pre-bind startup state; delivery not disproven".into());
     }
@@ -168,16 +168,28 @@ pub(crate) fn require_startup_stopped(
     {
         return Err("startup launcher identity differs or is still alive".into());
     }
-    if startup["processes_prepared"] == true {
+    let prepared = startup["processes_prepared"] == true;
+    if !prepared && manifest.get("goal_control_pending").is_some() {
+        return Err("older goal delivery cannot establish current startup scope".into());
+    }
+    let revision = manifest["revision"]
+        .as_u64()
+        .ok_or("missing startup revision")?;
+    let expected = if revision == 1 {
+        run.to_owned()
+    } else {
+        run.join(format!("revisions/{revision:06}"))
+    };
+    if prepared {
         let dir = PathBuf::from(
             startup["logs"]
                 .as_str()
                 .ok_or("missing initial startup logs")?,
         );
-        if !dir.starts_with(run) {
-            return Err("startup logs outside retained run".into());
+        if dir != expected {
+            return Err("startup logs differ from current revision".into());
         }
-        require_prebind_stopped(&dir, true)?;
+        require_prebind_stopped(&dir, true, (pid, birth))?;
     }
     for attempt in manifest["attempts"]
         .as_array()
@@ -188,15 +200,30 @@ pub(crate) fn require_startup_stopped(
                 .as_str()
                 .ok_or("missing startup attempt logs")?,
         );
-        if !dir.starts_with(run) {
-            return Err("startup logs outside retained run".into());
+        if !dir.starts_with(if prepared { expected.as_path() } else { run }) {
+            return Err("startup logs differ from current revision".into());
         }
-        require_prebind_stopped(&dir, attempt["processes_prepared"] == true)?;
+        require_prebind_stopped(
+            &dir,
+            prepared || attempt["processes_prepared"] == true,
+            (pid, birth),
+        )?;
     }
     Ok(())
 }
 
-fn require_prebind_stopped(dir: &Path, prepared: bool) -> Result<(), String> {
+fn require_prebind_stopped(dir: &Path, prepared: bool, launcher: (u32, u64)) -> Result<(), String> {
+    if prepared {
+        for name in ["schema-process.json", "backend-process.json"] {
+            let path = dir.join(name);
+            lifecycle::private_path(&path, false)?;
+            if crate::subteam::recorded_identity(&lifecycle::read_json(&path)?, "launcher")?
+                != launcher
+            {
+                return Err("prepared scope evidence belongs to a different launcher".into());
+            }
+        }
+    }
     let backend = dir.join("backend-process.json");
     let backend_exists = backend.try_exists().map_err(|e| e.to_string())?;
     require_process_stopped(

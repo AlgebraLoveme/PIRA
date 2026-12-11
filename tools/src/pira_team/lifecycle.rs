@@ -365,8 +365,14 @@ pub fn existing(args: &[String]) -> Result<(), String> {
     if let Some(legacy) = positional.get(1) {
         crate::set_once(&mut task, legacy.clone(), "task")?;
     }
-    let replacement = task.is_some() || task_file.is_some() || allow_fix.unwrap_or(false);
-    if op == "resume" && replacement && gate.is_none() {
+    let resume_task = if task.is_some() || task_file.is_some() {
+        retained::ResumeTask::Supplied
+    } else if allow_fix.unwrap_or(false) {
+        retained::ResumeTask::LegacyFix
+    } else {
+        retained::ResumeTask::Continue
+    };
+    if op == "resume" && !matches!(resume_task, retained::ResumeTask::Continue) && gate.is_none() {
         return Err("replacement task requires --completion-gate".into());
     }
     let gate = gate.map(|g| crate::completion_gate(Some(g))).transpose()?;
@@ -394,7 +400,7 @@ pub fn existing(args: &[String]) -> Result<(), String> {
             &positional[0],
             overrides,
             task,
-            replacement,
+            resume_task,
             crate::cli::deliver_revision,
         );
     }
@@ -497,8 +503,21 @@ fn begin_revision(
     snapshot: &Path,
     publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    begin_revision_with_sync(snapshot, storage::sync_directory, publish)
+}
+
+fn begin_revision_with_sync(
+    snapshot: &Path,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let revisions = snapshot.parent().ok_or("missing revisions directory")?;
     private_dir(snapshot).map_err(|e| e.to_string())?;
-    if let Err(error) = publish() {
+    // Syncing the child cannot make its entry in revisions/ durable.
+    if let Err(error) = sync(revisions)
+        .map_err(|e| format!("sync revision allocation: {e}"))
+        .and_then(|()| publish())
+    {
         // Own only this new, uncommitted allocation. Never recursively remove payload.
         return match fs::remove_dir(snapshot) {
             Ok(()) => Err(error),
@@ -509,6 +528,38 @@ fn begin_revision(
         };
     }
     Ok(())
+}
+
+fn publish_initial(
+    snapshot: &Path,
+    dir: &Path,
+    admission: &mut crate::subteam::Admission<'_>,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut publication_error = None;
+    begin_revision(snapshot, || {
+        let prepared = runtime::prepare_processes(dir)?;
+        if let Err(error) = publish() {
+            if !matches!(admission.manifest_unchanged(), Ok(true)) {
+                // Rename may have succeeded before the directory sync failed.
+                // Keep the snapshot allocation, scope evidence, and tree admission.
+                publication_error = Some(error);
+                return Ok(());
+            }
+            // These files were created here, before any process could start.
+            for path in prepared {
+                fs::remove_file(path)
+                    .map_err(|cleanup| format!("{error}; initial evidence cleanup: {cleanup}"))?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    })?;
+    admission.published();
+    if let Some(error) = publication_error {
+        return Err(error);
+    }
+    admission.retire_prepublication()
 }
 
 fn revision(
@@ -540,14 +591,8 @@ fn revision(
         "error",
         "active_turn",
         "validation",
-        "goal_control_receipt",
     ] {
         if continuation.native_only() && ["result", "artifact", "format"].contains(&key) {
-            continue;
-        }
-        // An ordinary resume must retain uncertainty about a prior mutation;
-        // an older backend cannot safely infer that no goal is active.
-        if !continuation.native_only() && key == "goal_control_receipt" {
             continue;
         }
         manifest.as_object_mut().unwrap().remove(key);
@@ -566,19 +611,9 @@ fn revision(
     let launcher = crate::native::current()?;
     manifest["startup"] = json!({"revision":number,"launcher_pid":launcher.pid,
         "launcher_birth":launcher.birth,"state":"preparing","logs":dir,"processes_prepared":true});
-    begin_revision(&snapshot, || {
-        let prepared = runtime::prepare_processes(&dir)?;
-        if let Err(error) = save_json(&run.join("manifest.json"), manifest) {
-            // These files were created here, before any process could start.
-            for path in prepared {
-                fs::remove_file(path)
-                    .map_err(|cleanup| format!("{error}; initial evidence cleanup: {cleanup}"))?;
-            }
-            return Err(error);
-        }
-        Ok(())
+    publish_initial(&snapshot, &dir, admission, || {
+        save_json(&run.join("manifest.json"), manifest)
     })?;
-    admission.published();
     if number == 1 {
         crate::retention::trigger(run.parent().ok_or("missing store")?);
     }
@@ -613,6 +648,7 @@ fn revision(
         options.temp_workspace = Some(temp::prepare(options, run)?);
         generate_artifact(options, run, &dir, manifest, &baseline, continuation)
     });
+    context::restore_unsent(manifest)?;
     manifest["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
     manifest["active_turn"] = Value::Null;
     match &outcome {
@@ -633,13 +669,15 @@ fn revision(
     crate::retention::activity(manifest)?;
     if let Err(error) = settle_revision(run, manifest) {
         outcome = Err(error);
+        // If the subtree decision could not be made or published,
+        // retain the failed disposition and its validated attempt evidence.
+        if !manifest["revisions"]
+            .as_array()
+            .is_some_and(|r| r.last().is_some_and(|r| r["revision"] == number))
+        {
+            settlement::finish(run, manifest, || Ok(()))?;
+        }
     }
-    manifest["validation"] = json!(if manifest["status"] != "completed" {
-        "format only; completion not claimed"
-    } else {
-        "format and supplied constraints only; not factual accuracy"
-    });
-    settlement::finish(run, &snapshot, number, manifest)?;
     if manifest["repairs"].as_u64().unwrap_or(0) > 0 {
         crate::notice(format_args!(
             "pira_team warning: format repair attempted; inspect pira_team read {} manifest.json for attempts and usage",

@@ -1,4 +1,5 @@
 //! Bounded immediate-parent ownership and serialized subtree lifecycle admission.
+mod prepublication;
 use crate::{
     CANCELLED,
     lifecycle::{
@@ -424,31 +425,50 @@ impl Admission<'_> {
         self.publication = Publication::Published;
     }
 
+    pub(super) fn retire_prepublication(&self) -> Result<(), String> {
+        if self.member.get("prepublication").is_some() {
+            crate::storage::sync_directory(&self.run).map_err(|e| e.to_string())?;
+            // No runtime may start until the rollback record is retired.
+            let _lock = lock(&self.root)?;
+            let mut tree = read_tree(&self.root)?;
+            let current = &mut tree["members"][id(&self.run)];
+            let mut expected = self.member.clone();
+            expected["blocked"] = current["blocked"].clone();
+            if *current != expected || tree["epoch"] != self.epoch {
+                return Err("prepublication member changed before startup".into());
+            }
+            tree["members"][id(&self.run)]
+                .as_object_mut()
+                .unwrap()
+                .remove("prepublication");
+            save_json(&self.root.join("tree.json"), &tree)?;
+            crate::storage::sync_directory(&self.root).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn manifest_unchanged(&self) -> Result<bool, String> {
+        let path = self.run.join("manifest.json");
+        match &self.publication {
+            Publication::Retained(old) => Ok(read_json(&path)? == *old),
+            Publication::New => match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Ok(_) => Ok(false),
+                Err(error) => Err(format!("cannot prove initial manifest absence: {error}")),
+            },
+            Publication::Published => Ok(false),
+        }
+    }
+
     pub(super) fn undo_unpublished(self) -> Result<(), String> {
         if matches!(self.publication, Publication::Published) {
             return Ok(());
         }
         let _lock = lock(&self.root)?;
         // Any changed/unreadable manifest may represent publication. Never undo it.
-        let retained = match self.publication {
-            Publication::Retained(retained) => {
-                if read_json(&self.run.join("manifest.json"))? != retained {
-                    return Ok(());
-                }
-                Some(retained)
-            }
-            Publication::New => {
-                match std::fs::symlink_metadata(self.run.join("manifest.json")) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Ok(_) => return Ok(()),
-                    Err(error) => {
-                        return Err(format!("cannot prove initial manifest absence: {error}"));
-                    }
-                }
-                None
-            }
-            Publication::Published => unreachable!(),
-        };
+        if !self.manifest_unchanged()? {
+            return Ok(());
+        }
         let launcher = crate::native::current()?;
         let mut tree = read_tree(&self.root)?;
         let current = &tree["members"][id(&self.run)];
@@ -467,7 +487,7 @@ impl Admission<'_> {
                 "unpublished admission ownership/epoch changed or prior member is unknown".into(),
             );
         }
-        if let Some(retained) = retained {
+        if let Publication::Retained(retained) = self.publication {
             if retained["run_id"] != id(&self.run)
                 || !terminal(&retained["status"])
                 || retained["revision"].as_u64().and_then(|n| n.checked_add(1))
@@ -477,6 +497,9 @@ impl Admission<'_> {
                 || self.previous["revision"] != retained["revision"]
             {
                 return Err("prior admission member is unknown; no rollback".into());
+            }
+            if expected.get("prepublication").is_some() {
+                prepublication::confirm_unallocated(&self.run, &expected["revision"])?;
             }
             let mut previous = self.previous;
             if blocked {
@@ -533,6 +556,90 @@ pub(super) fn admit_goal<'a>(
     admit_inner(run, manifest, true, owner, false)
 }
 
+// The last pre-subteam writer used policy 17; schema 4 alone spans both eras.
+// Check both records: a removed tree is not evidence of a root without children.
+fn pre_tree_root(record: &Value) -> bool {
+    record["transport"] == "app-server"
+        && match record["schema_version"].as_u64() {
+            Some(3) => record.get("worker_policy_version").is_none(),
+            Some(4) => matches!(
+                record["worker_policy_version"].as_u64(),
+                Some(6 | 12 | 13 | 16 | 17)
+            ),
+            _ => false,
+        }
+        && [
+            "parent_run_id",
+            "allow_subteam",
+            "subtree_epoch",
+            "coordinator_policy_version",
+        ]
+        .iter()
+        .all(|key| record.get(*key).is_none())
+}
+
+// Called under tree.lock. None means a new root or a proved terminal pre-tree root.
+fn tree_or_pre_tree(
+    root: &Path,
+    run: &Path,
+    predecessor: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    match std::fs::symlink_metadata(root.join("tree.json")) {
+        Ok(_) => return read_tree(root).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspect subtree relationships: {e}")),
+    }
+    if root != run {
+        return Err("missing coordinator relationships".into());
+    }
+    if let Some(prior) = predecessor {
+        if !pre_tree_root(prior) {
+            return Err("missing tree for retained run; cannot establish pre-tree root".into());
+        }
+        let snapshot = settlement::committed_snapshot(run, prior)?;
+        if !pre_tree_root(&snapshot)
+            || snapshot["worker_policy_version"] != prior["worker_policy_version"]
+            || snapshot["schema_version"] != prior["schema_version"]
+        {
+            return Err("missing tree; retained snapshot does not confirm a pre-tree root".into());
+        }
+    }
+    Ok(None)
+}
+
+fn admission_tree(
+    root: &Path,
+    run: &Path,
+    predecessor: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let Some(tree) = tree_or_pre_tree(root, run, predecessor)? else {
+        return Ok(None);
+    };
+    let member = &tree["members"][id(run)];
+    if let Some(prior) = predecessor
+        && (member["active"] != false
+            || member["revision"] != prior["revision"]
+            || member.get("prepublication").is_some())
+    {
+        return Err("subtree member does not match an inactive settled revision; try interrupt -r RUN_ID for guarded recovery".into());
+    }
+    Ok(Some(tree))
+}
+
+pub(super) fn require_settled(
+    run: &Path,
+    manifest: &Value,
+    owner: &crate::lifecycle::Owner,
+) -> Result<Value, String> {
+    if !owner.owns(run) {
+        return Err("retained selection requires this run's native owner lock".into());
+    }
+    let root = tree_root(run, manifest)?;
+    let _lock = lock(&root)?;
+    admission_tree(&root, run, Some(manifest))?;
+    settlement::committed_snapshot(run, manifest)
+}
+
 fn admit_inner<'a>(
     run: &Path,
     manifest: &mut Value,
@@ -548,7 +655,13 @@ fn admit_inner<'a>(
     crate::retention::available(&root)?;
     crate::lifecycle::private_path(run, true)?;
     let publication = if resume {
-        Publication::Retained(read_json(&run.join("manifest.json"))?)
+        let prior = read_json(&run.join("manifest.json"))?;
+        if prior["revision"].as_u64().and_then(|n| n.checked_add(1))
+            != manifest["revision"].as_u64()
+        {
+            return Err("revision changed before admission".into());
+        }
+        Publication::Retained(prior)
     } else {
         match std::fs::symlink_metadata(run.join("manifest.json")) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Publication::New,
@@ -557,14 +670,14 @@ fn admit_inner<'a>(
         }
     };
     let path = root.join("tree.json");
-    let mut tree = if path.exists() {
-        read_tree(&root)?
-    } else {
-        if root != run {
-            return Err("missing coordinator relationships".into());
-        }
-        json!({"version":1,"blocked":false,"epoch":0,"members":{}})
+    let prior = match &publication {
+        Publication::Retained(prior) => Some(prior),
+        _ => None,
     };
+    let existing = admission_tree(&root, run, prior)?;
+    let existing_tree = existing.is_some();
+    let mut tree =
+        existing.unwrap_or_else(|| json!({"version":1,"blocked":false,"epoch":0,"members":{}}));
     if root == run {
         // Only deliberate root resume clears the gate. A previous coordinator or child
         // cannot clear it; all previous subtree owners must have settled first.
@@ -615,9 +728,18 @@ fn admit_inner<'a>(
     }
     manifest["subtree_epoch"] = tree["epoch"].clone();
     let launcher = crate::native::current()?;
-    let previous = tree["members"][id(run)].clone();
+    // A pre-tree legacy root starts with a proved terminal revision and no gates.
+    let previous = if !existing_tree && let Publication::Retained(prior) = &publication {
+        json!({"active":false,"blocked":false,"revision":prior["revision"]})
+    } else {
+        tree["members"][id(run)].clone()
+    };
     tree["members"][id(run)] = json!({"active":true,"revision":manifest["revision"],"blocked":false,
         "launcher_pid":launcher.pid,"launcher_birth":launcher.birth,"credential_claimed":false});
+    if let Publication::Retained(prior) = &publication {
+        let journal = prepublication::prepare(run, &root, &tree, prior, &previous)?;
+        tree["members"][id(run)]["prepublication"] = journal;
+    }
     let admission = Admission {
         owner,
         run: run.to_owned(),
@@ -627,7 +749,14 @@ fn admit_inner<'a>(
         previous,
         publication,
     };
-    if let Err(error) = save_json(&path, &tree) {
+    let recorded = save_json(&path, &tree).and_then(|()| {
+        if admission.member.get("prepublication").is_some() {
+            // Persist the reservation before any numbered directory can be allocated.
+            crate::storage::sync_directory(&root).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    if let Err(error) = recorded {
         drop(_lock);
         return Err(match admission.undo_unpublished() {
             Ok(()) => error,
@@ -714,9 +843,8 @@ pub fn finish(run: &Path, manifest: &mut Value) -> Result<(), String> {
         manifest["error"] = json!("subtree interrupted before completion publication");
     }
     manifest["children_active"] = json!(children_active);
-    save_json(&run.join("manifest.json"), manifest)?;
     tree["members"][id(run)]["active"] = json!(false);
-    save_json(&root.join("tree.json"), &tree)?;
+    settlement::finish(run, manifest, || save_json(&root.join("tree.json"), &tree))?;
     if rejected || interrupted {
         Err(manifest["error"].as_str().unwrap().to_owned())
     } else {
@@ -845,15 +973,24 @@ pub(super) fn scope_empty(runtime: &Value, backend: u32) -> Result<bool, String>
 
 // Caller holds run.lock throughout. Match resume's run.lock -> tree.lock order;
 // never wait for an owner while holding tree.lock (its finalizer needs that lock).
-fn settle_stopped(run: &Path, revision: &Value, _owner: &FileLock) -> Result<Value, String> {
+fn settle_stopped(
+    run: &Path,
+    revision: &Value,
+    pending: Option<&Value>,
+    _owner: &FileLock,
+) -> Result<Value, String> {
     let mut current = read_json(&run.join("manifest.json"))?;
     let number = current["revision"]
         .as_u64()
         .ok_or("missing retained revision")?;
+    if current["revision"] != *revision
+        && let Some(pending) = pending
+    {
+        return prepublication::rollback(run, &current, revision, pending);
+    }
     if current["revision"] != *revision || current["run_id"] != id(run) {
         return Err("attempt changed during interruption; refusing stale settlement".into());
     }
-    crate::runtime::settle_metadata(run, revision)?;
     let root = tree_root(run, &current)?;
     let _tree_lock = lock(&root)?;
     let mut tree = read_tree(&root)?;
@@ -861,6 +998,17 @@ fn settle_stopped(run: &Path, revision: &Value, _owner: &FileLock) -> Result<Val
     if member["revision"] != *revision {
         return Err("subtree revision does not match interrupted attempt".into());
     }
+    // Recovery can free a never-published revision number. A captured interrupt
+    // must not settle another launcher that subsequently published that number.
+    if let Some(pending) = pending
+        && (tree["epoch"] != pending["epoch"]
+            || member["launcher_pid"] != pending["launcher_pid"]
+            || member["launcher_birth"] != pending["launcher_birth"]
+            || tree["blocked"] != true && member["blocked"] != true)
+    {
+        return Err("prepublication interruption target changed; refusing stale settlement".into());
+    }
+    crate::runtime::settle_metadata(run, revision)?;
     if current["status"] == "running" {
         let runtime = read_json(&run.join("runtime.json"));
         if runtime
@@ -876,11 +1024,13 @@ fn settle_stopped(run: &Path, revision: &Value, _owner: &FileLock) -> Result<Val
                 .filter(|attempts| !attempts.is_empty())
                 .ok_or("missing current attempt evidence")?;
             let attempt = attempts.last().unwrap();
-            if attempt["status"] != "running"
-                || attempt["logs"].as_str().is_none()
+            if !matches!(
+                attempt["status"].as_str(),
+                Some("running" | "invalid" | "checkpoint_validated")
+            ) || attempt["logs"].as_str().is_none()
                 || if runtime["attempt_logs"].is_null() {
                     // Legacy bindings are unambiguous only before any repair/stage retry.
-                    attempts.len() != 1
+                    attempts.len() != 1 || attempt["status"] != "running"
                 } else {
                     runtime["attempt_logs"] != attempt["logs"]
                 }
@@ -922,6 +1072,11 @@ fn settle_stopped(run: &Path, revision: &Value, _owner: &FileLock) -> Result<Val
         return Err("attempt has no recognized terminal state".into());
     }
     crate::runtime::recover_goal(run, &mut current)?;
+    // A published N+1 can settle normally even if its owner died before retirement.
+    tree["members"][id(run)]
+        .as_object_mut()
+        .unwrap()
+        .remove("prepublication");
     tree["members"][id(run)]["active"] = json!(false);
     save_json(&root.join("tree.json"), &tree)?;
     Ok(json!({"run_id":id(run),"status":current["status"],"stopped":true}))
@@ -973,7 +1128,7 @@ fn interrupt_expected(
                     if let Some(expected) = target {
                         crate::runtime::require_control_target(run, expected)?;
                     }
-                    settle_stopped(run, &manifest["revision"], &owner)
+                    settle_stopped(run, &manifest["revision"], None, &owner)
                 })();
                 recovery
                     .map_err(|reason| format!("{error}; ownerless settlement refused: {reason}"))?
@@ -996,12 +1151,12 @@ fn interrupt_expected(
     // Gate watchers cover startup, repairs and stale/missing endpoints. Wait on the
     // native owner lock, not an acceptance receipt; never signal a persisted PID.
     let mut results = Vec::new();
-    for (target, revision) in targets {
+    for (target, revision, pending) in targets {
         let child = root.parent().unwrap().join(&target);
         let deadline = Instant::now() + Duration::from_secs(12);
         let result = (|| -> Result<Value, String> {
             let file = owner_file(&child)?;
-            if root != run {
+            if root != run && pending.is_none() {
                 let _ = crate::runtime::control(&child, "interrupt", "", None);
             }
             let owner = loop {
@@ -1013,7 +1168,7 @@ fn interrupt_expected(
                     Err(e) => return Err(format!("owner did not confirm stopped: {e}")),
                 }
             };
-            settle_stopped(&child, &revision, &owner)
+            settle_stopped(&child, &revision, pending.as_ref(), &owner)
         })();
         results.push(match result {
             Ok(result) => result,
@@ -1035,15 +1190,16 @@ fn close_gate(
     run: &Path,
     manifest: &Value,
     target: Option<&Value>,
-) -> Result<Vec<(String, Value)>, String> {
+) -> Result<Vec<(String, Value, Option<Value>)>, String> {
     let root = tree_root(run, manifest)?;
     let _lock = lock(&root)?;
     let path = root.join("tree.json");
-    let mut tree = if path.exists() {
-        read_tree(&root)?
-    } else {
-        json!({"version":1,"blocked":false,"epoch":0,"members":{}})
-    };
+    let mut tree = tree_or_pre_tree(&root, run, Some(manifest))?.ok_or(
+        "terminal run predates subtree gates; no gate created; use ordinary resume to continue",
+    )?;
+    if tree["members"].get(id(run)).is_none() {
+        return Err("missing subtree member; refusing to infer interruption targets".into());
+    }
     if let Some(expected) = target {
         crate::runtime::require_control_target(run, expected)?;
         if tree["epoch"] != expected["subtree_epoch"]
@@ -1063,16 +1219,12 @@ fn close_gate(
     }
     let targets: Vec<String> = if root == run {
         tree["blocked"] = json!(true);
-        let mut ids: Vec<String> = tree["members"]
+        tree["members"]
             .as_object()
             .ok_or("invalid subtree members")?
             .keys()
             .cloned()
-            .collect();
-        if !ids.iter().any(|v| v == id(run)) {
-            ids.push(id(run).to_owned());
-        }
-        ids
+            .collect()
     } else {
         tree["members"][id(run)]["blocked"] = json!(true);
         vec![id(run).to_owned()]
@@ -1080,12 +1232,9 @@ fn close_gate(
     let attempts: Vec<_> = targets
         .into_iter()
         .map(|target| {
-            let revision = if tree["members"][&target]["revision"].is_null() && target == id(run) {
-                manifest["revision"].clone()
-            } else {
-                tree["members"][&target]["revision"].clone()
-            };
-            (target, revision)
+            let revision = tree["members"][&target]["revision"].clone();
+            let pending = tree["members"][&target].get("prepublication").cloned();
+            (target, revision, pending)
         })
         .collect();
     save_json(&path, &tree)?;
@@ -1103,6 +1252,14 @@ pub const POLICY: &str = include_str!("docs/coordinator.md");
 mod tests {
     use super::*;
     include!("subteam/tests/native_boundary.rs");
+
+    impl Admission<'_> {
+        // Exercise the independent undo safeguard with an inconsistent historical
+        // transaction; current admission rejects this predecessor up front.
+        pub(crate) fn set_prior_member_for_test(&mut self, previous: Value) {
+            self.previous = previous;
+        }
+    }
 
     #[test]
     fn child_admission_undo_preserves_coordinator_and_child_interruption_gate() {
@@ -1199,6 +1356,9 @@ mod tests {
             assert_eq!(std::fs::read(run.join("keep")).unwrap(), b"child payload");
             let mut parent =
                 json!({"run_id":"root","parent_run_id":null,"revision":5,"status":"completed"});
+            crate::private_dir(&root.join("revisions")).unwrap();
+            crate::private_dir(&root.join("revisions/000005")).unwrap();
+            parent["revisions"] = json!([]);
             assert_eq!(finish(&root, &mut parent).is_ok(), !root_blocked);
             drop(root_owner);
             assert_eq!(interrupt(&root, true).unwrap()["status"], "stopped");

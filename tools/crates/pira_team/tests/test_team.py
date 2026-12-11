@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from native_fixture import run_directories, wait_owner
-from team_fixture import TeamFixture
+from resume_peer_fixture import ResumePeer
+from test_resume_handshake import assert_bad_resume_reply, assert_no_implicit_replay
+from team_fixture import TeamFixture, write_settled_manifest
 
 import concurrent.futures
 import json
@@ -214,7 +216,7 @@ class TeamTests(unittest.TestCase):
         run = Path(receipt["run_root"])
         manifest = run / "manifest.json"
         state = json.loads(manifest.read_text()); state["worker_policy_version"] = 12
-        manifest.write_text(json.dumps(state))
+        write_settled_manifest(manifest, state)
         prefix = (run / "policy.md").read_bytes()
         for revision in (2,3):
             result = self.access("resume", receipt["run_id"])
@@ -981,7 +983,7 @@ class TeamTests(unittest.TestCase):
         ):
             with self.subTest(reason=reason):
                 manifest["review_checkpoint"] = recorded
-                manifest_path.write_text(json.dumps(manifest))
+                write_settled_manifest(manifest_path, manifest)
                 if data is None:
                     checkpoint.unlink()
                 else:
@@ -1002,7 +1004,7 @@ class TeamTests(unittest.TestCase):
             unc = recorded.removeprefix("\\\\?\\UNC\\")
             recorded = "\\\\" + unc if unc != recorded else recorded.removeprefix("\\\\?\\")
         manifest["review_checkpoint"] = recorded
-        manifest_path.write_text(json.dumps(manifest))
+        write_settled_manifest(manifest_path, manifest)
         (checkpoint.parent.parent / "candidate.txt").write_text('{"status":"completed","format":"markdown"}')
         resumed = self.access("resume", run.name)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
@@ -1138,7 +1140,7 @@ class TeamTests(unittest.TestCase):
                 manifest = json.loads(path.read_text())
                 manifest.pop("inject_fig")
                 manifest["worker_policy_version"] = version
-                path.write_text(json.dumps(manifest))
+                write_settled_manifest(path, manifest)
                 prefix = (run / "policy.md").read_bytes()
                 for flags, retained in (((), False), (("--inject-fig",), True), ((), True)):
                     resumed = self.access("resume", receipt["run_id"], *flags)
@@ -1149,6 +1151,7 @@ class TeamTests(unittest.TestCase):
                     self.assertEqual(json.loads(path.read_text())["inject_fig"], retained)
 
     def test_figure_guidance_not_acknowledged_is_not_marked_received(self):
+        wire = ResumePeer(self)
         first = self.launch("Assess artifact")
         self.assertEqual(first.returncode, 0, first.stderr)
         receipt = json.loads(first.stdout)
@@ -1158,11 +1161,23 @@ class TeamTests(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("Codex did not confirm", failed.stderr)
         self.assertFalse(json.loads((run / "manifest.json").read_text())["inject_fig"])
+        assert_bad_resume_reply(self, wire, run)
         self.env.pop("TEAM_BAD_PERMISSION")
-        resumed = self.access("resume", receipt["run_id"])
+        assert_no_implicit_replay(self, wire, self.access, run)
+        resumed = self.access("resume", run.name, "--task", "explicit recovery", "--completion-gate", "Report checks")
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         latest = Path(json.loads(resumed.stdout)["handoff_path"]).parent.parent
         self.assertNotIn("# PUBLIC_FIGURE_STYLE\n", (latest / "phase.md").read_text())
+        turn = json.loads((run / "codex-home/fixture-state.json").read_text())["turn_details"][-1]
+        self.assertNotIn("# PUBLIC_FIGURE_STYLE\n", turn["phase"])
+        self.assertFalse(self.metadata(receipt)["inject_fig"])
+        retried = self.access("resume", run.name, "--inject-fig")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        latest = Path(json.loads(retried.stdout)["handoff_path"]).parent.parent
+        self.assertIn("# PUBLIC_FIGURE_STYLE\n", (latest / "phase.md").read_text())
+        turn = json.loads((run / "codex-home/fixture-state.json").read_text())["turn_details"][-1]
+        self.assertIn("# PUBLIC_FIGURE_STYLE\n", turn["phase"])
+        self.assertTrue(self.metadata(receipt)["inject_fig"])
 
     def test_figure_guidance_acknowledged_before_failed_turn_is_retained(self):
         first = self.launch("Assess artifact")
@@ -1257,7 +1272,7 @@ class TeamTests(unittest.TestCase):
         (run / "policy.md").write_text(original)
         manifest = json.loads((run / "manifest.json").read_text())
         manifest.pop("phase_instructions", None)
-        (run / "manifest.json").write_text(json.dumps(manifest))
+        write_settled_manifest(run / "manifest.json", manifest)
         result = self.access("resume", first["run_id"], "--allow-fix")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((Path(json.loads(result.stdout)["handoff_path"]).parent.parent / "policy.md").read_text(), original)
@@ -1268,7 +1283,7 @@ class TeamTests(unittest.TestCase):
         state = json.loads(path.read_text())
         state.pop("completion_gate"); state.pop("worker_policy_version")
         state["schema_version"] = 3; state["sandbox"] = "read-only"
-        path.write_text(json.dumps(state))
+        write_settled_manifest(path, state)
         prefix = (Path(first["run_root"]) / "policy.md").read_bytes()
         before = path.read_bytes()
         self.assertNotEqual(self.access("resume", first["run_id"]).returncode, 0)
@@ -1285,7 +1300,7 @@ class TeamTests(unittest.TestCase):
         manifest = run / "manifest.json"
         state = json.loads(manifest.read_text())
         state["worker_policy_version"] = 20
-        manifest.write_text(json.dumps(state))
+        write_settled_manifest(manifest, state)
         prefix = (run / "policy.md").read_bytes()
         for migrated in (True, False):
             result = self.access("resume", first["run_id"])
@@ -1302,7 +1317,7 @@ class TeamTests(unittest.TestCase):
         manifest = run / "manifest.json"
         state = json.loads(manifest.read_text())
         state["worker_policy_version"] = 6
-        manifest.write_text(json.dumps(state))
+        write_settled_manifest(manifest, state)
         prefix = (run / "policy.md").read_bytes()
         for migrated in (True, False):
             result = self.access("resume", first["run_id"])
@@ -1322,7 +1337,7 @@ class TeamTests(unittest.TestCase):
         state = json.loads(manifest.read_text())
         state["worker_policy_version"] = 15
         state.pop("dec_workspace")  # Legacy runs must not acquire a new Dec anchor.
-        manifest.write_text(json.dumps(state))
+        write_settled_manifest(manifest, state)
         policy = run / "policy.md"
         rules = [line for line in policy.read_text().splitlines()
                  if line.startswith("- Main and Team workers using the same store")]
@@ -1358,7 +1373,7 @@ class TeamTests(unittest.TestCase):
                     manifest = run / "manifest.json"
                     state = json.loads(manifest.read_text())
                     state["worker_policy_version"] = version
-                    manifest.write_text(json.dumps(state))
+                    write_settled_manifest(manifest, state)
                     prefix = (run / "policy.md").read_bytes()
                     original_handoff = Path(first["handoff_path"]).read_bytes()
                     for migrated in (True, False):
@@ -1541,7 +1556,7 @@ class TeamTests(unittest.TestCase):
         state = json.loads(path.read_text())
         self.assertIsNone(state["timeout_seconds"])
         state["timeout_seconds"] = 1
-        path.write_text(json.dumps(state))
+        write_settled_manifest(path, state)
         self.env["TEAM_DELAY"] = "1.2"
         resumed = self.access("resume", receipt["run_id"], "--task", "recall")
         self.assertEqual(resumed.returncode, 0, resumed.stderr)

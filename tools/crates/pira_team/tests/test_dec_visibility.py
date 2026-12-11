@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import unittest
 
-from team_fixture import TeamFixture
+from team_fixture import TeamFixture, write_settled_manifest
 
 
 class DecVisibilityTests(unittest.TestCase):
@@ -214,7 +214,7 @@ class DecVisibilityTests(unittest.TestCase):
         path = Path(receipt["run_root"]) / "manifest.json"
         manifest = json.loads(path.read_text())
         manifest.pop("dec_workspace")
-        path.write_text(json.dumps(manifest))
+        write_settled_manifest(path, manifest)
         self.env["PIRA_DEC_WORKSPACE_DIR"] = str(self.repo)
         _, outputs = self.worker([query], run=receipt["run_id"], caller=self.root)
         self.assertEqual([r["id"] for r in json.loads(outputs[0])["matches"]], [legacy_id])
