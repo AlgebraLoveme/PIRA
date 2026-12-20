@@ -8,6 +8,9 @@ use crate::model::{MAX_SYMBOL_TEXT_BYTES, ParseBackend, Symbol, SymbolPath};
 use crate::quoted::{self, Dialect};
 use crate::util::{one_line, read_source, source_slice};
 
+#[path = "lean.rs"]
+mod lean;
+
 const MAX_SYNTAX_DEPTH: usize = 256;
 pub const MAX_CODE_SYMBOLS: usize = 20_000;
 const MAX_CODE_SYMBOL_TEXT_BYTES: usize = MAX_SYMBOL_TEXT_BYTES;
@@ -70,11 +73,17 @@ fn parse_source_symbols_state(
     }
     let mut parser = language.parser(path)?;
     let input = document::parse_input(language, source);
-    let tree = parser
-        .parse(input.as_bytes(), None)
-        .ok_or_else(|| format!("{} parser returned no tree", language.name()))?;
-    let defects = match inspect_tree(tree.root_node()) {
-        Ok(defects) => defects,
+    let (tree, section_starts, extra_defects) = if language == Language::Lean {
+        lean::parse(&mut parser, source)
+            .map(|parsed| (parsed.tree, parsed.sections, parsed.defects))
+    } else {
+        parser
+            .parse(input.as_bytes(), None)
+            .map(|tree| (tree, Vec::new(), 0))
+    }
+    .ok_or_else(|| format!("{} parser returned no tree", language.name()))?;
+    let defects = match inspect_tree(tree.root_node(), language, source) {
+        Ok(defects) => defects + extra_defects,
         Err(_) if language == Language::Lean => return Ok((Vec::new(), 1, false)),
         Err(depth) => {
             return Err(format!(
@@ -87,6 +96,7 @@ fn parse_source_symbols_state(
         return Ok((Vec::new(), defects, false));
     }
     let (mut symbols, mut symbols_truncated) = collect_symbols(&tree, language, source);
+    lean::restore_sections(source, &section_starts, &mut symbols);
     symbols.sort_by_key(|symbol| (symbol.start_byte, symbol.end_byte));
     symbols.dedup_by(|left, right| {
         left.start_byte == right.start_byte
@@ -130,7 +140,7 @@ fn parse_native(path: &Path, language: Language) -> Result<(ParsedSyntax, usize)
     let tree = parser
         .parse(input.as_bytes(), None)
         .ok_or_else(|| format!("{} parser returned no tree", language.name()))?;
-    let defects = inspect_tree(tree.root_node()).map_err(|depth| {
+    let defects = inspect_tree(tree.root_node(), language, &source).map_err(|depth| {
         format!(
             "syntax tree nesting exceeds supported depth of {MAX_SYNTAX_DEPTH} in {} (observed at least {depth})",
             path.display()
@@ -1961,7 +1971,7 @@ fn elixir_head_name(node: Node<'_>) -> Option<Node<'_>> {
 
 #[derive(Debug)]
 enum LeanScopeContext {
-    Namespace(Option<String>),
+    Namespace(usize),
     Section,
 }
 
@@ -1975,36 +1985,53 @@ struct LeanScope {
 #[derive(Debug, Default)]
 struct LeanScopes {
     stack: Vec<LeanScope>,
-    namespace: Option<String>,
+    namespace: String,
     visible_depth: usize,
 }
 
 impl LeanScopes {
     fn namespace(&self) -> Option<&str> {
-        self.namespace.as_deref()
+        (!self.namespace.is_empty()).then_some(self.namespace.as_str())
     }
 
     fn depth(&self) -> usize {
         self.visible_depth
     }
 
-    fn push_namespace(&mut self, namespace: String, symbol_index: Option<usize>) {
-        let previous = self.namespace.replace(namespace);
-        self.stack.push(LeanScope {
-            context: LeanScopeContext::Namespace(previous),
-            symbol_index,
-            visible: true,
-        });
+    fn push_namespace(&mut self, parts: Vec<String>, symbol_index: Option<usize>) {
+        let count = parts.len();
+        // Lean addScopes opens one scope per decoded name component. Only the
+        // final component owns this command's outline entry. Keep one mutable
+        // canonical path and rollback lengths, not a copy of every prefix.
+        for (index, part) in parts.into_iter().enumerate() {
+            let previous_len = self.namespace.len();
+            if !self.namespace.is_empty() {
+                self.namespace.push_str("::");
+            }
+            self.namespace
+                .push_str(&SymbolPath::from_names([part]).canonical());
+            let visible = index + 1 == count;
+            self.stack.push(LeanScope {
+                context: LeanScopeContext::Namespace(previous_len),
+                symbol_index: symbol_index.filter(|_| visible),
+                visible,
+            });
+        }
         self.visible_depth = self.visible_depth.saturating_add(1);
     }
 
-    fn push_section(&mut self, symbol_index: Option<usize>, visible: bool) {
-        self.stack.push(LeanScope {
-            context: LeanScopeContext::Section,
-            symbol_index,
-            visible,
-        });
-        self.visible_depth = self.visible_depth.saturating_add(usize::from(visible));
+    fn push_section(&mut self, symbol_index: Option<usize>, components: usize) {
+        for index in 0..components.max(1) {
+            let visible = index + 1 == components;
+            self.stack.push(LeanScope {
+                context: LeanScopeContext::Section,
+                symbol_index: symbol_index.filter(|_| visible),
+                visible,
+            });
+        }
+        self.visible_depth = self
+            .visible_depth
+            .saturating_add(usize::from(components > 0));
     }
 
     fn close(
@@ -2012,9 +2039,12 @@ impl LeanScopes {
         output: &mut SymbolCollector,
         end_byte: usize,
         end_point: Point,
-        all: bool,
+        count: usize,
     ) {
-        while let Some(scope) = self.stack.pop() {
+        for _ in 0..count {
+            let Some(scope) = self.stack.pop() else {
+                break;
+            };
             if let Some(index) = scope.symbol_index
                 && let Some(symbol) = output.symbols.get_mut(index)
             {
@@ -2025,11 +2055,8 @@ impl LeanScopes {
             self.visible_depth = self
                 .visible_depth
                 .saturating_sub(usize::from(scope.visible));
-            if let LeanScopeContext::Namespace(previous) = scope.context {
-                self.namespace = previous;
-            }
-            if !all {
-                break;
+            if let LeanScopeContext::Namespace(previous_len) = scope.context {
+                self.namespace.truncate(previous_len);
             }
         }
     }
@@ -2038,7 +2065,53 @@ impl LeanScopes {
 fn walk_lean(root: Node<'_>, source: &str, output: &mut SymbolCollector) {
     let mut scopes = LeanScopes::default();
     walk_lean_commands(root, source, &mut scopes, output);
-    scopes.close(output, root.end_byte(), root.end_position(), true);
+    scopes.close(
+        output,
+        root.end_byte(),
+        root.end_position(),
+        scopes.stack.len(),
+    );
+}
+
+fn push_lean_symbol(
+    node: Node<'_>,
+    name: Node<'_>,
+    source: &str,
+    parent: Option<&str>,
+    kind: &'static str,
+    depth: usize,
+    output: &mut SymbolCollector,
+) -> String {
+    let spelling = source_slice(source, name.start_byte(), name.end_byte());
+    let mut parts = lean::name_parts(&spelling);
+    // _root_ is a declaration-name convention, not namespace command syntax.
+    let parent = if parts.len() > 1
+        && parts[0] == "_root_"
+        && name
+            .parent()
+            .is_some_and(|node| lean_declaration_base_kind(node.kind()).is_some())
+    {
+        parts.remove(0);
+        None
+    } else {
+        parent
+    };
+    let parent_path = parent.map_or_else(SymbolPath::default, |parent| {
+        SymbolPath::parse_canonical(parent).expect("internal Lean namespace must be canonical")
+    });
+    let path = parent_path.extend_names(parts);
+    let qualified = path.canonical();
+    let (_, _, legacy) = qualified_names(parent, &spelling, ".", output);
+    let point = lean::name_position(name, source);
+    push_symbol_path(
+        node,
+        (path, qualified, legacy),
+        Some((point.row, point.column)),
+        source,
+        kind,
+        depth,
+        output,
+    )
 }
 
 fn walk_lean_commands(
@@ -2054,38 +2127,50 @@ fn walk_lean_commands(
             };
             let parent = scopes.namespace();
             let before = output.symbols.len();
-            let qualified = push_symbol(
+            push_lean_symbol(
                 node,
                 name,
                 source,
-                (parent, "."),
+                parent,
                 "namespace",
                 scopes.depth(),
                 output,
             );
-            scopes.push_namespace(qualified, (output.symbols.len() > before).then_some(before));
+            scopes.push_namespace(
+                lean::name_parts(&source[name.byte_range()]),
+                (output.symbols.len() > before).then_some(before),
+            );
             return;
         }
         "section" => {
             let name = node.child_by_field_name("name");
             let symbol_index = name.and_then(|name| {
                 let before = output.symbols.len();
-                push_symbol(
+                push_lean_symbol(
                     node,
                     name,
                     source,
-                    (scopes.namespace(), "."),
+                    scopes.namespace(),
                     "section",
                     scopes.depth(),
                     output,
                 );
                 (output.symbols.len() > before).then_some(before)
             });
-            scopes.push_section(symbol_index, name.is_some());
+            let components =
+                name.map_or(0, |name| lean::name_parts(&source[name.byte_range()]).len());
+            scopes.push_section(symbol_index, components);
+            return;
+        }
+        "mutual" => {
+            scopes.push_section(None, 0);
             return;
         }
         "end" => {
-            scopes.close(output, node.end_byte(), node.end_position(), false);
+            let count = node
+                .child_by_field_name("name")
+                .map_or(1, |name| lean::name_parts(&source[name.byte_range()]).len());
+            scopes.close(output, node.end_byte(), node.end_position(), count);
             return;
         }
         "declaration" => {
@@ -2132,7 +2217,7 @@ fn collect_lean_declaration(
         }
         other => lean_declaration_base_kind(other).expect("declaration kind was prefiltered"),
     };
-    let qualified = push_symbol(range_node, name, source, (parent, "."), kind, depth, output);
+    let qualified = push_lean_symbol(range_node, name, source, parent, kind, depth, output);
     collect_lean_members(
         declaration,
         source,
@@ -2161,7 +2246,7 @@ fn collect_lean_members(
     if let Some(kind) = kind
         && let Some(name) = node.child_by_field_name("name")
     {
-        push_symbol(node, name, source, (Some(parent), "."), kind, depth, output);
+        push_lean_symbol(node, name, source, Some(parent), kind, depth, output);
         return;
     }
     walk_named_children(node, |child| {
@@ -2392,7 +2477,7 @@ fn enclosing_class_like(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-fn inspect_tree(root: Node<'_>) -> Result<usize, usize> {
+fn inspect_tree(root: Node<'_>, language: Language, source: &str) -> Result<usize, usize> {
     let mut cursor = root.walk();
     let mut depth = 0;
     let mut defects = 0;
@@ -2402,6 +2487,8 @@ fn inspect_tree(root: Node<'_>) -> Result<usize, usize> {
             return Err(depth);
         }
         defects += usize::from(node.is_error() || node.is_missing());
+        defects +=
+            usize::from(language == Language::Lean && lean::invalid_end_identifier(node, source));
 
         if cursor.goto_first_child() {
             depth += 1;
@@ -2749,7 +2836,7 @@ fn qualified_path(parent: Option<&str>, name: &str, separator: &str) -> SymbolPa
 
 #[cfg(test)]
 mod parse_completeness_tests {
-    use super::inspect_tree;
+    use super::{Language, inspect_tree};
     use tree_sitter::Parser;
 
     #[test]
@@ -2760,7 +2847,9 @@ mod parse_completeness_tests {
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .expect("python grammar");
         let tree = parser.parse(source.as_bytes(), None).expect("tree");
-        assert!(inspect_tree(tree.root_node()).expect("bounded tree") > 0);
+        assert!(
+            inspect_tree(tree.root_node(), Language::Python, source).expect("bounded tree") > 0
+        );
     }
 }
 
@@ -2796,6 +2885,557 @@ mod lean_navigation_tests {
                 .collect::<Vec<_>>(),
             vec![("Demo", 0), ("Demo::value", 1)]
         );
+    }
+
+    #[test]
+    fn modern_sections_keep_namespaces_ranges_and_original_name_positions() {
+        for header in [
+            "public section Label",
+            "public meta section Label",
+            "@[expose] public section Label",
+            "public noncomputable meta section Label",
+            "meta section Label",
+            "noncomputable meta section Label",
+            "public /- nested /- comment -/ -/ section Label",
+            "public\n/- comment -/ section Label",
+            "public -- comment\nsection Label",
+        ] {
+            let source = format!(
+                "module\npublic import «Formalization».«Axioms»\nnamespace Outer\n{header}\npublic section\ndef a := 1\nend\ndef b := 2\nend Label\ndef c := 3\nend Outer\ndef d := 4\n"
+            );
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Modern.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0, "{source}");
+            assert_eq!(
+                symbols
+                    .iter()
+                    .map(|s| (s.qualified_name.as_str(), s.depth))
+                    .collect::<Vec<_>>(),
+                [
+                    ("Outer", 0),
+                    ("Outer::Label", 1),
+                    ("Outer::a", 2),
+                    ("Outer::b", 2),
+                    ("Outer::c", 1),
+                    ("d", 0)
+                ],
+                "{source}"
+            );
+            let section = &symbols[1];
+            assert_eq!(
+                &source[section.start_byte..section.end_byte],
+                &source[source.find(header).unwrap()
+                    ..source.find("end Label").unwrap() + "end Label".len()]
+            );
+            for symbol in symbols {
+                let (row, column) = symbol.name_position.unwrap();
+                let name = source.lines().nth(row).unwrap()[column..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                assert_eq!(Some(name), symbol.path.last_name(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_lean_name_components_are_not_split_on_literal_dots() {
+        let source = "namespace «Outer.Name»\nsection «Label.Name»\ndef Inner.«a.b» := 1\nend «Label.Name»\nend «Outer.Name»\n";
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("Quoted.lean"), Language::Lean, source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                r#"["Outer.Name"]"#,
+                r#"["Outer.Name"]::["Label.Name"]"#,
+                r#"["Outer.Name"]::Inner::["a.b"]"#
+            ]
+        );
+        assert_eq!(symbols[2].name_position, Some((2, "def Inner.".len())));
+    }
+
+    #[test]
+    fn section_compatibility_never_hides_syntax_errors() {
+        for source in [
+            "public section Label\ndef broken := (\nend Label\n",
+            "public section Label\ndef broken :=\nend Label\n",
+            "public section «unterminated\ndef a := 1\n",
+            "public section Label\n/- unterminated\n",
+            "public section Label\ndef text := \"unterminated\nend Label\n",
+            "public section Label\ndef text := \"bad\\q\"\nend Label\n",
+            "public section Label\ndef text := \"bad\\ \n gap\"\nend Label\n",
+            "public bogus section Label\ndef a := 1\nend Label\n",
+            "noncomputable public section Label\ndef a := 1\nend Label\n",
+            "private public section Label\ndef a := 1\nend Label\n",
+            "public section Label\ndef text := \"bad\\\n\n gap\"\nend Label\n",
+            "public section Label\ndef ch := '\\\n'\nend Label\n",
+            "public\u{a0}section Label\ndef a := 1\nend Label\n",
+            "section Label\ndef broken :=\nend Label\n",
+        ] {
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Broken.lean"), Language::Lean, source).unwrap();
+            assert!(defects > 0, "accepted {source:?}");
+            assert!(symbols.is_empty());
+        }
+    }
+
+    #[test]
+    fn lean_literals_comments_and_quoted_identifiers_are_opaque() {
+        let source = r###"module
+/- public section Fake /- meta section Fake -/ -/
+public section Real
+def text := "public section Fake \"quoted\" \\ end"
+def raw := r#"public section Fake " end"#
+def «public section Fake» := 1
+def escaped := '\''
+def interp := s!"{ "public section Fake" } public section Fake"
+def gap := "first\
+  second"
+end Real
+def after := 2
+"###;
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("Literals.lean"), Language::Lean, source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Real",
+                "text",
+                "raw",
+                r#"["public section Fake"]"#,
+                "escaped",
+                "interp",
+                "gap",
+                "after"
+            ]
+        );
+        let gap = symbols.iter().find(|s| s.qualified_name == "gap").unwrap();
+        assert_eq!(
+            &source[gap.start_byte..gap.end_byte],
+            "def gap := \"first\\\n  second\""
+        );
+        let after = symbols.last().unwrap();
+        assert_eq!(after.depth, 0);
+        assert_eq!(after.name_position, Some((11, 4)));
+    }
+
+    #[test]
+    fn anonymous_modern_sections_mutual_blocks_and_eof_preserve_scope() {
+        for section in ["section", "public section", "public meta section"] {
+            let source = format!(
+                "namespace Outer\n{section}\nmutual\ndef a := 1\ndef b := 2\nend\nend\ndef c := 3\nend Outer\ndef d := 4\n"
+            );
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Scope.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0, "{source}");
+            assert_eq!(
+                symbols
+                    .iter()
+                    .map(|s| (s.qualified_name.as_str(), s.depth))
+                    .collect::<Vec<_>>(),
+                [
+                    ("Outer", 0),
+                    ("Outer::a", 1),
+                    ("Outer::b", 1),
+                    ("Outer::c", 1),
+                    ("d", 0)
+                ]
+            );
+            assert_eq!(
+                &source[symbols[0].start_byte..symbols[0].end_byte],
+                source[..source.find("end Outer").unwrap() + "end Outer".len()].trim_end()
+            );
+        }
+        let source = "namespace Outer\npublic section Label\ndef a := 1\n";
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("Eof.lean"), Language::Lean, source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(symbols[0].end_byte, source.len());
+        assert_eq!(symbols[1].end_byte, source.len());
+    }
+
+    #[test]
+    fn string_gaps_preserve_original_byte_coordinates_for_lf_and_crlf() {
+        for newline in ["\n", "\r\n"] {
+            let source = format!(
+                "public section Label{newline}def text := \"first\\{newline}  second\"{newline}end Label{newline}def after := 2{newline}"
+            );
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Gap.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0, "{source:?}");
+            assert_eq!(symbols[1].name_position, Some((1, 4)));
+            assert_eq!(symbols[2].name_position, Some((4, 4)));
+            assert_eq!(symbols[1].end_row, 2);
+            assert_eq!(symbols[1].end_column, "  second\"".len());
+            assert_eq!(
+                &source[symbols[1].start_byte..symbols[1].end_byte],
+                format!("def text := \"first\\{newline}  second\"")
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_end_check_preserves_escaped_dotted_and_quoted_names() {
+        let source = "def «end» := 1\ndef Foo.end := 2\ndef quoted := `end\n";
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("Names.lean"), Language::Lean, source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect::<Vec<_>>(),
+            ["end", "Foo::end", "quoted"]
+        );
+    }
+
+    #[test]
+    fn name_literals_cannot_be_section_modifiers_or_poison_other_sections() {
+        for literal in ["`public", "`meta", "`noncomputable", "`«public»"] {
+            for prefix in ["", "module\npublic section Modern\n"] {
+                let source = format!(
+                    "{prefix}def quoted := {literal}\nsection Ordinary\ndef value := 1\nend Ordinary\n"
+                );
+                let (symbols, defects) =
+                    parse_source_symbols(Path::new("Literal.lean"), Language::Lean, &source)
+                        .unwrap();
+                assert_eq!(defects, 0, "{source}");
+                assert_eq!(
+                    symbols
+                        .iter()
+                        .filter(|s| s.kind == "section")
+                        .map(|s| s.qualified_name.as_str())
+                        .collect::<Vec<_>>(),
+                    if prefix.is_empty() {
+                        vec!["Ordinary"]
+                    } else {
+                        vec!["Modern", "Ordinary"]
+                    }
+                );
+                let quoted = symbols
+                    .iter()
+                    .find(|s| s.qualified_name == "quoted")
+                    .unwrap();
+                assert_eq!(
+                    &source[quoted.start_byte..quoted.end_byte],
+                    format!("def quoted := {literal}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn section_headers_obey_expose_syntax_and_lean_column_checks() {
+        for header in [
+            "@[expose garbage] public section Label",
+            "@[expose, simp] public section Label",
+            "@[simp] section Label",
+            "public section\nLabel",
+            "  public section\n  Label",
+        ] {
+            let source = format!("module\n{header}\ndef value := 1\nend Label\n");
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Header.lean"), Language::Lean, &source).unwrap();
+            assert!(defects > 0, "accepted {source}");
+            assert!(symbols.is_empty());
+        }
+        for header in [
+            "@[/- comment -/ expose] public section Label",
+            "public section\n Label",
+            "  public section\n   Label",
+            "/-é-/ public section\n       Label",
+        ] {
+            let source = format!("module\n{header}\ndef value := 1\nend Label\n");
+            let (_, defects) =
+                parse_source_symbols(Path::new("Header.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0, "rejected {source}");
+        }
+    }
+
+    #[test]
+    fn qualified_ends_close_components_not_commands() {
+        for (opening, closing, expected) in [
+            ("namespace A\nnamespace B", "end A.B", "after"),
+            (
+                "namespace «A.B»\nnamespace «C.D»",
+                "end «A.B».«C.D»",
+                "after",
+            ),
+            ("namespace A.B", "end B", "A::after"),
+            ("public section A.B", "end B", "after"),
+        ] {
+            let source = format!("module\n{opening}\ndef inside := 1\n{closing}\ndef after := 2\n");
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("End.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0, "{source}");
+            assert_eq!(symbols.last().unwrap().qualified_name, expected, "{source}");
+            assert_eq!(symbols.last().unwrap().depth, 0, "{source}");
+            for scope in symbols
+                .iter()
+                .filter(|s| matches!(s.kind, "namespace" | "section"))
+            {
+                assert_eq!(
+                    &source[scope.end_byte - closing.len()..scope.end_byte],
+                    closing,
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rooted_declarations_keep_lexical_depth_but_not_namespace_prefix() {
+        let source = "namespace Outer\ndef _root_.plain := 1\ndef _root_.«with.dot» := 2\ndef «_root_».quotedRoot := 3\ndef «_root_.literal» := 4\nnamespace _root_.Inner\ndef innerValue := 5\nend _root_.Inner\ndef localValue := 6\nend Outer\n";
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("Root.lean"), Language::Lean, source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| (s.qualified_name.as_str(), s.depth))
+                .collect::<Vec<_>>(),
+            [
+                ("Outer", 0),
+                ("plain", 1),
+                (r#"["with.dot"]"#, 1),
+                ("quotedRoot", 1),
+                (r#"Outer::["_root_.literal"]"#, 1),
+                ("Outer::_root_::Inner", 1),
+                ("Outer::_root_::Inner::innerValue", 2),
+                ("Outer::localValue", 1)
+            ]
+        );
+        assert_eq!(symbols[1].name_position, Some((1, "def _root_.".len())));
+        let source = "namespace Outer\nstructure _root_.Record where\n  value : Nat\nend Outer\n";
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("RootMembers.lean"), Language::Lean, source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Outer", "Record", "Record::value"]
+        );
+    }
+
+    #[test]
+    fn adjacent_interpolation_braces_leave_nested_strings_and_gaps_intact() {
+        // StrInterpolation.interpolatedStrFn enters a term at the first {;
+        // the second begins a structure update whose nested string uses
+        // Basic.stringGapFn. This is not a doubled-brace string escape.
+        for newline in ["\n", "\r\n"] {
+            let source = format!(
+                "def text (p : String × Nat) := s!\"{{{{p with fst := \"first\\{newline}  second\"}}}}\"{newline}def after := 1{newline}"
+            );
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Interpolation.lean"), Language::Lean, &source)
+                    .unwrap();
+            assert_eq!(defects, 0, "{source}");
+            assert_eq!(
+                symbols
+                    .iter()
+                    .map(|s| s.qualified_name.as_str())
+                    .collect::<Vec<_>>(),
+                ["text", "after"]
+            );
+            assert_eq!(symbols[1].name_position, Some((2, 4)));
+            assert_eq!(
+                &source[symbols[0].start_byte..symbols[0].end_byte],
+                source
+                    .trim_end_matches(newline)
+                    .split(&format!("{newline}def after"))
+                    .next()
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn many_named_public_sections_restore_ranges_without_prefix_rescans() {
+        let source = format!(
+            "module\n{}",
+            (0..8000)
+                .map(|i| format!("public section S{i}\nend S{i}\n"))
+                .collect::<String>()
+        );
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("Many.lean"), Language::Lean, &source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(symbols.len(), 8000);
+        let last = symbols.last().unwrap();
+        assert_eq!(last.start_row, 15999);
+        assert_eq!(last.start_column, 0);
+        assert_eq!(
+            &source[last.start_byte..last.end_byte],
+            "public section S7999\nend S7999"
+        );
+    }
+
+    #[test]
+    fn qualified_namespace_components_scale_without_storing_prefix_copies() {
+        for count in [1, 8000] {
+            let name = vec!["N"; count].join(".");
+            let path = vec!["N"; count].join("::");
+            let source = format!("namespace {name}\ndef value := 1\nend {name}\ndef after := 2\n");
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Qualified.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0);
+            assert_eq!(symbols.len(), 3);
+            assert_eq!(symbols[0].qualified_name, path);
+            assert_eq!(symbols[1].qualified_name, format!("{path}::value"));
+            assert_eq!(symbols[1].depth, 1);
+            assert_eq!(symbols[2].qualified_name, "after");
+            assert_eq!(symbols[2].depth, 0);
+            assert_eq!(symbols[2].name_position, Some((3, 4)));
+            assert_eq!(symbols[0].end_byte, source.find("\ndef after").unwrap());
+        }
+    }
+
+    #[test]
+    fn section_trivia_distinguishes_comments_crlf_and_invalid_lean_whitespace() {
+        let mut invalid_headers = Vec::new();
+        for trivia in ["/-- doc -/", "/-! module doc -/", "\t", "\r"] {
+            invalid_headers.extend([
+                format!("public{trivia}section A"),
+                format!("public section{trivia}A"),
+                format!("section{trivia}A"),
+            ]);
+        }
+        for leading in ["/-- doc -/", "\t", "\r"] {
+            invalid_headers.push(format!("{leading}public section A"));
+        }
+        invalid_headers.extend([
+            "public\n/-! doc -/\nsection A".to_owned(),
+            "/-! doc -/\tpublic section A".to_owned(),
+            "\t/-! doc -/public section A".to_owned(),
+            "/-! doc -/\rpublic section A".to_owned(),
+        ]);
+        for header in invalid_headers {
+            let source = format!("{header}\ndef a := 1\nend A\n");
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Trivia.lean"), Language::Lean, &source).unwrap();
+            assert!(defects > 0, "accepted {source:?}");
+            assert!(symbols.is_empty());
+        }
+        for trivia in [
+            " ",
+            "\n ",
+            "\r\n ",
+            "/- ordinary /-- nested -/ -/",
+            "/-\t\r ordinary -/",
+            "-- comment\r\n ",
+        ] {
+            let source =
+                format!("public{trivia}section A\n/-- declaration doc -/\ndef a := 1\nend A\n");
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Trivia.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0, "rejected {source:?}");
+            assert_eq!(symbols.len(), 2);
+        }
+    }
+
+    #[test]
+    fn leading_module_documentation_is_not_section_header_trivia() {
+        for docs in ["/-! module doc -/", "/-! first -//-! second -/"] {
+            for separator in ["", " ", "\n", "\r\n"] {
+                for header in [
+                    "section A",
+                    "public section A",
+                    "@[expose] public section A",
+                ] {
+                    let scope = format!("{header}\ndef a := 1\nend A");
+                    let source = format!("{docs}{separator}{scope}\n");
+                    let (symbols, defects) =
+                        parse_source_symbols(Path::new("Docs.lean"), Language::Lean, &source)
+                            .unwrap();
+                    assert_eq!(defects, 0, "rejected {source:?}");
+                    assert_eq!(symbols.len(), 2);
+                    assert_eq!(symbols[0].start_byte, docs.len() + separator.len());
+                    assert_eq!(&source[symbols[0].start_byte..symbols[0].end_byte], scope);
+                    assert_eq!(symbols[0].signature, header);
+                    assert_eq!(
+                        symbols[1].name_position,
+                        Some((separator.bytes().filter(|b| *b == b'\n').count() + 1, 4))
+                    );
+                }
+            }
+        }
+        let source =
+            "namespace Outer\n/-! module doc -/\npublic section A\ndef a := 1\nend A\nend Outer\n";
+        let (symbols, defects) =
+            parse_source_symbols(Path::new("NestedDocs.lean"), Language::Lean, source).unwrap();
+        assert_eq!(defects, 0);
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Outer", "Outer::A", "Outer::a"]
+        );
+        for header in ["section", "public section"] {
+            let source =
+                format!("/-! intro -/{header}\n/-! section body doc -/\ndef a := 1\nend\n");
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("AnonymousDocs.lean"), Language::Lean, &source)
+                    .unwrap();
+            assert_eq!(defects, 0, "{source}");
+            assert_eq!(symbols.len(), 1);
+            assert_eq!(symbols[0].qualified_name, "a");
+            assert_eq!(symbols[0].depth, 0);
+        }
+    }
+
+    #[test]
+    fn interpolation_requires_a_term_even_when_an_outer_string_gap_is_adapted() {
+        for gap in ["", "start\\\n  ", "start\\\r\n  "] {
+            for body in ["", " ", "/- comment -/", "-- comment\n"] {
+                let source = format!("def bad := s!\"{gap}{{{body}}}\"\n");
+                let (symbols, defects) =
+                    parse_source_symbols(Path::new("Empty.lean"), Language::Lean, &source).unwrap();
+                assert!(defects > 0, "accepted {source:?}");
+                assert!(symbols.is_empty());
+            }
+            // A nested empty record is still a syntactic term, unlike an empty
+            // interpolation. Navigation does not perform Lean elaboration.
+            for body in ["0", "\"\"", "()", "{}", "{p with fst := \"x\"}"] {
+                let source = format!("def good (p : String × Nat) := s!\"{gap}{{{body}}}\"\n");
+                let (_, defects) =
+                    parse_source_symbols(Path::new("Term.lean"), Language::Lean, &source).unwrap();
+                assert_eq!(defects, 0, "rejected {source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_section_signature_uses_header_but_range_keeps_the_scope() {
+        for header in [
+            "section A",
+            "public section A",
+            "public meta section A",
+            "@[expose] public section A",
+        ] {
+            let source = format!("{header} def a := 1 end A\n");
+            let (symbols, defects) =
+                parse_source_symbols(Path::new("Inline.lean"), Language::Lean, &source).unwrap();
+            assert_eq!(defects, 0, "{source}");
+            let section = &symbols[0];
+            assert_eq!(section.kind, "section");
+            assert_eq!(section.signature, header);
+            assert_eq!(
+                &source[section.start_byte..section.end_byte],
+                source.trim_end()
+            );
+            assert_eq!(symbols[1].qualified_name, "a");
+        }
     }
 }
 

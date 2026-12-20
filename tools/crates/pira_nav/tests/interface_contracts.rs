@@ -1805,3 +1805,222 @@ fn glance_uses_remaining_escaped_bytes_without_hiding_later_errors_or_empty_item
         "{limited}"
     );
 }
+
+#[test]
+fn modern_lean_native_targets_read_original_source() {
+    let s = Sandbox::new();
+    let source = "module\npublic import «Formalization».«Axioms»\npublic section HumanLeanLayout\npublic section\nnamespace Example\ntheorem ok : True := by trivial\nend Example\nend\nend HumanLeanLayout\n";
+    s.write("Modern.lean", source);
+    let outline = s.text(&["outline", "Modern.lean", "--native", "--selectors"]);
+    for expected in [
+        "section HumanLeanLayout L3:1-9:20",
+        "namespace Example L5:1-7:12",
+        "theorem Example::ok L6:1-6:32",
+    ] {
+        assert!(outline.contains(expected), "{outline}");
+    }
+    for (name, slice) in [
+        (
+            "HumanLeanLayout",
+            &source
+                [source.find("public section HumanLeanLayout").unwrap()..source.trim_end().len()],
+        ),
+        ("Example::ok", "theorem ok : True := by trivial"),
+    ] {
+        let shown = s.text(&["show", &format!("Modern.lean::{name}")]);
+        assert!(
+            shown.contains(&format!("\n--- begin ---\n{slice}\n--- end ---")),
+            "{shown}"
+        );
+        let symbols = s.text(&["symbols", name, "Modern.lean", "--exact"]);
+        assert!(symbols.contains(&format!("name=\"{name}\"")), "{symbols}");
+    }
+    for selector in outline
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("selector="))
+    {
+        s.text(&["show", selector]);
+    }
+}
+
+#[test]
+fn lean_quoted_targets_and_malformed_native_diagnostics_remain_exact() {
+    let s = Sandbox::new();
+    let declaration = "def Inner.«a.b» := 1";
+    s.write("Quoted.lean", &format!("namespace «Outer.Name»\npublic section «Label.Name»\n{declaration}\nend «Label.Name»\nend «Outer.Name»\n"));
+    for name in [
+        r#"["Outer.Name"]::Inner::["a.b"]"#,
+        "«Outer.Name».Inner.«a.b»",
+    ] {
+        let shown = s.text(&["show", &format!("Quoted.lean::{name}")]);
+        assert!(
+            shown.contains(&format!("\n--- begin ---\n{declaration}\n--- end ---")),
+            "{shown}"
+        );
+    }
+    s.write(
+        "Broken.lean",
+        "public section Label\ndef broken := (\nend Label\n",
+    );
+    let output = s.run(&["outline", "Broken.lean", "--native"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("syntax defect"),
+        "{output:?}"
+    );
+    assert!(output.stdout.is_empty());
+    let source = s.text(&["show", "Broken.lean:1-3"]);
+    assert!(
+        source.contains("public section Label\ndef broken := (\nend Label"),
+        "{source}"
+    );
+}
+
+#[test]
+fn reviewed_lean_forms_round_trip_original_source_and_scope() {
+    let s = Sandbox::new();
+    let source = "module\nnamespace Outer\npublic section Review\ndef quoted := `public\nsection Ordinary\ndef _root_.plain := 1\nend Ordinary\nend Review\nnamespace «A.B»\nnamespace C\ndef inside := 2\nend «A.B».C\ndef after := 3\nend Outer\n";
+    s.write("Review.lean", source);
+    let outline = s.text(&["outline", "Review.lean", "--native", "--selectors"]);
+    assert!(outline.contains("definition plain L6:1-6:22"), "{outline}");
+    assert!(
+        outline.contains("definition Outer::after L13:1-13:15"),
+        "{outline}"
+    );
+    assert!(!outline.contains("Outer::_root_::plain"), "{outline}");
+    for (name, declaration) in [
+        ("plain", "def _root_.plain := 1"),
+        ("Outer::after", "def after := 3"),
+        ("Outer::quoted", "def quoted := `public"),
+    ] {
+        let shown = s.text(&["show", &format!("Review.lean::{name}")]);
+        assert!(
+            shown.contains(&format!("\n--- begin ---\n{declaration}\n--- end ---")),
+            "{shown}"
+        );
+        let symbols = s.text(&["symbols", name, "Review.lean", "--exact"]);
+        assert!(symbols.contains(&format!("name=\"{name}\"")), "{symbols}");
+    }
+    for selector in outline
+        .split_whitespace()
+        .filter_map(|s| s.strip_prefix("selector="))
+    {
+        s.text(&["show", selector]);
+    }
+    let declaration =
+        "def text (p : String × Nat) := s!\"{{p with fst := \"first\\\n  second\"}}\"";
+    s.write("Gap.lean", &format!("{declaration}\ndef after := 1\n"));
+    s.text(&["outline", "Gap.lean", "--native"]);
+    let shown = s.text(&["show", "Gap.lean::text"]);
+    assert!(
+        shown.contains(&format!("\n--- begin ---\n{declaration}\n--- end ---")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn malformed_lean_section_headers_keep_native_errors_and_exact_reads() {
+    let s = Sandbox::new();
+    for header in [
+        "@[expose garbage] public section Label",
+        "@[expose, simp] section Label",
+        "public section\nLabel",
+        "  section\n  Label",
+    ] {
+        let source = format!("module\n{header}\ndef value := 1\nend Label\n");
+        s.write("BadHeader.lean", &source);
+        let output = s.run(&["outline", "BadHeader.lean", "--native"]);
+        assert_eq!(output.status.code(), Some(3), "{source}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("syntax defect"),
+            "{output:?}"
+        );
+        let shown = s.text(&["show", "BadHeader.lean"]);
+        assert!(shown.contains(source.trim_end()), "{shown}");
+    }
+}
+
+#[test]
+fn lean_header_signatures_scope_ranges_and_rejections_agree() {
+    let s = Sandbox::new();
+    for header in [
+        "section A",
+        "public section A",
+        "@[expose] public section A",
+    ] {
+        let source = format!("{header} def a := 1 end A\n");
+        s.write("Inline.lean", &source);
+        let outline = s.text(&["outline", "Inline.lean", "--native", "--signatures"]);
+        assert!(
+            outline.contains(&format!(
+                "signature={}",
+                serde_json::to_string(header).unwrap()
+            )),
+            "{outline}"
+        );
+        let shown = s.text(&["show", "Inline.lean::A"]);
+        assert!(shown.contains(source.trim_end()), "{shown}");
+    }
+    for source in [
+        "public /-- doc -/ section A\ndef a := 1\nend A\n",
+        "public /-! module doc -/ section A\ndef a := 1\nend A\n",
+        "public\n/-! module doc -/\nsection A\ndef a := 1\nend A\n",
+        "\tpublic section A\ndef a := 1\nend A\n",
+        "public\rsection A\ndef a := 1\nend A\n",
+        "def bad := s!\"{}\\\n  tail\"\n",
+    ] {
+        s.write("Invalid.lean", source);
+        let output = s.run(&["outline", "Invalid.lean", "--native"]);
+        assert_eq!(output.status.code(), Some(3), "{source:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("syntax defect"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn leading_module_documentation_round_trips_native_sections() {
+    let s = Sandbox::new();
+    let docs = "/-! module doc -/";
+    for separator in ["", "\n", "\r\n"] {
+        for header in [
+            "section A",
+            "public section A",
+            "@[expose] public section A",
+        ] {
+            let scope = format!("{header}\ndef a := 1\nend A");
+            s.write("Docs.lean", &format!("{docs}{separator}{scope}\n"));
+            let outline = s.text(&[
+                "outline",
+                "Docs.lean",
+                "--native",
+                "--selectors",
+                "--signatures",
+            ]);
+            assert!(
+                outline.contains(&format!(
+                    "signature={}",
+                    serde_json::to_string(header).unwrap()
+                )),
+                "{outline}"
+            );
+            let symbols = s.text(&["symbols", "A", "Docs.lean", "--exact"]);
+            assert!(symbols.contains("kind=section name=\"A\""), "{symbols}");
+            let shown = s.text(&["show", "Docs.lean::A"]);
+            assert!(
+                shown.contains(&format!("\n--- begin ---\n{scope}\n--- end ---")),
+                "{shown}"
+            );
+            assert!(!shown.contains(docs), "{shown}");
+            for selector in outline
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("selector="))
+            {
+                s.text(&["show", selector]);
+            }
+        }
+    }
+}
