@@ -159,6 +159,9 @@ BEHAVIOR
   and prints an explicit report with a synopsis and capture ID, never a misleading partial exact
   replay. Child status is preserved. After index truncation, raw --stdout/--stderr retrieves complete
   retained streams; bytes beyond the retention ceiling cannot be recovered.
+  When exact replay finishes, a bound watch can report the child exit without retaining the
+  completed output. An unwatched replay leaves no watch receipt; forgetting the last bound watch
+  discards the receipt.
 
 EXAMPLES
   pira_ctx exact --intent "Read source for editing" -- sed -n '1,160p' src/main.rs
@@ -249,13 +252,13 @@ CREATE
   pira_ctx watch [--store-dir PATH] --capture RESULT --deadline DURATION [OPTIONS]
   pira_ctx watch [--store-dir PATH] --deadline DURATION [OPTIONS] -- PROBE [ARG...]
 
-  --current requires exactly one live capture in the detected thread; zero/multiple matches fail.
-  Captures expose bounded raw/rendered output and child status. Probes repeat executable argv:
-  exit 0 means job success, 2 means job failure, 75 means
-  pending by default, and every other status is monitor failure. The first sample runs immediately;
-  later samples use --sample-every (default 30s; 1s minimum for process-backed probes/analyzers).
-  --attempt-timeout defaults to 20s. The required, persistent --deadline never resets. Attempts run
-  in the creation directory and inherit the owner's environment; analyzers are unsandboxed.
+  --current requires exactly one live capture in the detected thread. Captures show bounded
+  raw/rendered output and child status. After nonretaining exact replay, a bound watch reports
+  the exit with only previously sampled output. Probes repeat argv: 0 = job success, 2 = job failure,
+  75 = pending (default); other exits mean monitor failure. Sampling starts immediately, then uses
+  --sample-every (default 30s; 1s minimum with probes/analyzers). --attempt-timeout defaults to 20s.
+  The required --deadline persists without resetting. Attempts run in the creation directory and
+  inherit the owner's environment. Analyzers are unsandboxed.
 
 PROGRESS AND ATTENTION
   VT text: 20x80 cells, native LF, 32 KiB replay/stream; no resize. Old watch states rejected.

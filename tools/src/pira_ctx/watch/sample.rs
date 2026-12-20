@@ -51,8 +51,37 @@ fn capture_result_path(
 }
 
 fn capture(state: &mut WatchState, store: &std::path::Path) -> Result<Sample, String> {
+    let result = capture_output(state, store);
+    if result.is_ok() || state.capture_path.is_some() || state.capture_path_native.is_some() {
+        return result;
+    }
+    // Exact replay publishes only an exit status. Check after the normal read
+    // (including spool/owner races) so retirement cannot hide that status.
+    let id = state.source.first().ok_or("capture source missing")?;
+    super::state::validate_id(&state.id)?;
+    let Some(exit_code) = storage::read_replayed_exit(store, id, &state.id)? else {
+        return result;
+    };
+    Ok(Sample {
+        job: if exit_code == 0 {
+            JobStatus::Succeeded
+        } else {
+            JobStatus::Failed
+        },
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        activity: false,
+        detail: format!("capture exit {exit_code}; final output not retained"),
+        reliable: false,
+    })
+}
+
+fn capture_output(state: &mut WatchState, store: &std::path::Path) -> Result<Sample, String> {
     let path = capture_result_path(state, store)?;
     let stored = storage::read_result_path(&path)?;
+    if state.source.first() != Some(&stored.metadata.result_id) {
+        return Err("capture identity differs from the bound result".into());
+    }
     let (mut stored, mut growth) =
         stored.sample_growth(state.stdout_offset, state.stderr_offset, MAX_TAIL as u64)?;
     if stored.has_snapshot() && !storage::live_result_is_active(store, &stored) {

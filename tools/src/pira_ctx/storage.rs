@@ -18,7 +18,7 @@ use crate::model::{
 use crate::{summarize, util};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 const MAGIC_V1: &[u8; 8] = b"PIRACTX1";
 const MAGIC_V2: &[u8; 8] = b"PIRACTX2";
@@ -498,7 +498,23 @@ pub fn begin_live_capture(
 ) -> Result<(String, LiveOwnerLease), String> {
     let result_id = new_live_result_id(snapshot);
     let lease = acquire_live_owner(store_dir, &result_id)?;
-    write_live_checkpoint(store_dir, Some(&result_id), 1, true, snapshot)?;
+    let initialize = || {
+        let bindings = live_watch_bindings(store_dir, &result_id)?;
+        // acquire_live_owner already checked the private parent. These are
+        // disposable admission directories until a watcher registers.
+        let mut directory = fs::DirBuilder::new();
+        #[cfg(unix)]
+        directory.mode(0o700);
+        directory
+            .create(&bindings)
+            .and_then(|()| directory.create(bindings.join("open")))
+            .map_err(|error| format!("create live watch bindings: {error}"))?;
+        write_live_checkpoint(store_dir, Some(&result_id), 1, true, snapshot)
+    };
+    if let Err(error) = initialize() {
+        remove_live_checkpoint(store_dir, &result_id);
+        return Err(error);
+    }
     Ok((result_id, lease))
 }
 
@@ -632,6 +648,252 @@ pub fn remove_live_checkpoint(store_dir: &Path, result_id: &str) {
     let _ = fs::remove_file(live_manifest_path(store_dir, result_id));
     let _ = fs::remove_file(live_owner_path(store_dir, result_id));
     let _ = fs::remove_file(cancel_request_path(store_dir, result_id));
+    if let Ok(bindings) = live_watch_bindings(store_dir, result_id) {
+        // The outside receipt closes admission without moving the membership.
+        if matches!(
+            fallback_watch_exit(store_dir, result_id).try_exists(),
+            Ok(false)
+        ) {
+            let _ = fs::remove_dir_all(bindings.join("open"));
+        }
+        remove_empty_watch_bindings(store_dir, result_id, &bindings);
+    }
+}
+
+fn live_watch_bindings(store: &Path, id: &str) -> Result<PathBuf, String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("invalid live result id".into());
+    }
+    Ok(live_owner_path(store, id).with_extension("watches"))
+}
+
+fn fallback_watch_exit(store: &Path, id: &str) -> PathBuf {
+    live_manifest_path(store, id).with_extension("watch-exit")
+}
+
+pub(crate) fn bind_live_watch(store: &Path, id: &str, watch: &str) -> Result<(), String> {
+    let bindings = live_watch_bindings(store, id)?;
+    // Never recreate the parent. Creating a member and renaming its parent
+    // serialize admission against replay retirement, without a fallible lock.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    match options.open(bindings.join("open").join(watch)) {
+        Ok(file) => {
+            drop(file);
+            let admitted = (|| {
+                // The fallback publishes outside "open", so it can close
+                // admission without changing that directory's permissions.
+                if !fallback_watch_exit(store, id)
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+                    && (live_manifest_path(store, id)
+                        .try_exists()
+                        .map_err(|e| e.to_string())?
+                        || read_replayed_exit(store, id, watch)?.is_some()
+                        || read_exact_final(store, id)?.is_some())
+                {
+                    Ok(())
+                } else {
+                    Err(format!("capture {id} no longer admits watches"))
+                }
+            })();
+            if admitted.is_err() {
+                let _ = forget_live_watch(store, id, watch);
+            }
+            admitted
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let legacy = !bindings.try_exists().map_err(|e| e.to_string())?;
+            let stored = read_result_path(&live_manifest_path(store, id))?;
+            if stored.metadata.result_id != id {
+                return Err("capture identity differs from the selected result".into());
+            }
+            if !stored.has_snapshot() || legacy {
+                // A retained final result, or a checkpoint from a legacy producer.
+                Ok(())
+            } else {
+                Err(format!("capture {id} no longer admits watches"))
+            }
+        }
+        Err(error) => Err(format!("register live watch: {error}")),
+    }
+}
+
+pub(crate) fn publish_replayed_exit(store: &Path, id: &str, exit: i32) -> Result<(), String> {
+    let bindings = live_watch_bindings(store, id)?;
+    let open = bindings.join("open");
+    // A single rename carries all admitted watches into their immutable outcome.
+    // It needs no new receipt directory, content write, or completion lock.
+    if fs::rename(&open, bindings.join(format!("exit-{exit}"))).is_ok()
+        // A conflicting destination need not cost admitted watches their outcome.
+        || fs::rename(&open, bindings.join(format!("replayed-{exit}"))).is_ok()
+    {
+        return Ok(());
+    }
+    // The whole owners subtree may be read-only. Put the exit beside the
+    // recovery manifest instead, while keeping the existing membership.
+    let fallback = fallback_watch_exit(store, id);
+    let temporary = fallback.with_extension("watch-exit.tmp");
+    write_private_file_relaxed(&temporary, &exit.to_le_bytes())?;
+    if let Err(error) = atomic_replace(&temporary, &fallback) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("publish fallback watch exit: {error}"));
+    }
+    Ok(())
+}
+
+fn replayed_watch_bindings(bindings: &Path) -> Result<Option<(PathBuf, i32)>, String> {
+    let entries = match fs::read_dir(bindings) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("read watch bindings: {error}")),
+    };
+    // Only this capture's open/terminal names, not the registered watches inside.
+    let mut primary = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        let alternate = name.strip_prefix("replayed-");
+        let Some(exit) = alternate
+            .or_else(|| name.strip_prefix("exit-"))
+            .and_then(|code| code.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                let outcome = Some((entry.path(), exit));
+                if alternate.is_some() {
+                    return Ok(outcome);
+                }
+                primary = outcome;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("inspect watch outcome: {error}")),
+        }
+    }
+    Ok(primary)
+}
+
+pub(crate) fn clean_replayed_exit(store: &Path, id: &str) -> Result<(), String> {
+    let bindings = live_watch_bindings(store, id)?;
+    if let Some((completed, _)) = replayed_watch_bindings(&bindings)? {
+        remove_empty_watch_directory(&completed)
+            .map_err(|error| format!("retire watch outcome: {error}"))?;
+    }
+    let fallback = fallback_watch_exit(store, id);
+    if fallback.try_exists().map_err(|error| error.to_string())? {
+        let open = bindings.join("open");
+        let retired = !live_manifest_path(store, id)
+            .try_exists()
+            .map_err(|e| e.to_string())?;
+        let empty = match fs::read_dir(&open) {
+            Ok(mut entries) => entries
+                .next()
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => return Err(format!("read fallback watch members: {error}")),
+        };
+        if empty {
+            match remove_empty_watch_directory(&open) {
+                Ok(false) => return Ok(()),
+                // Without a live manifest a late registration cannot commit,
+                // even if permissions prevent removing the empty directory.
+                Err(error) if !retired => {
+                    return Err(format!("retire fallback watch members: {error}"));
+                }
+                Ok(true) | Err(_) => {}
+            }
+            match fs::remove_file(&fallback) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("retire fallback watch exit: {error}")),
+            }
+            if retired {
+                // Removing the live lease may also have been denied at replay.
+                let _ = fs::remove_file(live_owner_path(store, id));
+            }
+        }
+    }
+    remove_empty_watch_bindings(store, id, &bindings);
+    Ok(())
+}
+
+fn remove_empty_watch_directory(path: &Path) -> io::Result<bool> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_empty_watch_bindings(store: &Path, id: &str, bindings: &Path) {
+    // While a manifest remains visible, an empty registry still distinguishes
+    // retired admission from a legacy producer that never had a registry.
+    if matches!(live_manifest_path(store, id).try_exists(), Ok(false)) {
+        let _ = fs::remove_dir(bindings);
+    }
+}
+
+pub(crate) fn forget_live_watch(store: &Path, id: &str, watch: &str) -> Result<(), String> {
+    unregister_live_watch(store, id, watch)?;
+    clean_replayed_exit(store, id)
+}
+
+pub(crate) fn unregister_live_watch(store: &Path, id: &str, watch: &str) -> Result<(), String> {
+    let bindings = live_watch_bindings(store, id)?;
+    match fs::remove_file(bindings.join("open").join(watch)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some((completed, _)) = replayed_watch_bindings(&bindings)? {
+                match fs::remove_file(completed.join(watch)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(format!("forget completed watch binding: {error}")),
+                }
+            }
+        }
+        Err(error) => return Err(format!("forget live watch binding: {error}")),
+    }
+    Ok(())
+}
+
+pub(crate) fn read_replayed_exit(
+    store: &Path,
+    id: &str,
+    watch: &str,
+) -> Result<Option<i32>, String> {
+    let bindings = live_watch_bindings(store, id)?;
+    if let Some((completed, exit)) = replayed_watch_bindings(&bindings)?
+        && completed
+            .join(watch)
+            .try_exists()
+            .map_err(|error| error.to_string())?
+    {
+        return Ok(Some(exit));
+    }
+    let fallback = fallback_watch_exit(store, id);
+    if fallback.try_exists().map_err(|error| error.to_string())?
+        && bindings
+            .join("open")
+            .join(watch)
+            .try_exists()
+            .map_err(|error| error.to_string())?
+    {
+        let bytes = util::read_file_limited(&fallback, 4, "fallback watch exit")?;
+        let bytes = bytes
+            .try_into()
+            .map_err(|_| "invalid fallback watch exit size")?;
+        return Ok(Some(i32::from_le_bytes(bytes)));
+    }
+    Ok(None)
 }
 
 struct HashSink(Sha256);

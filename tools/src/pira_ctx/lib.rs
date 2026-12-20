@@ -473,6 +473,14 @@ fn run_cancel(config: &Config) -> Result<i32, String> {
 
 fn deliver_replay(config: &Config, capture: &CaptureResult) -> Result<i32, String> {
     record_event(config, capture.exit_code, capture.duration_ms, None);
+    let delivery = replay_output(capture);
+    capture
+        .checkpoint
+        .finish_replay(capture.exit_code, &delivery);
+    delivery.map(|()| capture.exit_code)
+}
+
+fn replay_output(capture: &CaptureResult) -> Result<(), String> {
     shutdown::check()?;
     let mut output = io::BufWriter::with_capacity(64 * 1024, shutdown::Output(false));
     let mut readers = capture.readers()?;
@@ -486,9 +494,7 @@ fn deliver_replay(config: &Config, capture: &CaptureResult) -> Result<i32, Strin
         readers.copy_line(line, &mut output)?;
     }
     output.flush().map_err(util::io_error)?;
-    shutdown::check()?;
-    capture.checkpoint.delivered();
-    Ok(capture.exit_code)
+    shutdown::check()
 }
 
 fn store_and_summarize(

@@ -232,12 +232,26 @@ impl CaptureCheckpoint {
         self.id().filter(|_| self.announced_or_periodic)
     }
 
-    pub(crate) fn delivered(&self) {
-        self.may_retire.set(true);
+    pub(crate) fn finish_replay(&self, exit_code: i32, delivery: &Result<(), String>) {
+        self.may_retire.set(delivery.is_ok());
+        if let (Some(store), Some(id)) = (&self.store, self.id()) {
+            let outcome = crate::storage::publish_replayed_exit(store, id, exit_code);
+            self.may_retire.set(delivery.is_ok() && outcome.is_ok());
+            if self.may_retire.get() {
+                self.remove_checkpoint(store);
+            }
+            if let Err(error) =
+                outcome.and_then(|()| crate::storage::clean_replayed_exit(store, id))
+            {
+                crate::util::diagnostic_line(&format!(
+                    "pira_ctx: warning: could not finalize watch outcome for {id}: {error}"
+                ));
+            }
+        }
     }
 
     pub(crate) fn published(&self, store: &Path) {
-        self.delivered();
+        self.may_retire.set(true);
         self.remove_checkpoint(store);
     }
 

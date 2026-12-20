@@ -612,6 +612,287 @@ sys.stdout.buffer.write(b'isolated snapshot\\n')
                 self.assertNotIn(path.stem.encode(), live)
             self.assertIn(b"exit=unknown", self.expect(self.call("stats", "--brief", rid)))
 
+    def test_watch_follows_exact_id_after_nonretained_replay(self):
+        self.event("Short exact fixture does not publish a watch receipt")
+        self.assertFalse(list((self.store / "live/owners").glob("*.watches")))
+        code = r"""
+import pathlib, sys, time
+release = pathlib.Path(sys.argv[1])
+sys.stdout.buffer.write(b'exact-progress\x00\n')
+sys.stdout.buffer.flush()
+deadline = time.monotonic() + 15
+while not release.exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(99)
+    time.sleep(.01)
+sys.stdout.buffer.write(b'exact-final-stdout\x00\n')
+sys.stderr.buffer.write(b'exact-final-stderr\n')
+raise SystemExit(int(sys.argv[2]))
+"""
+        for exit_code in (0, 7):
+            with self.subTest(exit_code=exit_code):
+                store = self.root / f"exact-store-{exit_code}"
+                release = self.root / f"exact-release-{exit_code}"
+                env = {"PIRA_CTX_STORE_DIR": str(store), "PIRA_CTX_LIVE_CHECKPOINT_MS": "100"}
+                with subprocess.Popen(
+                    [BINARY, "exact", "--intent", "Hold exact fixture", "--",
+                     sys.executable, "-c", code, str(release), str(exit_code)],
+                    cwd=self.root, env=self.env | env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as exact:
+                    try:
+                        live, = self.wait_for(lambda: list((store / "live").glob("*.live.json")))
+                        rid = live.name.removesuffix(".live.json")
+                        pause = exit_code != 0
+                        source = ["--capture", rid] if pause else ["--current"]
+                        # A pending NUL deliberately makes rendering unreliable.
+                        # Keep one owner active; exercise default attention on the other.
+                        attention = [] if pause else ["--attention", "cache"]
+                        stale = read_shared_snapshot(live) if pause else None
+                        with subprocess.Popen(
+                            [BINARY, "watch", *source, "--deadline", "8s", "--sample-every", "100ms", *attention],
+                            cwd=self.root, env=self.env | env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        ) as watch:
+                            state, = self.wait_for(lambda: list((store / "watch/state").glob("*.json")))
+                            def pending_attention():
+                                cached = json.loads(read_shared_snapshot(state))
+                                if cached["job"] == "pending" and cached["attention_reason"]:
+                                    return cached
+                            cached = self.wait_for(pending_attention)
+                            self.assertEqual(cached["source"], [rid])
+                            self.assertFalse(cached["rendered_reliable"])
+                            self.assertIn("rendered state is unreliable", cached["attention_reason"])
+                            if pause:
+                                report, err = watch.communicate(timeout=5)
+                                self.assertEqual(watch.returncode, 10, (report, err))
+                                self.assertIn(b"Monitor: Paused | Job: Pending", report)
+                                self.assertIn(b"unsupported terminal input", report)
+                            self.assertIsNone(exact.poll())
+                            release.touch()
+                            out, err = exact.communicate(timeout=5)
+                            self.assertEqual((exact.returncode, out, err),
+                                             (exit_code, b"exact-progress\x00\nexact-final-stdout\x00\n",
+                                              b"exact-final-stderr\n"))
+                            self.assertFalse(live.exists())
+                            self.assertFalse((store / f"{rid}.piractx").exists())
+                            self.expect(self.call("raw", rid, env=env), 125)
+                            receipt = store / "live/owners" / f"{rid}.watches" / f"exit-{exit_code}" / state.stem
+                            self.assertEqual(receipt.read_bytes(), b"")
+                            if os.name == "posix":
+                                self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+                            if pause:
+                                self.capture(b"unrelated successful capture\n", env=env)
+                                # Model a reader holding an old manifest after retirement.
+                                live.write_text(stale, encoding="utf-8")
+                                try:
+                                    report = self.expect(self.call("watch", state.stem, env=env), 20)
+                                    self.assertNotIn(b"exact-final-", report)
+                                finally:
+                                    live.unlink()
+                            else:
+                                report, err = watch.communicate(timeout=5)
+                                self.assertEqual(watch.returncode, 0, (report, err))
+                            self.assertIn(b"Monitor: Complete | Job: " +
+                                          (b"Failed" if exit_code else b"Succeeded"), report)
+                            self.assertIn(f"exit {exit_code}".encode(), report)
+                            latest = self.expect(self.call("watch", state.stem, "--latest", env=env))
+                            self.assertIn(b"Monitor: Complete", latest)
+                            self.expect(self.call("watch", "--capture", rid, "--deadline", "1s", env=env), 125)
+                            self.assertEqual(list((store / "watch/state").glob("*.json")), [state])
+                    finally:
+                        release.touch()
+
+    def test_unwatched_periodic_exact_leaves_no_watch_state_or_capture(self):
+        code = """
+import pathlib, sys, time
+release = pathlib.Path(sys.argv[1])
+deadline = time.monotonic() + 10
+while not release.exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(99)
+    time.sleep(.01)
+print('unwatched')
+"""
+        for forget in (False, True):
+            with self.subTest(forget=forget):
+                store = self.root / f"unwatched-{forget}"
+                release = self.root / f"release-{forget}"
+                env = {"PIRA_CTX_STORE_DIR": str(store), "PIRA_CTX_LIVE_CHECKPOINT_MS": "100"}
+                with subprocess.Popen(
+                    [BINARY, "exact", "--intent", "Unwatched periodic fixture", "--",
+                     sys.executable, "-c", code, str(release)], cwd=self.root,
+                    env=self.env | env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as exact:
+                    try:
+                        self.wait_for(lambda: list((store / "live").glob("*.live.json")))
+                        if forget:
+                            self.expect(self.call("watch", "--current", "--deadline", "5s",
+                                                  "--review-after", "1s", env=env), 10)
+                            state, = (store / "watch/state").glob("*.json")
+                            self.expect(self.call("forget", state.stem, env=env))
+                        else:
+                            self.assertFalse((store / "watch").exists())
+                    finally:
+                        release.touch()
+                    out, err = exact.communicate(timeout=5)
+                    self.assertEqual((exact.returncode, out, err), (0, b"unwatched\n", b""))
+                self.assertFalse(list((store / "watch/state").glob("*.json")))
+                self.assertFalse(list(store.glob("*.piractx")))
+                self.assertFalse(list((store / "live/owners").iterdir()))
+
+    def test_recovery_only_exact_preserves_outcome_for_remaining_watches(self):
+        code = "import sys; sys.stdout.buffer.write(b'x' * (1024 * 1024)); raise SystemExit(7)"
+        with subprocess.Popen(
+            [BINARY, "exact", "--intent", "Exact replay backpressure fixture", "--", sys.executable, "-c", code],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as exact:
+            try:
+                live, = self.wait_for(lambda: list((self.store / "live").glob("*.live.json")))
+                rid = live.name.removesuffix(".live.json")
+                watches = []
+                for source in (["--current"], ["--capture", rid], ["--capture", rid]):
+                    result = self.call("watch", *source, "--deadline", "10s", "--review-after", "1s",
+                                       "--sample-every", "100ms", "--attention", "cache")
+                    self.assertIn(b"Job: Pending", self.expect(result, 10))
+                    path, = set((self.store / "watch/state").glob("*.json")) - set(watches)
+                    self.assertEqual(json.loads(path.read_bytes())["source"], [rid])
+                    watches.append(path)
+                before, after, survivor = watches
+                self.expect(self.call("forget", before.stem))
+                bindings = self.store / "live/owners" / f"{rid}.watches"
+                self.assertEqual({path.name for path in (bindings / "open").iterdir()},
+                                 {after.stem, survivor.stem})
+                # Neither an old receipt directory obstruction nor a broken old
+                # lock may affect publication. Also obstruct the primary rename.
+                (self.store / "watch/capture-exits").write_text("unrelated file")
+                (self.store / "live/owners" / f"{rid}.binding").mkdir()
+                (bindings / "exit-7").write_text("primary destination conflict")
+                self.assertIsNone(exact.poll())
+                self.assertFalse((bindings / "replayed-7").exists())
+            finally:
+                out, err = exact.communicate(timeout=5)
+            self.assertEqual((exact.returncode, out, err), (7, b"x" * (1024 * 1024), b""))
+        receipt = bindings / "replayed-7"
+        self.assertEqual({path.name for path in receipt.iterdir()}, {after.stem, survivor.stem})
+        if os.name == "posix" and os.geteuid() != 0:
+            receipt.chmod(0o500)
+            try:
+                self.expect(self.call("forget", after.stem), 125)
+                self.assertIn(b"Monitor: Paused", self.expect(self.call("watch", after.stem, "--latest")))
+                self.assertTrue((receipt / after.stem).is_file())
+            finally:
+                receipt.chmod(0o700)
+            after.parent.chmod(0o500)
+            try:
+                self.expect(self.call("forget", after.stem), 125)
+                self.assertIn(b"Monitor: Paused", self.expect(self.call("watch", after.stem, "--latest")))
+                self.assertTrue((receipt / after.stem).is_file())
+            finally:
+                after.parent.chmod(0o700)
+        self.assertIn(b"capture exit 7", self.expect(self.call("watch", after.stem), 20))
+        self.expect(self.call("forget", after.stem))
+        self.assertEqual(list(receipt.iterdir()), [receipt / survivor.stem])
+        if os.name == "posix" and os.geteuid() != 0:
+            bindings.chmod(0o500)
+            try:
+                failed = self.call("forget", survivor.stem)
+                self.expect(failed, 125)
+                self.assertIn(f"retry `forget {survivor.stem}`".encode(), failed.stderr)
+                self.expect(self.call("watch", survivor.stem, "--latest"), 125)
+                self.assertNotIn(survivor.stem.encode(), self.expect(self.call("list")))
+                self.assertEqual(list(receipt.iterdir()), [])
+            finally:
+                bindings.chmod(0o700)
+        self.expect(self.call("forget", survivor.stem))
+        self.assertFalse(receipt.exists())
+        self.assertFalse(live.with_suffix(".watch-exit").exists())
+        self.assertEqual((bindings / "exit-7").read_text(), "primary destination conflict")
+        self.expect(self.call("raw", rid), 125)
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "requires unprivileged POSIX permissions")
+    def test_readonly_exact_registry_preserves_status_without_retaining_output(self):
+        for readonly_owners in (False, True):
+            with self.subTest(readonly_owners=readonly_owners):
+                self.check_readonly_exact_registry(readonly_owners)
+
+    def check_readonly_exact_registry(self, readonly_owners):
+        store = self.root / f"readonly-{readonly_owners}"
+        env = {"PIRA_CTX_STORE_DIR": str(store)}
+        payload = b"x" * (1024 * 1024)
+        code = "import sys; sys.stdout.buffer.write(b'x' * (1024 * 1024)); raise SystemExit(7)"
+        with subprocess.Popen(
+            [BINARY, "exact", "--intent", "Read-only registry fixture", "--", sys.executable, "-c", code],
+            cwd=self.root, env=self.env | env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as exact:
+            try:
+                live, = self.wait_for(lambda: list((store / "live").glob("*.live.json")))
+                rid = live.name.removesuffix(".live.json")
+                result = self.call("watch", "--current", "--deadline", "10s", "--review-after", "1s",
+                                   "--attention", "cache", "--sample-every", "100ms", env=env)
+                self.assertIn(b"Job: Pending", self.expect(result, 10))
+                state, = (store / "watch/state").glob("*.json")
+                self.assertIsNone(exact.poll())
+                owners = store / "live/owners"
+                bindings = owners / f"{rid}.watches"
+                fallback = live.with_suffix(".watch-exit")
+                bindings.chmod(0o500)
+                try:
+                    if readonly_owners:
+                        owners.chmod(0o500)
+                        with self.assertRaises(PermissionError):
+                            (owners / "permission-probe").touch()
+                    with self.assertRaises(PermissionError):
+                        (bindings / "permission-probe").touch()
+                    out, err = exact.communicate(timeout=5)
+                    self.assertEqual((exact.returncode, out, err), (7, payload, b""))
+                    self.assertEqual(fallback.read_bytes(), struct.pack("<i", 7))
+                    self.assertTrue((bindings / "open" / state.stem).is_file())
+                finally:
+                    if readonly_owners:
+                        owners.chmod(0o700)
+                    bindings.chmod(0o700)
+            finally:
+                if exact.poll() is None:
+                    exact.kill()
+                    exact.communicate(timeout=5)
+        self.assertFalse(live.exists())
+        self.assertFalse(list((store / "live/spools").iterdir()))
+        self.expect(self.call("raw", rid, env=env), 125)
+        self.expect(self.call("watch", "--capture", rid, "--deadline", "1s", env=env), 125)
+        self.assertIn(b"capture exit 7", self.expect(self.call("watch", state.stem, env=env), 20))
+        self.expect(self.call("forget", state.stem, env=env))
+        self.assertFalse(fallback.exists())
+        self.assertFalse(bindings.exists())
+        self.assertFalse((owners / f"{rid}.lock").exists())
+
+    def test_failed_control_creation_publishes_no_watch(self):
+        with self.live_capture() as (_, rid, _):
+            (self.store / "watch").mkdir()
+            (self.store / "watch/control").write_text("control obstruction")
+            self.expect(self.call("watch", "--capture", rid, "--deadline", "2s"), 125)
+            self.assertFalse(list((self.store / "watch/state").glob("*.json")))
+            bindings = self.store / "live/owners" / f"{rid}.watches" / "open"
+            self.assertEqual(list(bindings.iterdir()), [])
+
+    def test_replay_pipe_failure_keeps_known_child_outcome(self):
+        code = "import sys; sys.stdout.buffer.write(b'x' * (1024 * 1024)); raise SystemExit(7)"
+        with subprocess.Popen(
+            [BINARY, "exact", "--intent", "Replay delivery failure fixture", "--", sys.executable, "-c", code],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as exact:
+            try:
+                live, = self.wait_for(lambda: list((self.store / "live").glob("*.live.json")))
+                result = self.call("watch", "--current", "--deadline", "10s", "--review-after", "1s",
+                                   "--attention", "cache", "--sample-every", "100ms")
+                self.assertIn(b"Job: Pending", self.expect(result, 10))
+                watch, = (self.store / "watch/state").glob("*.json")
+                self.assertIsNone(exact.poll())
+            finally:
+                exact.stdout.close()
+                exact.wait(timeout=5)
+            self.assertTrue(live.is_file(), "failed delivery still preserves the private recovery checkpoint")
+        report = self.expect(self.call("watch", watch.stem), 20)
+        self.assertIn(b"capture exit 7", report)
+
     def test_watch_stop_leaves_the_monitored_capture_running(self):
         with self.live_capture() as (owner, rid, _):
             watcher = subprocess.Popen([BINARY, "watch", "--capture", rid, "--deadline", "8s", "--sample-every", "100ms"],

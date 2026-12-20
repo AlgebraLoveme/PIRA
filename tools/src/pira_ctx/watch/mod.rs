@@ -60,11 +60,12 @@ fn create(config: &Config, store: &Path) -> Result<String, String> {
         .map_err(|error| error.to_string())?
         .canonicalize()
         .map_err(|error| format!("resolve watch working directory: {error}"))?;
-    let (source_kind, source, capture_path) = if config.watch_current {
+    let (source_kind, source, capture_path, bind_live) = if config.watch_current {
         (
             SourceKind::Capture,
             vec![storage::resolve_current_live_capture(store)?],
             None,
+            true,
         )
     } else if let Some(capture) = config.watch_capture.as_ref() {
         let path = storage::resolve_result(store, capture)?;
@@ -77,13 +78,15 @@ fn create(config: &Config, store: &Path) -> Result<String, String> {
             return Err("watch cannot persist a live capture outside its store; use that store with --store-dir".into());
         }
         let persisted_path = (!canonical.starts_with(&canonical_store)).then_some(canonical);
+        let bind_live = stored.has_snapshot();
         (
             SourceKind::Capture,
             vec![stored.metadata.result_id],
             persisted_path,
+            bind_live,
         )
     } else {
-        (SourceKind::Probe, config.cmd.clone(), None)
+        (SourceKind::Probe, config.cmd.clone(), None, false)
     };
     let analyzer = configured_analyzer(config, store, 1)?;
     validate_sampling_cost(
@@ -162,8 +165,24 @@ fn create(config: &Config, store: &Path) -> Result<String, String> {
         detail: "watch created".into(),
         rendered_reliable: true,
     };
-    state::write(&state::state_path(store, &id), &watch)?;
-    state::write(&state::control_path(store, &id), &ControlState::default())?;
+    let control = state::control_path(store, &id);
+    state::write(&control, &ControlState::default())?;
+    let admitted = if bind_live {
+        storage::bind_live_watch(store, &watch.source[0], &id)
+    } else {
+        Ok(())
+    };
+    let result = admitted.and_then(|()| {
+        let result = state::write(&state::state_path(store, &id), &watch);
+        if result.is_err() && bind_live {
+            let _ = storage::forget_live_watch(store, &watch.source[0], &id);
+        }
+        result
+    });
+    if let Err(error) = result {
+        let _ = fs::remove_file(control);
+        return Err(error);
+    }
     Ok(id)
 }
 
@@ -952,6 +971,12 @@ pub fn list_entries(store: &Path, workspace: Option<&str>) -> Result<Vec<ListedE
             continue;
         }
         let path = item.path();
+        if path
+            .extension()
+            .is_some_and(|suffix| suffix == "forgetting")
+        {
+            continue;
+        }
         let Ok(w) = state::read::<WatchState>(&path, "watch state") else {
             continue;
         };
@@ -996,23 +1021,57 @@ fn list_state<'a>(store: &Path, watch: &'a WatchState) -> &'a str {
     }
 }
 pub fn forget(store: &Path, target: &str) -> Result<Option<std::path::PathBuf>, String> {
-    let id = match state::resolve(store, target) {
-        Ok(id) => id,
-        Err(_)
-            if !target.starts_with("watch-")
-                && !target.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            return Ok(None);
+    let pending_path = |id: &str| state::state_path(store, id).with_extension("forgetting");
+    let id = if state::validate_id(target).is_ok() && pending_path(target).is_file() {
+        target.to_string()
+    } else {
+        match state::resolve(store, target) {
+            Ok(id) => id,
+            Err(_)
+                if !target.starts_with("watch-")
+                    && !target.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     };
     if state::owner_is_alive(store, &id) {
         return Err("stop active watch before forgetting it".into());
     }
     let _owner = state::acquire_owner(store, &id)?;
     let path = state::state_path(store, &id);
-    let _: WatchState = state::read(&path, "watch state")?;
-    fs::remove_file(&path).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(state::control_path(store, &id));
+    let pending = pending_path(&id);
+    let retry = pending.try_exists().map_err(|error| error.to_string())?;
+    let watch: WatchState = state::read(if retry { &pending } else { &path }, "watch state")?;
+    if !retry {
+        // Commit visible removal before touching the binding, but keep enough
+        // state to retry cleanup by full watch ID if it cannot finish.
+        storage::atomic_replace(&path, &pending)
+            .map_err(|error| format!("remove watch {id}: {error}"))?;
+    }
+    let cleanup_error =
+        |error| format!("watch {id} removed; retry `forget {id}` for cleanup: {error}");
+    if watch.source_kind == SourceKind::Capture
+        && watch.capture_path.is_none()
+        && watch.capture_path_native.is_none()
+        && let Some(source) = watch.source.first()
+    {
+        if let Err(error) = storage::unregister_live_watch(store, source, &id) {
+            // No member was removed, so a newly staged watch can be made
+            // visible again without losing its authority to read the outcome.
+            if !retry && storage::atomic_replace(&pending, &path).is_ok() {
+                return Err(error);
+            }
+            return Err(cleanup_error(error));
+        }
+        storage::clean_replayed_exit(store, source).map_err(cleanup_error)?;
+    }
+    match fs::remove_file(state::control_path(store, &id)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(cleanup_error(error.to_string())),
+    }
+    fs::remove_file(pending).map_err(|error| cleanup_error(error.to_string()))?;
     Ok(Some(path))
 }
