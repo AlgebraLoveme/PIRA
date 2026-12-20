@@ -54,6 +54,7 @@ impl Write for DeferredDiagnostics {
 
 pub(super) enum ExchangeMode<'a> {
     Streaming(&'a mut dyn Write),
+    CheckedStreaming(&'a mut dyn Write, &'a mut dyn FnMut(&[u8]) -> bool),
     BufferedWait(&'a mut DeferredDiagnostics),
     ReconnectEligible(&'a mut DeferredDiagnostics),
 }
@@ -417,9 +418,12 @@ pub(super) fn exchange_until(
     mode: ExchangeMode<'_>,
 ) -> Result<Vec<u8>, ExchangeError> {
     let corroborate_broken_pipe = matches!(&mode, ExchangeMode::ReconnectEligible(_));
-    let output: &mut dyn Write = match mode {
-        ExchangeMode::Streaming(output) => output,
-        ExchangeMode::BufferedWait(output) | ExchangeMode::ReconnectEligible(output) => output,
+    let (output, check_reply) = match mode {
+        ExchangeMode::Streaming(output) => (output, None),
+        ExchangeMode::CheckedStreaming(output, check) => (output, Some(check)),
+        ExchangeMode::BufferedWait(output) | ExchangeMode::ReconnectEligible(output) => {
+            (output as &mut dyn Write, None)
+        }
     };
     let mut stderr = child.stderr.take();
     let mut diagnostic_output = DiagnosticOutput::new(&diagnostics.previous, output);
@@ -527,7 +531,10 @@ pub(super) fn exchange_until(
             Err(_) => {}
         }
     }
-    diagnostics.previous = diagnostic_output.finish(result.is_ok());
+    let success = result
+        .as_ref()
+        .is_ok_and(|bytes| check_reply.is_none_or(|check| check(bytes)));
+    diagnostics.previous = diagnostic_output.finish(success);
     result
 }
 

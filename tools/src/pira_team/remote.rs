@@ -1146,6 +1146,15 @@ impl Client {
         timeout: Option<Duration>,
         mode: transport::ExchangeMode<'_>,
     ) -> Result<Value, ExchangeError> {
+        let bytes = self.exchange_raw(envelope, timeout, mode)?;
+        self.decode_reply(envelope, &bytes)
+    }
+    fn exchange_raw(
+        &self,
+        envelope: &Value,
+        timeout: Option<Duration>,
+        mode: transport::ExchangeMode<'_>,
+    ) -> Result<Vec<u8>, ExchangeError> {
         let mut ssh = ssh_command(
             text(&self.endpoint, "host")?,
             Some(text(&self.endpoint, "user")?),
@@ -1161,7 +1170,7 @@ impl Client {
             transport::check(&cancelled, None, "start").map_err(|e| e.to_string())?;
         }
         let mut child = ssh.spawn().map_err(|e| format!("start SSH: {e}"))?;
-        let bytes = transport::exchange_until(
+        transport::exchange_until(
             &mut child,
             &request,
             cancelled,
@@ -1175,8 +1184,10 @@ impl Client {
                 envelope["grant"]["op"].as_str().unwrap_or("unknown"),
             );
             error
-        })?;
-        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        })
+    }
+    fn decode_reply(&self, envelope: &Value, bytes: &[u8]) -> Result<Value, ExchangeError> {
+        let reply: Value = serde_json::from_slice(bytes).map_err(|_| {
             self.delivery_error(
                 "invalid remote response/protocol mismatch",
                 envelope["grant"]["op"].as_str().unwrap_or("unknown"),
@@ -4187,15 +4198,52 @@ mod tests {
         let mut manifest = lifecycle::read_json(&runs[11].join("manifest.json")).unwrap();
         manifest["parent_run_id"] = json!("coordinator");
         lifecycle::save_json(&runs[11].join("manifest.json"), &manifest).unwrap();
-        let hidden = search_retained(&grant, &f.anchor).unwrap();
-        assert_eq!(hidden["errors"].as_array().unwrap().len(), 1);
-        assert!(
-            !hidden["matches"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|hit| hit["run_id"] == runs[11].file_name().unwrap().to_str().unwrap())
+        let ledger_file = |n| {
+            let mut selection = grant.clone();
+            selection["request_id"] = json!(format!("search-{n:02}"));
+            request_dir(&selection).unwrap().join("request.json")
+        };
+        fs::write(ledger_file(7), "{").unwrap();
+        let mut foreign = read(&ledger_file(8)).unwrap();
+        let mut foreign_grant = foreign["envelope"]["grant"].clone();
+        foreign_grant["issuer"] = json!("another-main");
+        foreign_grant["context"]["caller_thread_id"] = json!("another-main");
+        foreign["envelope"] = sign_with(&foreign_grant, &f.authority).unwrap();
+        lifecycle::save_json(&ledger_file(8), &foreign).unwrap();
+        let mut tampered = read(&ledger_file(9)).unwrap();
+        let expires = tampered["envelope"]["grant"]["expires_at"]
+            .as_u64()
+            .unwrap();
+        tampered["envelope"]["grant"]["expires_at"] = json!(expires - 1);
+        lifecycle::save_json(&ledger_file(9), &tampered).unwrap();
+        let moved = runs[10].with_file_name("moved-run");
+        fs::rename(&runs[10], &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &runs[10]).unwrap();
+
+        let partial = search_retained(&grant, &f.anchor).unwrap();
+        assert_eq!(
+            partial["errors"],
+            json!((7..12).map(|n| json!({
+                "request_id":format!("search-{n:02}"), "error":"retained remote content unavailable"
+            })).collect::<Vec<_>>())
         );
+        assert_eq!(partial["matches"].as_array().unwrap().len(), 7);
+        assert_eq!(partial["has_more"], false);
+        assert_eq!(
+            partial["matches"][0]["run_id"],
+            runs[6].file_name().unwrap().to_str().unwrap()
+        );
+        assert!(
+            partial["matches"][0]["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("final phrase")
+        );
+
+        fs::write(&f.anchor, "# enrollment withdrawn\n").unwrap();
+        let revoked = search_retained(&grant, &f.anchor).unwrap();
+        assert_eq!(revoked["matches"], json!([]));
+        assert_eq!(revoked["errors"].as_array().unwrap().len(), 12);
         let mut invalid = grant.clone();
         invalid["artifact"] = json!(true);
         assert!(validate_grant(&invalid).is_err());

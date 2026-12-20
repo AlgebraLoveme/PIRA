@@ -411,6 +411,83 @@ class RemoteRoutingTests(unittest.TestCase):
         self.assertEqual(self.success(self.f.invoke("search", "input", "retained phrase", "--store", self.f.root / "empty")),
                          {"matches":[],"has_more":False})
 
+    def test_search_diagnostics_are_scoped_to_successful_batches_of_one_signed_group(self):
+        self.f.env["TEAM_ROUTING_MODE"] = "fake"
+        first_run = self.receipt(self.launch("retained phrase"))["run_id"]
+        original = self.submissions()[0]
+        authority = self.f.root / "batch-authority"
+        self.success(self.f.invoke("remote-keygen", "--authority-key", authority))
+        for n in range(129):
+            nonce = f"{n:064x}"
+            grant = dict(original, request_id=f"batch-{n}", nonce=nonce)
+            route = self.route_path("remote-" + nonce)
+            route.parent.mkdir(mode=0o700)
+            signature = self.f.sign(grant, authority, SignedEndpointFixture.namespace)
+            route.write_text(json.dumps({"version":1, "run_id":route.parent.name,
+                "authority":str(authority), "envelope":{"version":2, "grant":grant,
+                "signature":signature}}), encoding="utf-8")
+            route.chmod(0o600)
+        self.f.env.update(TEAM_SEARCH_FIRST_REQUEST=original["request_id"],
+                          TEAM_SEARCH_FIRST_RUN=first_run)
+        transport = self.f.root / "ssh"
+        source = transport.read_text(encoding="utf-8")
+        peer = r'''
+if op == "read" and grant["args"][0] == "search":
+    request, _ = json.loads(grant["args"][4])[0]
+    original = request == os.environ["TEAM_SEARCH_FIRST_REQUEST"]
+    mode = os.environ["TEAM_SEARCH_DIAGNOSTICS"]
+    sys.stderr.write("fixture search banner\n")
+    if not original and mode == "oversized":
+        sys.stderr.write("x" * 65536 + " end of oversized fixture warning\n")
+    if request == "batch-128":
+        if mode == "changed":
+            sys.stderr.write("changed fixture warning\n")
+        if mode == "exit":
+            sys.exit(255)
+        if mode == "protocol":
+            print(json.dumps({"version":2,"ok":False,"error":"fixture failure"}))
+            sys.exit(0)
+    run_id = os.environ["TEAM_SEARCH_FIRST_RUN"] if original else f"remote-{int(request[6:]):064x}"
+    if request == "batch-128" and mode == "provenance":
+        run_id = os.environ["TEAM_SEARCH_FIRST_RUN"]
+    errors = [{"request_id":request}] if request == "batch-128" and mode == "partial" else []
+    hit = {"run_id":run_id, "excerpt":"retained phrase"}
+    print(json.dumps({"version":2,"ok":True,"result":{"matches":[hit],
+          "has_more":False,"errors":errors}}))
+    sys.exit(0)
+'''
+        transport.write_text(source.replace('op = grant["op"]', 'op = grant["op"]\n' + peer, 1),
+                             encoding="utf-8")
+
+        for mode in ("success", "changed", "oversized", "exit", "protocol", "provenance", "partial"):
+            with self.subTest(mode=mode):
+                self.f.env["TEAM_SEARCH_DIAGNOSTICS"] = mode
+                before = len(self.f.grants())
+                process = self.f.invoke("search", "input", "retained phrase")
+                result = self.success(process)
+                grants = self.f.grants()[before:]
+                batches = [[request for request, _ in json.loads(g["args"][4])] for g in grants]
+                self.assertEqual(batches, [[original["request_id"]],
+                    [f"batch-{n}" for n in range(128)], ["batch-128"]])
+                self.assertEqual({json.dumps(g["endpoint"], sort_keys=True) for g in grants},
+                                 {json.dumps(original["endpoint"], sort_keys=True)})
+                failed = mode in ("exit", "protocol", "provenance", "partial")
+                expected = {first_run, f"remote-{0:064x}"}
+                if not failed or mode == "partial":
+                    expected.add(f"remote-{128:064x}")
+                self.assertEqual({hit["run_id"] for hit in result["matches"]}, expected)
+                self.assertTrue(all(hit["excerpt"] == "retained phrase" for hit in result["matches"]))
+                if failed:
+                    self.assertTrue(result["incomplete"])
+                    self.assertEqual([error["run_ids"] for error in result["errors"]],
+                                     [[f"remote-{128:064x}"]])
+                else:
+                    self.assertNotIn("incomplete", result)
+                self.assertEqual(process.stderr.count("fixture search banner\n"), 2 if mode == "success" else 3)
+                self.assertEqual(process.stderr.count("changed fixture warning\n"), int(mode == "changed"))
+                self.assertEqual(process.stderr.count("x" * 65536 + " end of oversized fixture warning\n"),
+                                 2 if mode == "oversized" else 0)
+
     def test_explicit_request_id_retains_lower_level_structured_transport(self):
         result = self.legacy_launch("legacy-request")
         value = self.success(result)

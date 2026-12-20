@@ -214,8 +214,9 @@ pub(crate) fn search(
         pattern,
         limit,
         labels,
-        |route, requests| {
-            let cli = route.cli(&route.envelope["grant"], &SharedDiagnostics::default())?;
+        |batch, requests, diagnostics| {
+            let route = &batch[0];
+            let cli = route.cli(&route.envelope["grant"], diagnostics)?;
             let mut grant = cli.capability_request(issuer)?;
             grant["args"] = json!([
                 "search",
@@ -225,9 +226,48 @@ pub(crate) fn search(
                 requests.to_string()
             ]);
             validate_grant(&grant)?;
-            cli.exchange(&sign(&grant, &route.authority)?)
+            let envelope = sign(&grant, &route.authority)?;
+            let mut page = None;
+            // Exit 0 alone does not justify suppressing a failed or partial reply.
+            let mut check_reply = |bytes: &[u8]| {
+                let reply = cli
+                    .decode_reply(&envelope, bytes)
+                    .map_err(|error| error.message)
+                    .and_then(|result| validate_search_page(result, batch, limit));
+                let complete = reply
+                    .as_ref()
+                    .is_ok_and(|result| result["errors"].as_array().unwrap().is_empty());
+                page = Some(reply);
+                complete
+            };
+            cli.exchange_raw(
+                &envelope,
+                None,
+                transport::ExchangeMode::CheckedStreaming(&mut std::io::stderr(), &mut check_reply),
+            )
+            .map_err(|error| error.message)?;
+            page.expect("successful transport checked the search reply")
         },
     )
+}
+
+fn validate_search_page(result: Value, batch: &[Route], limit: usize) -> Result<Value, String> {
+    let matches = result["matches"]
+        .as_array()
+        .ok_or("invalid remote search hits")?;
+    if matches.len() > limit || !result["has_more"].is_boolean() || !result["errors"].is_array() {
+        return Err("invalid remote search page".into());
+    }
+    for hit in matches {
+        if !batch.iter().any(|route| hit["run_id"] == route.id)
+            || hit["excerpt"]
+                .as_str()
+                .is_none_or(|s| s.chars().count() > 240)
+        {
+            return Err("invalid remote search provenance/excerpt".into());
+        }
+    }
+    Ok(result)
 }
 
 fn search_using(
@@ -237,7 +277,7 @@ fn search_using(
     pattern: &str,
     limit: usize,
     labels: &std::collections::BTreeMap<String, Vec<String>>,
-    mut exchange: impl FnMut(&Route, &Value) -> Result<Value, String>,
+    mut exchange: impl FnMut(&[Route], &Value, &SharedDiagnostics) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let mut hits = Vec::new();
     let mut errors = Vec::new();
@@ -285,6 +325,7 @@ fn search_using(
     }
     for group in groups.values_mut() {
         group.sort_by(|a, b| a.id.cmp(&b.id));
+        let diagnostics = SharedDiagnostics::default();
         for batch in group.chunks(crate::search::BATCH_SIZE) {
             let requests = json!(
                 batch
@@ -299,28 +340,7 @@ fn search_using(
                     })
                     .collect::<Vec<_>>()
             );
-            let result = exchange(&batch[0], &requests).and_then(|result| {
-                let matches = result["matches"]
-                    .as_array()
-                    .ok_or("invalid remote search hits")?;
-                if matches.len() > limit
-                    || !result["has_more"].is_boolean()
-                    || !result["errors"].is_array()
-                {
-                    return Err("invalid remote search page".into());
-                }
-                for hit in matches {
-                    if !batch.iter().any(|route| hit["run_id"] == route.id)
-                        || hit["excerpt"]
-                            .as_str()
-                            .is_none_or(|s| s.chars().count() > 240)
-                    {
-                        return Err("invalid remote search provenance/excerpt".into());
-                    }
-                }
-                Ok(result)
-            });
-            match result {
+            match exchange(batch, &requests, &diagnostics) {
                 Ok(result) => {
                     hits.extend(result["matches"].as_array().unwrap().iter().cloned());
                     has_more |= result["has_more"] == true;
@@ -2438,7 +2458,7 @@ mod tests {
         }
         let labels = Default::default();
         let mut calls = 0;
-        let remote = search_using(&f.root, "root", "input", "phrase", 10, &labels, |_, requests| {
+        let remote = search_using(&f.root, "root", "input", "phrase", 10, &labels, |_, requests, _| {
             calls += 1;
             assert_eq!(requests.as_array().unwrap().len(), 12); // One server-side batch, not 12 fetches.
             let hits = ids.iter().enumerate().map(|(n,id)| json!({"run_id":id,"label":null,"revision":1,
@@ -2458,14 +2478,26 @@ mod tests {
         assert_eq!(merged["matches"][1]["run_id"], "local-tie");
         assert_eq!(merged["matches"][2]["run_id"], ids[11]);
         assert_eq!(merged["has_more"], true);
-        let empty = search_using(&f.root, "root", "input", "phrase", 10, &labels, |_, _| {
-            Ok(json!({"matches":[],"has_more":false,"errors":[]}))
-        })
+        let empty = search_using(
+            &f.root,
+            "root",
+            "input",
+            "phrase",
+            10,
+            &labels,
+            |_, _, _| Ok(json!({"matches":[],"has_more":false,"errors":[]})),
+        )
         .unwrap();
         assert_eq!(empty["errors"], json!([]));
-        let failed = search_using(&f.root, "root", "input", "phrase", 10, &labels, |_, _| {
-            Err("private diagnostic must not escape".into())
-        })
+        let failed = search_using(
+            &f.root,
+            "root",
+            "input",
+            "phrase",
+            10,
+            &labels,
+            |_, _, _| Err("private diagnostic must not escape".into()),
+        )
         .unwrap();
         assert_eq!(failed["matches"], json!([]));
         assert_eq!(failed["errors"].as_array().unwrap().len(), 1);
@@ -2477,7 +2509,7 @@ mod tests {
             "phrase",
             10,
             &labels,
-            |_, _| panic!("unauthorized route must not contact an endpoint"),
+            |_, _, _| panic!("unauthorized route must not contact an endpoint"),
         )
         .unwrap();
         assert_eq!(hidden["matches"], json!([]));
@@ -2492,7 +2524,7 @@ mod tests {
             "MATCH",
             10,
             &labels,
-            |_, requests| {
+            |_, requests, _| {
                 assert_eq!(requests, &json!([["request-0", "match"]]));
                 Ok(json!({"matches":[],"has_more":false,"errors":[]}))
             },
