@@ -394,23 +394,40 @@ class MixedReleaseTests(unittest.TestCase):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build-pira-tool-bundles.yml"
         section = workflow.read_text().split("  test-windows:\n", 1)[1].split("\n  publish:\n", 1)[0]
         block = textwrap.dedent(section[section.index("          if ($env:RETAINED_TOOLS"):])
-        prefix = "$ErrorActionPreference = 'Stop'\nfunction cargo { $script:called = @($args); $global:LASTEXITCODE = 0 }\n"
-        suffix = "\nConvertTo-Json -InputObject @($script:called) -Compress\n"
-        common = ["test", "--manifest-path", "tools/Cargo.toml"]
+        prefix = """$ErrorActionPreference = 'Stop'
+function cargo {
+    ConvertTo-Json -InputObject (@('cargo') + $args) -Compress
+    $global:LASTEXITCODE = 0
+}
+function python {
+    ConvertTo-Json -InputObject (@('python') + $args) -Compress
+    $global:LASTEXITCODE = 0
+}
+"""
+        common = ["cargo", "test", "--manifest-path", "tools/Cargo.toml"]
         for retained, tools, expected in (
-            ({}, list(package.TOOLS), common + ["--workspace", "--locked", "--", "--test-threads=1"]),
-            ({"selected": True}, list(package.TOOLS[:2]), common + ["--locked", "--package", package.TOOLS[0], "--package", package.TOOLS[1], "--", "--test-threads=1"]),
+            ({}, list(package.TOOLS), [
+                common + ["--workspace", "--locked", "--test-threads=1"],
+                ["cargo", "build", "--manifest-path", "tools/Cargo.toml", "--locked",
+                 "--package", "pira_team", "--package", "pira_dec", "--package", "pira_ctx"],
+                ["python", "-B", "tools/crates/pira_team/tests/native_ci.py",
+                 "test_service_tier_inheritance", "test_policy_routes"],
+            ]),
+            ({"selected": True}, list(package.TOOLS[:2]), [
+                common + ["--locked", "--package", package.TOOLS[0], "--package", package.TOOLS[1],
+                          "--test-threads=1"],
+            ]),
         ):
             with self.subTest(retained=retained):
                 env = dict(os.environ, RETAINED_TOOLS=json.dumps(retained, separators=(",", ":")), BUILD_TOOLS=json.dumps(tools))
-                result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command", prefix + block + suffix],
+                result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command", prefix + block],
                                         env=env, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 # PowerShell functions consume the native end-of-options marker.
                 self.assertIn(" -- --test-threads=1", block)
-                self.assertEqual(json.loads(result.stdout), [arg for arg in expected if arg != "--"])
+                self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], expected)
         env = dict(os.environ, RETAINED_TOOLS='{"selected":true}', BUILD_TOOLS="[]")
-        result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command", prefix + block + suffix],
+        result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command", prefix + block],
                                 env=env, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No fresh tool packages selected", result.stderr)
