@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -152,11 +153,18 @@ class WorkflowGateTests(unittest.TestCase):
 
     def test_reusable_workflow_accepts_only_the_five_release_tools(self) -> None:
         selection = re.search(r'          case "\$\{TOOL\}" in\n.*?          esac', self.bundle, re.S).group()
+        bash = "bash"
+        if os.name == "nt":
+            # Windows' system bash can launch WSL instead of the runner's Git Bash.
+            git = Path(shutil.which("git.exe")).resolve()
+            bash = str(git.parent.parent / "bin" / "bash.exe")
         for tool in (*plan.TOOLS, "pira_svg_check", "unknown"):
             with self.subTest(tool=tool):
-                result = subprocess.run(["bash", "-c", selection], env=dict(os.environ, TOOL=tool),
-                                        capture_output=True, text=True, timeout=5)
-                self.assertEqual(result.returncode == 0, tool in plan.TOOLS)
+                result = subprocess.run([bash, "-s"], input=selection.encode(), env=dict(os.environ, TOOL=tool),
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0 if tool in plan.TOOLS else 1, result.stderr)
+                if tool not in plan.TOOLS:
+                    self.assertIn(b"Unknown release tool", result.stderr)
         for tool in plan.TOOLS:
             self.assertTrue((ROOT / f"tools/build/build_{tool}_platform_bins.py").is_file())
         self.assertNotIn("pira_svg_check", self.source)
