@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     name: Build ${{ inputs.tool }} bundle
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 120
     env:
       TOOL: ${{ inputs.tool }}
