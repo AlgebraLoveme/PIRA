@@ -14,7 +14,7 @@ jobs:
   build:
     name: Build ${{ inputs.tool }} bundle
     runs-on: macos-26-intel
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       TOOL: ${{ inputs.tool }}
       BUILD_SCRIPT: tools/build/build_${{ inputs.tool }}_platform_bins.py
