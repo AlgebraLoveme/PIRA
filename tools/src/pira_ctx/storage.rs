@@ -721,14 +721,33 @@ pub(crate) fn bind_live_watch(store: &Path, id: &str, watch: &str) -> Result<(),
     }
 }
 
+fn rename_watch_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, destination)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let (source, destination) = (win32_path(source)?, win32_path(destination)?);
+        // std::fs::rename may replace an obstructing file on Windows. Omit
+        // REPLACE_EXISTING atomically; an existence precheck would race.
+        // SAFETY: both NUL-terminated UTF-16 buffers remain alive for the call.
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn publish_replayed_exit(store: &Path, id: &str, exit: i32) -> Result<(), String> {
     let bindings = live_watch_bindings(store, id)?;
     let open = bindings.join("open");
     // A single rename carries all admitted watches into their immutable outcome.
     // It needs no new receipt directory, content write, or completion lock.
-    if fs::rename(&open, bindings.join(format!("exit-{exit}"))).is_ok()
+    if rename_watch_directory(&open, &bindings.join(format!("exit-{exit}"))).is_ok()
         // A conflicting destination need not cost admitted watches their outcome.
-        || fs::rename(&open, bindings.join(format!("replayed-{exit}"))).is_ok()
+        || rename_watch_directory(&open, &bindings.join(format!("replayed-{exit}"))).is_ok()
     {
         return Ok(());
     }
@@ -2698,6 +2717,52 @@ mod tests {
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replayed_exit_preserves_obstructions_and_watch_membership() {
+        // Exercise both directory destinations and the outside receipt without
+        // relying on POSIX permission denial (which does not work on Windows).
+        for conflicts in 0..=2 {
+            let store = std::env::temp_dir().join(format!(
+                "ctx-replayed-exit-{}-{}",
+                std::process::id(),
+                RESULT_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let id = "fixture";
+            let bindings = live_watch_bindings(&store, id).unwrap();
+            let open = bindings.join("open");
+            fs::create_dir_all(&open).unwrap();
+            for watch in ["first", "survivor"] {
+                fs::write(open.join(watch), b"").unwrap();
+            }
+            let destinations = [bindings.join("exit-7"), bindings.join("replayed-7")];
+            for path in &destinations[..conflicts] {
+                fs::write(path, b"unrelated obstruction").unwrap();
+            }
+            publish_replayed_exit(&store, id, 7).unwrap();
+            let receipt = if conflicts == 2 {
+                &open
+            } else {
+                &destinations[conflicts]
+            };
+            assert!(receipt.join("first").is_file());
+            assert!(receipt.join("survivor").is_file());
+            assert_eq!(read_replayed_exit(&store, id, "first").unwrap(), Some(7));
+            assert_eq!(read_replayed_exit(&store, id, "survivor").unwrap(), Some(7));
+            assert_eq!(read_replayed_exit(&store, id, "unbound").unwrap(), None);
+            forget_live_watch(&store, id, "first").unwrap();
+            assert!(!receipt.join("first").exists());
+            assert_eq!(read_replayed_exit(&store, id, "first").unwrap(), None);
+            assert_eq!(read_replayed_exit(&store, id, "survivor").unwrap(), Some(7));
+            forget_live_watch(&store, id, "survivor").unwrap();
+            assert!(!receipt.exists());
+            assert!(!fallback_watch_exit(&store, id).exists());
+            for path in &destinations[..conflicts] {
+                assert_eq!(fs::read(path).unwrap(), b"unrelated obstruction");
+            }
+            fs::remove_dir_all(store).unwrap();
+        }
     }
 
     #[test]

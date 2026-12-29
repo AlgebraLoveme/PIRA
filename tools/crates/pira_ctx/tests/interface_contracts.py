@@ -710,7 +710,7 @@ while not release.exists():
     if time.monotonic() >= deadline:
         raise SystemExit(99)
     time.sleep(.01)
-print('unwatched')
+sys.stdout.buffer.write(b'unwatched\\n')
 """
         for forget in (False, True):
             with self.subTest(forget=forget):
