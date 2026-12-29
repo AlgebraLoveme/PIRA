@@ -61,7 +61,9 @@ class SubteamTests(unittest.TestCase):
         process = subprocess.Popen([str(self.bin), *args, "--store", str(self.root / "logs")], env=self.env,
                                    pass_fds=pass_fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         try:
-            self.wait_stderr_notice(process, "pira_team active:")
+            # Initial readiness includes schema preflight and every startup RPC.
+            # Match launch()'s outer hang guard, not the live-notice deadline.
+            self.wait_stderr_notice(process, "pira_team active:", timeout=20)
         except AssertionError as error:
             logs = "\n".join(p.read_text(encoding="utf-8") for p in (self.root / "logs").glob("*/stderr.log"))
             raise AssertionError(f"{error}\nbackend diagnostics:\n{logs}") from error

@@ -415,7 +415,15 @@ fn large_live_index_is_bounded_disclosed_and_final_capture_remains_complete() {
     assert!(raw.status.success());
     assert_eq!(raw.stdout, b"x\n".repeat(400000));
     child.stdin.take().unwrap().write_all(b"x").unwrap();
-    assert!(support::output(child).unwrap().status.success());
+    // Final recovery checkpoint serialization, scoring and durable publication still
+    // process 400,000 lines after stdin release. Debug builds on Intel CI can exceed
+    // the helper's ordinary 10s hang guard; this is not a finalization latency test.
+    assert!(
+        support::output_with_timeout(child, Duration::from_secs(60))
+            .unwrap()
+            .status
+            .success()
+    );
     let count = Command::new(binary())
         .args([
             "transform",
@@ -434,6 +442,42 @@ fn large_live_index_is_bounded_disclosed_and_final_capture_remains_complete() {
         .unwrap();
     assert!(
         String::from_utf8_lossy(&stats.stdout).contains("indexed_lines=400000 truncated=false")
+    );
+}
+
+#[test]
+fn output_with_timeout_drains_both_pipes_and_closes_stdin() {
+    let child = Command::new(python())
+        .args([
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'o'*131072); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b'e'*131072); sys.stderr.buffer.flush(); assert sys.stdin.read() == ''; sys.exit(7)",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = support::output_with_timeout(child, Duration::from_secs(10)).unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, vec![b'o'; 131072]);
+    assert_eq!(output.stderr, vec![b'e'; 131072]);
+}
+
+#[test]
+fn wait_with_timeout_kills_and_reaps_owned_child() {
+    let mut child = Command::new(python())
+        .args(["-c", "import time; time.sleep(60)"])
+        .spawn()
+        .unwrap();
+    let error = support::wait_with_timeout(&mut child, Duration::ZERO).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "owned test process did not exit");
+    assert!(
+        !child
+            .try_wait()
+            .unwrap()
+            .expect("reaped child status")
+            .success()
     );
 }
 
