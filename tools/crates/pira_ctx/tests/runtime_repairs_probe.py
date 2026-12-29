@@ -123,7 +123,7 @@ def batch(root):
 
 
 def recovery(root):
-    _, store, env, _, obj, result = failed_capture(root, "recovery")
+    root, store, env, source, obj, result = failed_capture(root, "recovery")
     rid = obj["metadata"]["result_id"]
     assert "retained private snapshot" in result[2], result
     assert not list(store.glob("*.piractx"))
@@ -135,13 +135,60 @@ def recovery(root):
     listed = call(env, "list")
     assert b" | capture | interrupted |" in listed.stdout and b" | - |" in listed.stdout, listed
     assert call(env, "raw", rid, "--stdout").stdout == b"valuable output\n"
-    state = call(env, "exec", rid, "--code", "print(MSG_STATE); print(MSG_EXIT)")
-    assert state.returncode == 0 and b"interrupted" in state.stdout and b"None" in state.stdout, state
+    # Exec can retain its own output after a periodic checkpoint. Keep the source
+    # store broken, but give analysis publication a healthy destination.
+    analysis_store = root / "analysis"
+    state = call(env, "exec", source, "--store-dir", analysis_store, "--python", sys.executable,
+                 "--code", "print(MSG_STATE); print(MSG_EXIT)")
+    assert state.returncode == 0, state
+    records = list(analysis_store.glob("*.piractx"))
+    if records:
+        record, = records
+        state = call(env, "raw", record, "--stdout")
+    assert state.returncode == 0 and state.stdout == b"interrupted\nNone\n", state
+    assert (store / "indexes").read_text() == "injected persistence conflict"
+    assert call(env, "raw", rid, "--stdout").stdout == b"valuable output\n"
     assert call(env, "cancel", rid).returncode == 125
     watched = call(env, "watch", "--capture", rid, "--deadline", "1s")
     assert watched.returncode == 22 and b"interrupted checkpoint" in watched.stdout, watched
     verified = call(env, "verify", rid)
     assert verified.returncode == 125, verified
+
+
+def analysis_recovery(root):
+    for trigger in ("checkpoint", "size"):
+        _, store, env, source, obj, _ = failed_capture(root, trigger)
+        code = "print(MSG_STATE); print(MSG_EXIT)"
+        expected = b"interrupted\nNone\n"
+        if trigger == "checkpoint":
+            # Wait for the analysis checkpoint, not a guessed startup duration.
+            code = ("import pathlib,time\n"
+                    f"live = pathlib.Path({str(store / 'live')!r})\n"
+                    "deadline = time.monotonic() + 3\n"
+                    "while len(list(live.glob('*.live.json'))) < 2:\n"
+                    "    assert time.monotonic() < deadline, 'analysis checkpoint missing'\n"
+                    "    time.sleep(.01)\n" + code)
+        else:
+            code += "; print('x' * 20000)"
+            expected += b"x" * 20000 + b"\n"
+        state = call(env, "exec", obj["metadata"]["result_id"], "--python", sys.executable,
+                     "--code", code)
+        assert state.returncode == 125 and state.stdout == b"", state
+        assert b"retained private snapshot" in state.stderr and b"store path is not a directory" in state.stderr, state
+        analysis, = (path for path in (store / "live").glob("*.live.json") if path != source)
+        snapshot = json.loads(analysis.read_text())
+        rid = snapshot["metadata"]["result_id"]
+        assert rid != obj["metadata"]["result_id"] and rid.encode() in state.stderr, state
+        for key in ("stdout_path", "stderr_path"):
+            path = Path(snapshot[key])
+            assert path.is_file() and path.stat().st_mode & 0o777 == 0o600
+        stats = call(env, "stats", "--brief", rid)
+        assert stats.returncode == 0 and b"state=interrupted | exit=unknown" in stats.stdout, stats
+        retained = call(env, "raw", rid, "--stdout")
+        assert retained.returncode == 0 and retained.stdout == expected, retained
+        assert call(env, "raw", obj["metadata"]["result_id"], "--stdout").stdout == b"valuable output\n"
+        assert (store / "indexes").read_text() == "injected persistence conflict"
+        assert not list(store.glob("*.piractx"))
 
 
 def reader(root):

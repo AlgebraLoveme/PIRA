@@ -36,6 +36,10 @@ fn failed_publication_preserves_private_recoverable_output_and_unknown_exit() {
     probe("recovery");
 }
 #[test]
+fn failed_analysis_publication_preserves_both_recovery_snapshots() {
+    probe("analysis_recovery");
+}
+#[test]
 fn spool_write_failure_terminates_owned_child_promptly() {
     probe("reader");
 }
