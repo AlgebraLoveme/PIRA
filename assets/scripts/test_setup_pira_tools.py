@@ -138,7 +138,8 @@ else:
     time.sleep(30)
 """
 
-    def probe(self, mode: str, *, timeout: float = 1) -> None:
+    # Allow normal startup time for responses; stalled-peer tests supply a short deadline.
+    def probe(self, mode: str, *, timeout: float = 10) -> None:
         real_popen = subprocess.Popen
         children = []
         streams = []
