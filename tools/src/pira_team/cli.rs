@@ -82,7 +82,7 @@ pub(crate) fn goal(args: &[String]) -> Result<Goal<'_>, String> {
 pub(crate) enum Flag {
     InjectReview,
     InjectImplement,
-    InjectFig,
+    InjectDesign,
     InjectWrite,
     AllowSubteam,
     AllowFix,
@@ -97,7 +97,7 @@ impl Flag {
         Some(match raw {
             "--inject-review" => Self::InjectReview,
             "--inject-implement" => Self::InjectImplement,
-            "--inject-fig" => Self::InjectFig,
+            "--inject-design" => Self::InjectDesign,
             "--inject-write" => Self::InjectWrite,
             "--allow-subteam" => Self::AllowSubteam,
             "--allow-fix" => Self::AllowFix,
@@ -194,7 +194,7 @@ mod tests {
         for boolean in [
             "--inject-review",
             "--inject-implement",
-            "--inject-fig",
+            "--inject-design",
             "--inject-write",
             "--allow-subteam",
             "--allow-fix",

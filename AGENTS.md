@@ -41,7 +41,10 @@
 - In research, never use user-pleasing agreement/validation (e.g., “You’re right”). Evaluate claims against evidence; state results neutrally/objectively (e.g., “True” when supported). Directly correct or qualify unsupported claims.
 - Prefer concrete next actions when useful. Make assumptions, tradeoffs, risks, and uncertainty explicit when they materially affect the answer to the user’s question or a recommended action.
 - When structure helps: claim → evidence → conclusion. Interpret report results explicitly.
-- When writing or revising instructions for any agent, make them usable by a less capable model and by a human new to the task. Reread each changed rule without assuming the reader shares your context: can they tell when it applies, what to do, and when they are done? If two reasonable readings lead to different actions, rewrite it. Examples illustrate a rule; they do not restrict it to the examples.
+- When writing or revising instructions for any agent, first identify the full range of cases the agent must handle. Write each rule around the condition that matters across that range. Omit case-specific details unless they change the required action. Use examples only to clarify a rule that stands on its own. Check it against a materially different case in scope; if it relies on the example or misses that case, rewrite it.
+- Check whether each condition is necessary, sufficient, or both for the stated outcome. Distinguish permission from obligation. Test the rule with the condition met and unmet: does it require, allow, or forbid the intended action in each case? If both directions matter, state both explicitly.
+- Make instructions usable by a less capable model and by a human new to the task. Reread each changed rule without assuming the reader shares your context: can they tell when it applies, what to do, and when they are done? If two reasonable readings lead to different actions, rewrite it.
+- Before changing instructions after a failure, check what the agent received. If a clear rule was violated, correct the work and investigate why the rule was missed instead of repeating it. If the rule was not delivered, fix delivery. If a reasonable reading allowed the failure, clarify the ambiguity or fill the gap. Test the correction on the original case and a different case in scope.
 
 ### Delivery and Math
 

@@ -339,6 +339,71 @@ class RemoteRoutingTests(unittest.TestCase):
             self.settled(request["request_id"])
         return receipt["run_id"]
 
+    def test_design_selector_is_forwarded_on_run_and_resume_without_task_confusion(self):
+        run = self.started("canonical design routing", "--inject-design")
+        self.assertIn("--inject-design", self.submissions()[-1]["args"])
+        resumed = self.receipt(self.ordinary("resume", run, "--inject-design",
+                                           "--task", "--inject-design",
+                                           "--completion-gate", "Report checks"))
+        self.assertEqual(resumed["run_id"], run)
+        grant = self.submissions()[-1]
+        self.settled(grant["request_id"])
+        self.assertEqual(grant["args"], ["resume", "--inject-design", "--task", "--inject-design",
+                                         "--completion-gate", "Report checks"])
+        self.receipt(self.ordinary("resume", run))
+        self.settled(self.submissions()[-1]["request_id"])
+        self.assertEqual(self.submissions()[-1]["args"], ["resume"])
+        if self.proxy:
+            manifest = self.success(self.ordinary("read", run, "manifest.json"))
+            self.assertTrue(manifest["inject_design"])
+
+    def test_selected_fast_is_forwarded_and_resume_preserves_remote_selection(self):
+        self.f.local.parent_settings({"service_tier": "priority"})
+        run = self.started("selected remote Fast")
+
+        def assert_submission(tier):
+            grant = self.submissions()[-1]
+            args = grant["args"]
+            # CLI overrides win; otherwise the signed caller context supplies selection.
+            selected = (args[args.index("--service-tier") + 1] if "--service-tier" in args
+                        else (grant["context"].get("service_tier") or "standard"))
+            self.assertEqual(selected, tier)
+
+        def assert_backend(tier):
+            if self.proxy:
+                manifest = self.success(self.ordinary("read", run, "manifest.json"))
+                self.assertEqual(manifest["service_tier"], tier)
+                requests = [json.loads(line) for line in
+                            (Path(manifest["logs"]) / "requests.jsonl").read_text().splitlines()]
+                turns = [item for item in requests if item["method"] == "turn/start"]
+                self.assertEqual(len(turns), 1)
+                self.assertEqual(turns[0]["params"]["serviceTierForTurn"],
+                                 "fast" if tier == "fast" else "default")
+
+        assert_submission("fast")
+        assert_backend("fast")
+        self.f.local.parent_settings({"service_tier": "default"})
+        self.receipt(self.ordinary("resume", run))
+        self.settled(self.submissions()[-1]["request_id"])
+        self.assertNotIn("--service-tier", self.submissions()[-1]["args"])
+        assert_backend("fast")
+        self.receipt(self.ordinary("resume", run, "--service-tier", "standard"))
+        self.settled(self.submissions()[-1]["request_id"])
+        assert_submission("standard")
+        assert_backend("standard")
+        self.f.local.parent_settings({"service_tier": "priority"})
+        run = self.started("explicit remote Standard", "--service-tier", "standard")
+        assert_submission("standard")
+        assert_backend("standard")
+        self.f.local.parent([{"sandbox_policy": {"type": "danger-full-access"},
+                              "service_tier": "fast"}])
+        run = self.started("bare remote context")
+        assert_submission("standard")
+        assert_backend("standard")
+        run = self.started("explicit remote Fast", "--service-tier", "fast")
+        assert_submission("fast")
+        assert_backend("fast")
+
     def test_launch_receipt_routes_default_and_manifest_reads_without_remote_options(self):
         task = "literal remote handoff λ\nno extra newline"
         run = self.started(task)

@@ -32,29 +32,6 @@ jobs:
           cargo --version
           python --version
           git --version
-      - name: Task-local Linux font inventory
-        if: matrix.os == 'ubuntu-latest' && matrix.crate == 'pira_svg_check'
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os, pathlib, subprocess
-          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'pira-fonts'
-          root.mkdir()
-          subprocess.run(['apt-get', 'download', 'fonts-dejavu-core'], cwd=root, check=True)
-          packages = list(root.glob('fonts-dejavu-core_*.deb'))
-          if len(packages) != 1:
-              raise SystemExit('Expected one downloaded font package')
-          subprocess.run(['dpkg-deb', '--extract', str(packages[0]), str(root / 'unpacked')], check=True)
-          fonts = root / 'unpacked/usr/share/fonts/truetype/dejavu'
-          if not list(fonts.glob('*.ttf')):
-              raise SystemExit('Missing extracted DejaVu fonts')
-          fixture = pathlib.Path('tools/crates/pira_svg_check/tests/fixtures/linux-dejavu-fonts.conf')
-          config = root / 'fonts.conf'
-          from xml.sax.saxutils import escape
-          config.write_text(fixture.read_text().replace('/usr/share/fonts/truetype/dejavu', escape(str(fonts))))
-          with open(os.environ['GITHUB_ENV'], 'a') as env:
-              env.write('FONTCONFIG_FILE=' + str(config) + chr(10))
-          PY
       - name: Locked crate tests
         run: cargo test --locked --no-fail-fast --manifest-path tools/Cargo.toml -p ${{ matrix.crate }} -- --test-threads=1
       - name: Safe writing benchmark work-directory regressions

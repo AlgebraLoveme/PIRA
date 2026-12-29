@@ -19,7 +19,7 @@ class WriteTests(unittest.TestCase):
         self.env["TEAM_ASSERT_PREFIX"] = "1"
         repo = Path(__file__).resolve().parents[4]
         self.writing = (repo / "modules/SCIENTIFIC_WRITING.md").read_text().rstrip()
-        self.figure = (repo / "modules/PUBLIC_FIGURE_STYLE.md").read_text().rstrip()
+        self.design = (repo / "modules/DESIGN.md").read_text().rstrip()
 
     def receipt(self, result: subprocess.CompletedProcess[str]) -> dict:
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -51,7 +51,7 @@ class WriteTests(unittest.TestCase):
 
     def test_fresh_write_only_and_composed_guidance(self) -> None:
         for other in ((), ("--inject-review",), ("--inject-implement",),
-                      ("--inject-fig",), ("--inject-implement", "--inject-fig")):
+                      ("--inject-design",), ("--inject-implement", "--inject-design")):
             with self.subTest(other=other):
                 receipt = self.launch("--inject-write", *other)
                 manifest = self.metadata(receipt)
@@ -62,11 +62,11 @@ class WriteTests(unittest.TestCase):
                 self.assert_writing(turn["policy"], 1)
                 self.assertEqual("# Review\n" in turn["policy"], "--inject-review" in other)
                 self.assertEqual("# Implementation\n" in turn["policy"], "--inject-implement" in other)
-                self.assertEqual(turn["policy"].count(self.figure), int("--inject-fig" in other))
+                self.assertEqual(turn["policy"].count(self.design), int("--inject-design" in other))
 
     def test_default_and_legacy_aliases_never_select_writing(self) -> None:
         for flags in ((), ("--code-review",), ("--allow-fix",), ("--inject-review",),
-                      ("--inject-implement",), ("--inject-fig",),
+                      ("--inject-implement",), ("--inject-design",),
                       ("--inject-review", "--inject-implement")):
             with self.subTest(flags=flags):
                 receipt = self.launch(*flags)
@@ -75,7 +75,7 @@ class WriteTests(unittest.TestCase):
                     self.assert_writing(turn["policy"] + turn["phase"], 0)
 
     def test_resume_adds_writing_once_and_preserves_cached_prefix(self) -> None:
-        first = self.launch("--inject-fig")
+        first = self.launch("--inject-design")
         run = Path(first["run_root"])
         prefix = (run / "policy.md").read_bytes()
         handoff = Path(first["handoff_path"]).read_bytes()
@@ -85,7 +85,7 @@ class WriteTests(unittest.TestCase):
         self.assert_writing(phase, 1)
         self.assertIn("# Review\n", phase)
         self.assertIn("# Implementation\n", phase)
-        self.assertNotIn(self.figure, phase)
+        self.assertNotIn(self.design, phase)
         for flags in ((), ("--inject-write",)):
             with self.subTest(flags=flags):
                 again = self.resume(first, *flags)
@@ -141,7 +141,7 @@ class WriteTests(unittest.TestCase):
                 path = run / "manifest.json"
                 initial = self.metadata(first)
                 current = initial["coordinator_policy_version"]
-                self.assertGreater(current, 21)
+                self.assertGreater(current, 22)
                 prefix = (run / "policy.md").read_bytes()
                 retained = dict(initial, coordinator_policy_version=current - 1)
                 write_settled_manifest(path, retained)
@@ -164,7 +164,7 @@ class WriteTests(unittest.TestCase):
                     self.assertEqual((run / "policy.md").read_bytes(), prefix)
 
     def test_staged_review_implementation_keeps_writing_once_in_each_turn(self) -> None:
-        first = self.launch("--inject-review", "--inject-implement", "--inject-fig", "--inject-write")
+        first = self.launch("--inject-review", "--inject-implement", "--inject-design", "--inject-write")
         manifest = self.metadata(first)
         self.assertTrue(manifest["inject_write"])
         self.assertEqual([attempt["stage"] for attempt in manifest["attempts"]], ["review", "implementation"])
@@ -174,7 +174,7 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(review["policy"], implementation["policy"])
         for turn in (review, implementation):
             self.assert_writing(turn["policy"] + turn["phase"], 1)
-            self.assertEqual((turn["policy"] + turn["phase"]).count(self.figure), 1)
+            self.assertEqual((turn["policy"] + turn["phase"]).count(self.design), 1)
         self.assertIn("Do not edit project source, tests, configuration", review["phase"])
         self.assertNotIn("# Implementation\n", review["policy"] + review["phase"])
         self.assertIn("# Implementation\n", implementation["phase"])

@@ -133,6 +133,14 @@ class TeamFixture:
         (directory / "rollout-other-session.jsonl").write_text("unrelated private conversation")
         return path
 
+    def parent_settings(self, settings: dict, *, thread_id: str = "parent-session") -> None:
+        """Append a synthetic Codex 0.179 selected-settings snapshot."""
+        path = self.root / "original-home/sessions/2026/10/01/rollout-2026-10-01-parent-session.jsonl"
+        event = {"type": "event_msg", "payload": {"type": "thread_settings_applied",
+                 "thread_id": thread_id, "thread_settings": settings}}
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event) + "\n")
+
     def access(self, command: str, run: str, *extra: str) -> subprocess.CompletedProcess[str]:
         if command in ("resume", "steer") and extra and not any(x.startswith("--completion-gate") for x in extra):
             extra = (*extra, "--completion-gate", "Report findings and actual checks")

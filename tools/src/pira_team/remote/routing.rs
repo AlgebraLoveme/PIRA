@@ -1440,7 +1440,7 @@ mod tests {
         let args = [
             "resume",
             "--inject-write",
-            "--inject-fig",
+            "--inject-design",
             "--task",
             "--output",
             "--output",

@@ -25,6 +25,19 @@ SPEC.loader.exec_module(setup)
 
 
 class HarnessSelectionTests(unittest.TestCase):
+    def test_version_help_lists_active_tools_not_retired_checker(self):
+        text = setup.build_parser().format_help()
+        for name in ("ctx", "dec", "nav", "team", "write"):
+            self.assertIn(name + "=VERSION", text)
+        self.assertNotIn("svg", text)
+
+    def test_retired_tool_version_fails_before_preparing_runtime(self):
+        for name in ("svg", "pira_svg_check"):
+            with self.subTest(name=name), patch.object(setup.tool_setup, "prepare_codex_runtime") as runtime:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(setup.main(["--tools-version", name + "=0.1.0"]), 1)
+                runtime.assert_not_called()
+
     def test_codex_login_help_describes_setup_only_reuse_and_terminal_fallback(self) -> None:
         parser = setup.build_parser()
         help_text = next(action.help for action in parser._actions if action.dest == "codex_login")
@@ -386,7 +399,7 @@ class AutoRecapTests(unittest.TestCase):
                 with patch.dict(setup.os.environ, {"HOME": str(home), "USERPROFILE": str(home), "LOCALAPPDATA": str(home)}), \
                      patch.object(setup.tool_setup.shutil, "which", return_value=None), \
                      patch.object(setup.tool_setup, "install_codex", side_effect=install) as installer, \
-                     patch.object(setup.tool_setup, "check_team_runtime", return_value="codex-cli 0.166.0") as check, \
+                     patch.object(setup.tool_setup, "check_team_runtime", return_value="codex-cli 0.179.0") as check, \
                      patch.object(setup.stores.migration, "team_backend", return_value=helper), \
                      patch.object(setup.stores, "historical_store_paths", side_effect=lambda tool: [source.parent] if tool == "pira_team" else []), \
                      patch.object(setup, "ensure_agent_dir"), \

@@ -1279,7 +1279,7 @@ impl Client {
 // Only the explicitly delegated execution fields cross the wire.
 fn execution(context: &Value) -> Value {
     json!({"caller_thread_id":context["caller_thread_id"],"model":context["model"],"effort":context["effort"],
-        "approval_policy":context["approval_policy"],"sandbox_policy":context["sandbox_policy"],
+        "service_tier":context["service_tier"],"approval_policy":context["approval_policy"],"sandbox_policy":context["sandbox_policy"],
         "permission_profile":context["permission_profile"],"file_system_sandbox_policy":context["file_system_sandbox_policy"]})
 }
 
@@ -2901,31 +2901,43 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signed_run_preserves_tier_selection_subteam_and_task_boundaries() {
-        let f = Fixture::new();
-        for (selection, expected) in [
-            (vec![], crate::profile::service_tier::Tier::Standard),
-            (
+        let f = Fixture::signing();
+        for parent_tier in [Value::Null, json!("fast"), json!("standard")] {
+            for selection in [
+                vec![],
                 vec!["--service-tier", "fast"],
-                crate::profile::service_tier::Tier::Fast,
-            ),
-            (
                 vec!["--service-tier", "standard"],
-                crate::profile::service_tier::Tier::Standard,
-            ),
-        ] {
-            let mut grant = f.grant("submit");
-            let mut args = vec!["run", "--allow-subteam", "--completion-gate", "fixture"];
-            args.extend(selection);
-            args.extend(["--", "--service-tier fast is literal task text"]);
-            grant["args"] = json!(args);
-            grant["context"]["service_tier"] = json!("fast");
-            validate_grant(&grant).unwrap();
-            let argv = invocation(&grant, None).unwrap();
-            let options = crate::parse_using(&argv, || Ok(grant["context"].clone())).unwrap();
-            assert_eq!(options.service_tier, expected);
-            assert!(options.allow_subteam);
-            assert_eq!(options.cwd, f.root);
-            assert_eq!(options.task, "--service-tier fast is literal task text");
+            ] {
+                let mut grant = f.grant("submit");
+                let mut args = vec!["run", "--allow-subteam", "--completion-gate", "fixture"];
+                args.extend(selection.clone());
+                args.extend(["--", "--service-tier fast is literal task text"]);
+                grant["args"] = json!(args);
+                grant["context"]["service_tier"] = parent_tier.clone();
+                grant["context"]["unrelated"] = json!({"service_tier":"fast"});
+                grant["context"] = execution(&grant["context"]);
+                assert!(grant["context"]["unrelated"].is_null());
+                let verified =
+                    verify(&sign_with(&grant, &f.authority).unwrap(), &f.anchor).unwrap();
+                install(&verified).unwrap();
+                let argv = invocation(&verified, None).unwrap();
+                let options = crate::parse(&argv).unwrap();
+                DELEGATION.with(|slot| *slot.borrow_mut() = None);
+                let expected = if selection == ["--service-tier", "fast"]
+                    || (selection.is_empty() && parent_tier == "fast")
+                {
+                    crate::profile::service_tier::Tier::Fast
+                } else {
+                    crate::profile::service_tier::Tier::Standard
+                };
+                assert_eq!(options.service_tier, expected);
+                assert!(options.allow_subteam);
+                assert_eq!(options.cwd, f.root);
+                assert_eq!(options.task, "--service-tier fast is literal task text");
+                let mut tampered = sign_with(&grant, &f.authority).unwrap();
+                tampered["grant"]["context"]["service_tier"] = json!("tampered");
+                assert!(verify(&tampered, &f.anchor).is_err());
+            }
         }
         for selection in [
             vec!["--service-tier", "invalid"],
@@ -3081,7 +3093,8 @@ mod tests {
     #[test]
     fn lost_submit_ack_reconciles_once_and_resume_uses_same_signed_run() {
         let f = Fixture::signing();
-        let grant = f.grant("submit");
+        let mut grant = f.grant("submit");
+        grant["context"]["service_tier"] = json!("fast");
         let envelope = sign_with(&grant, &f.authority).unwrap();
         let calls = std::cell::Cell::new(0);
         assert!(
@@ -3110,6 +3123,17 @@ mod tests {
                 &changed,
                 &f.anchor,
                 |_| panic!("mismatch must not spawn")
+            )
+            .is_err()
+        );
+        let mut changed_tier = grant.clone();
+        changed_tier["context"]["service_tier"] = json!("standard");
+        assert!(
+            submit_using(
+                sign_with(&changed_tier, &f.authority).unwrap(),
+                &changed_tier,
+                &f.anchor,
+                |_| panic!("same request must not replay with a different inherited tier")
             )
             .is_err()
         );

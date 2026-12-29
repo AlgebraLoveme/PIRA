@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import sys
 
-TOOLS = ("pira_ctx", "pira_dec", "pira_nav", "pira_svg_check", "pira_team", "pira_write_check")
+TOOLS = ("pira_ctx", "pira_dec", "pira_nav", "pira_team", "pira_write_check")
 PUBLIC_SOURCE = "AlgebraLoveme/PIRA"
 PUBLIC_SOURCE_ID = 1193634683
 PUBLIC_VALIDATION = "AlgebraLoveme/PIRA-validation"
@@ -106,16 +106,16 @@ WINDOWS_CODEX_MEMBERS = (
 WINDOWS_CODEX_MANIFEST = {'layoutVersion': 1, 'version': '0.161.0', 'target': 'x86_64-pc-windows-msvc', 'variant': 'codex', 'entrypoint': 'codex-x86_64-pc-windows-msvc.exe', 'resourcesDir': 'codex-resources', 'pathDir': 'codex-path'}
 MAX_CODEX_BYTES = 512 * 1024 * 1024
 # Current protocol/setup checks are independent of the historical relocation fixture.
-TEAM_CODEX_VERSION = "0.166.0"
+TEAM_CODEX_VERSION = "0.179.0"
 TEAM_CODEX_ASSETS = {
     "linux": ("codex-x86_64-unknown-linux-musl.tar.gz",
-              "a0bf572d2f93f056c6712a6da348e96078dc84f3885fd7be67807ef389cb3978",
+              "8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74",
               "codex-x86_64-unknown-linux-musl"),
     "win32": ("codex-x86_64-pc-windows-msvc.exe.zip",
-              "bf67d9662ed539f305849b74ad6420cc7b23aa2be07753710ca3db9134a0246d",
+              "d82d17aad11c86801df9d00182335bd20e95e6dd412abeef5fde441387e2873d",
               "codex-x86_64-pc-windows-msvc.exe"),
 }
-# Exact 54-entry official 0.166.0 ZIP: the historical layout plus exec-server.
+# Exact 54-entry official 0.179.0 ZIP: the historical layout plus exec-server.
 TEAM_WINDOWS_CODEX_MEMBERS = (
     WINDOWS_CODEX_MEMBERS[0], 'bin/codex-exec-server.exe', *WINDOWS_CODEX_MEMBERS[1:],
 )
@@ -270,12 +270,12 @@ def digest(data: bytes) -> str:
 def selected(root: Path) -> list[Path]:
     # Runtime policy-mirror inputs used by Team Python tests (not user profiles).
     paths = [Path("AGENTS.md"), Path("modules/CODING_STYLE.md"),
-             Path("modules/PUBLIC_FIGURE_STYLE.md"), Path("modules/SCIENTIFIC_WRITING.md"),
+             Path("modules/DESIGN.md"), Path("modules/SCIENTIFIC_WRITING.md"),
              Path("tools/Cargo.toml"), Path("tools/Cargo.lock")]
     for tool in TOOLS:
         paths.append(Path(f"tools/crates/{tool}/Cargo.toml"))
         for directory, extensions in ((f"tools/src/{tool}", {".rs"}),
-                                       (f"tools/crates/{tool}/tests", {".rs", ".py", ".svg"})):
+                                       (f"tools/crates/{tool}/tests", {".rs", ".py"})):
             base = root / directory
             if not base.is_dir() or base.is_symlink():
                 raise RuntimeError(f"missing or linked allowed directory: {directory}")
@@ -292,7 +292,6 @@ def selected(root: Path) -> list[Path]:
                     paths.append((Path(parent) / name).relative_to(root))
     paths.extend(Path("tools/src/pira_team") / name for name in POLICIES)
     paths.append(Path("tools/src/pira_team/runtime/tests/fixtures/tier.py"))
-    paths.append(Path("tools/crates/pira_svg_check/tests/fixtures/linux-dejavu-fonts.conf"))
     paths.extend(Path(name) for name in (
         "assets/scripts/setup_pira.py", "assets/scripts/test_setup_pira.py",
         "assets/scripts/retire_pira_audio.py", "assets/scripts/test_retire_pira_audio.py",

@@ -6,7 +6,7 @@ pub(super) struct Overrides {
     pub(super) allow_subteam: Option<bool>,
     pub(super) inject_review: Option<bool>,
     pub(super) inject_implement: Option<bool>,
-    pub(super) inject_fig: Option<bool>,
+    pub(super) inject_design: Option<bool>,
     pub(super) inject_write: Option<bool>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
@@ -177,7 +177,7 @@ fn restore_options(
         gate,
         inject_review,
         inject_implement,
-        inject_fig,
+        inject_design,
         inject_write,
         allow_subteam,
     } = overrides;
@@ -261,7 +261,7 @@ fn restore_options(
         completion_gate,
         inject_review: inject_review.unwrap_or(false),
         inject_implement: inject_implement.unwrap_or(false),
-        inject_fig: inject_fig.unwrap_or(false),
+        inject_design: inject_design.unwrap_or(false),
         inject_write: inject_write.unwrap_or(false),
         allow_subteam: allow_subteam.unwrap_or(false) || defaults["allow_subteam"] == true,
         authentication: crate::authentication::Authentication::Caller,
@@ -380,4 +380,56 @@ pub(super) fn goal(
         publish,
     );
     selected.finish(outcome)
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+    use crate::profile::service_tier::Tier;
+
+    #[test]
+    fn resume_tier_uses_retained_intent_or_explicit_override_not_current_caller() {
+        let root = crate::tests::temp_path("team-retained-tier");
+        private_dir(&root).unwrap();
+        let mut manifest = json!({"revision":1,"transport":"app-server","cwd":root,
+            "model":"fixture-model","effort":"high","output":"artifact","navigation":"nav",
+            "task":"fixture","completion_gate":"fixture complete","ctx_store":root,"dec_store":root,
+            "contract":{"format":"auto","columns":null,"schema":null}});
+        for retained in [None, Some("standard"), Some("fast")] {
+            manifest.as_object_mut().unwrap().remove("service_tier");
+            if let Some(tier) = retained {
+                manifest["service_tier"] = json!(tier);
+            }
+            for caller in ["standard", "fast"] {
+                for explicit in [None, Some(Tier::Standard), Some(Tier::Fast)] {
+                    let parent = json!({"caller_thread_id":"fixture-caller","service_tier":caller,
+                        "approval_policy":"never","sandbox_policy":{"type":"danger-full-access"}});
+                    let options = restore_options(
+                        root.clone(),
+                        &root,
+                        &manifest,
+                        &manifest,
+                        parent,
+                        Overrides {
+                            service_tier: explicit,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+                    let expected = explicit.unwrap_or(if retained == Some("fast") {
+                        Tier::Fast
+                    } else {
+                        Tier::Standard
+                    });
+                    assert_eq!(
+                        options.service_tier, expected,
+                        "retained={retained:?} caller={caller} explicit={explicit:?}"
+                    );
+                    assert_eq!(options.execution.caller_thread_id, "fixture-caller");
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

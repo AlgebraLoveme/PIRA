@@ -407,6 +407,9 @@ fn configure_app_server(
 pub(crate) fn command(options: &Options, run: &Path, dir: &Path, handoff: &Path) -> Command {
     let mut cmd = Command::new(options.authentication.program());
     configure_app_server(&mut cmd, options, run, dir, handoff);
+    // Live tier publication requires this native gate, even for tier-only updates.
+    // Enable only for Team workers, not metadata servers or caller/global settings.
+    cmd.args(["--enable", "step_model_switching"]);
     options.authentication.apply(&mut cmd);
     for key in [
         "CODEX_THREAD_ID",

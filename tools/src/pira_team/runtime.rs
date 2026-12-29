@@ -145,7 +145,7 @@ fn acknowledge_guidance(
     }
     manifest["inject_review"] = json!(guidance.0);
     manifest["inject_implement"] = json!(guidance.1);
-    manifest["inject_fig"] = json!(guidance.2);
+    manifest["inject_design"] = json!(guidance.2);
     manifest["inject_write"] = json!(guidance.3);
 }
 

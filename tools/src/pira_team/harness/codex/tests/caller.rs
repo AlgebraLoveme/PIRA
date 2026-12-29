@@ -454,3 +454,249 @@ fn latest_verified_context_replaces_full_access_without_backfilling_resume() {
     assert!(Execution::from_context(&read(&path, "caller").unwrap()).is_err());
     fs::remove_file(path).unwrap();
 }
+
+// Native wire shape and ownership: openai/codex rust-v0.179.0,
+// protocol/src/protocol.rs::ThreadSettingsAppliedEvent and ThreadSettingsSnapshot.
+fn settings(owner: Value, tier: Value) -> Value {
+    json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+        "thread_id":owner,"thread_settings":{"service_tier":tier}}})
+}
+
+fn current_turn() -> String {
+    let mut context = caller("gpt-6-sol", "medium");
+    context["turn_id"] = json!("T");
+    // Not a supported tier source, even if arbitrary client data adds it.
+    context["service_tier"] = json!("fast");
+    format!(
+        "{}\n{}\n",
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"T"}}),
+        json!({"type":"turn_context","payload":context})
+    )
+}
+
+#[test]
+fn native_selected_tier_is_owner_matched_persistent_and_independent_of_turn_context_order() {
+    let log = SessionLog::new();
+    let metadata = json!({"type":"session_meta","payload":{"id":"caller"}});
+    for (tier, expected) in [
+        (json!("priority"), json!("fast")),
+        (json!("fast"), json!("fast")),
+        (json!("default"), json!("standard")),
+        (Value::Null, json!("standard")),
+        (json!("flex"), Value::Null),
+        (json!(7), Value::Null),
+    ] {
+        let applied = settings(json!("caller"), tier);
+        // Settings can precede task_started, follow turn_context, and survive
+        // repeated task boundaries. Compaction can publish another context first.
+        for records in [
+            format!("{applied}\n{}", current_turn()),
+            format!("{}{applied}\n", current_turn()),
+            format!("{applied}\n{}{}", current_turn(), current_turn()),
+        ] {
+            fs::write(&log.0, format!("{metadata}\n{records}")).unwrap();
+            let context = read(&log.0, "caller").unwrap();
+            assert_eq!(context["service_tier"], expected);
+            assert_eq!(context["caller_turn_id"], "T");
+            for explicit in [false, true] {
+                let mut args = vec![
+                    "run",
+                    "--model",
+                    "fixture-codex",
+                    "--effort",
+                    "high",
+                    "--task",
+                    "fixture",
+                    "--completion-gate",
+                    "fixture complete",
+                ];
+                if explicit {
+                    args.extend(["--service-tier", "standard"]);
+                }
+                let options = crate::parse_using(
+                    &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                    || Ok(context.clone()),
+                )
+                .unwrap();
+                assert_eq!(
+                    options.service_tier,
+                    if !explicit && expected == "fast" {
+                        Tier::Fast
+                    } else {
+                        Tier::Standard
+                    }
+                );
+                assert_eq!(options.execution.mode, "workspace-write");
+            }
+        }
+    }
+    let mut omitted = settings(json!("caller"), Value::Null);
+    omitted["payload"]["thread_settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("service_tier");
+    fs::write(&log.0, format!("{metadata}\n{omitted}\n{}", current_turn())).unwrap();
+    assert_eq!(read(&log.0, "caller").unwrap()["service_tier"], "standard");
+}
+
+#[test]
+fn copied_unowned_spoofed_and_superseded_settings_never_supply_fast() {
+    let log = SessionLog::new();
+    let metadata = json!({"type":"session_meta","payload":{"id":"caller"}});
+    let fast = settings(json!("caller"), json!("priority"));
+    for extra in [
+        settings(json!("other"), json!("priority")),
+        settings(Value::Null, json!("priority")),
+        json!({"type":"response_item","payload":{"service_tier":"priority"}}),
+        json!({"type":"thread_settings_applied","payload":{"thread_id":"caller","service_tier":"priority"}}),
+    ] {
+        fs::write(&log.0, format!("{metadata}\n{}{extra}\n", current_turn())).unwrap();
+        assert!(read(&log.0, "caller").unwrap()["service_tier"].is_null());
+    }
+    for replacement in [
+        settings(json!("caller"), json!("default")),
+        settings(json!("caller"), json!("unsupported")),
+        json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"caller"}}),
+    ] {
+        fs::write(
+            &log.0,
+            format!("{metadata}\n{fast}\n{}{replacement}\n", current_turn()),
+        )
+        .unwrap();
+        assert_ne!(read(&log.0, "caller").unwrap()["service_tier"], "fast");
+    }
+    // A settings record before identity verification is not authority.
+    fs::write(&log.0, format!("{fast}\n{metadata}\n{}", current_turn())).unwrap();
+    assert!(read(&log.0, "caller").unwrap()["service_tier"].is_null());
+}
+
+struct TeamTier {
+    root: PathBuf,
+    runtime: Value,
+    manifest: Value,
+}
+
+impl TeamTier {
+    fn new(tier: &str) -> Self {
+        let root = crate::tests::temp_path("team-caller-tier");
+        crate::private_dir(&root).unwrap();
+        let runtime = json!({"revision":2,"attempt_logs":root});
+        let manifest = json!({"status":"running","transport":"app-server","thread_id":"caller",
+            "revision":2,"active_turn":"T","service_tier":if tier == "default" {"standard"} else {"fast"}});
+        crate::lifecycle::save_json(&root.join("runtime.json"), &runtime).unwrap();
+        crate::lifecycle::save_json(&root.join("manifest.json"), &manifest).unwrap();
+        fs::write(
+            root.join("requests.jsonl"),
+            format!(
+                "{}\n",
+                json!({"id":3,"method":"turn/start",
+            "params":{"threadId":"caller","serviceTierForTurn":tier}})
+            ),
+        )
+        .unwrap();
+        // The response supplies identity only; this misleading tier is ignored.
+        fs::write(
+            root.join("events.jsonl"),
+            format!(
+                "{}\n",
+                json!({"id":3,
+            "result":{"turn":{"id":"T"},"serviceTier":"priority"}})
+            ),
+        )
+        .unwrap();
+        Self {
+            root,
+            runtime,
+            manifest,
+        }
+    }
+    fn selected(&self) -> Result<Option<Tier>, String> {
+        team_tier(&self.root, &self.runtime, "caller", &json!("T"))
+    }
+    fn save(&self) {
+        crate::lifecycle::save_json(&self.root.join("manifest.json"), &self.manifest).unwrap();
+    }
+}
+
+impl Drop for TeamTier {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[test]
+fn team_caller_uses_acknowledged_current_turn_selection_and_live_publication() {
+    for (backend, initial) in [("default", Tier::Standard), ("fast", Tier::Fast)] {
+        let mut f = TeamTier::new(backend);
+        assert_eq!(f.selected().unwrap(), Some(initial));
+        for name in ["requests.jsonl", "events.jsonl"] {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(f.root.join(name))
+                .unwrap()
+                .write_all(b"{unrelated partial tail")
+                .unwrap();
+        }
+        assert_eq!(f.selected().unwrap(), Some(initial));
+        for next in [Tier::Fast, Tier::Standard] {
+            let receipt = crate::profile::service_tier::publication(
+                next,
+                "T",
+                &json!({"result":{"status":"applied"}}),
+                &mut f.manifest,
+                |_| Ok(()),
+            );
+            assert_eq!(receipt["publication"], "applied");
+            f.save();
+            assert_eq!(f.selected().unwrap(), Some(next));
+        }
+        for status in ["targetUnavailable", "unknown"] {
+            crate::profile::service_tier::publication(
+                Tier::Fast,
+                "T",
+                &json!({"result":{"status":status}}),
+                &mut f.manifest,
+                |_| panic!("unapplied change must not persist"),
+            );
+            f.save();
+            assert_eq!(f.selected().unwrap(), Some(Tier::Standard));
+        }
+    }
+}
+
+#[test]
+fn team_caller_never_reuses_stale_or_unacknowledged_per_turn_intent() {
+    let mut f = TeamTier::new("default");
+    for (revision, turn) in [(1, "T"), (2, "other")] {
+        f.manifest["service_tier"] = json!("fast");
+        f.manifest["tier_publication"] =
+            json!({"status":"applied","tier":"fast","revision":revision,"turn_id":turn});
+        f.save();
+        assert_eq!(f.selected().unwrap(), Some(Tier::Standard));
+    }
+    // No tier is inferred from retained desired intent for a native successor.
+    f.manifest["active_turn"] = json!("successor");
+    f.save();
+    assert_eq!(
+        team_tier(&f.root, &f.runtime, "caller", &json!("successor")).unwrap(),
+        None
+    );
+    f.manifest["active_turn"] = json!("T");
+    f.manifest["tier_publication"] = Value::Null;
+    f.save();
+    for response in [
+        json!({"id":9,"result":{"turn":{"id":"T"}}}),
+        json!({"id":3,"result":{"turn":{"id":"other"}}}),
+        json!({"id":3,"error":{"message":"rejected"}}),
+    ] {
+        fs::write(f.root.join("events.jsonl"), format!("{response}\n")).unwrap();
+        assert_eq!(f.selected().unwrap(), None);
+    }
+    fs::write(f.root.join("events.jsonl"), b"{partial").unwrap();
+    assert_eq!(f.selected().unwrap(), None);
+    fs::remove_file(f.root.join("events.jsonl")).unwrap();
+    assert_eq!(f.selected().unwrap(), None);
+    f.manifest["revision"] = json!(3);
+    f.save();
+    assert!(f.selected().unwrap_err().contains("stale"));
+}

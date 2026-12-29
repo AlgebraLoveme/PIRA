@@ -113,12 +113,12 @@ class MixedReleaseTests(unittest.TestCase):
                                        expected_versions=expected_versions)
         return json.loads(path.read_text()), output
 
-    def test_explicit_four_retained_tools_preserve_all_twenty_gzip_assets_and_actual_origins(self):
+    def test_explicit_three_retained_tools_preserve_all_fifteen_gzip_assets_and_actual_origins(self):
         receipts = self.receipts()
         index, output = self.assemble(receipts)
         self.assertEqual(index["source_sha_scope"], "assembly")
         self.assertEqual(index["source_sha"], "b" * 40)
-        self.assertEqual(len(list(output.iterdir())), 31)
+        self.assertEqual(len(list(output.iterdir())), 26)
         for tool, record in index["tools"].items():
             if tool in receipts:
                 self.assertEqual(record["version"], "1.0.0")
@@ -133,8 +133,8 @@ class MixedReleaseTests(unittest.TestCase):
                 self.assertEqual(record["build_run_id"], 900)
                 self.assertNotIn("retained_from", record)
 
-    def test_team_first_then_ctx_dec_keeps_three_pinned_tools_and_complete_bundle(self):
-        retained = ["pira_nav", "pira_svg_check", "pira_write_check"]
+    def test_team_first_then_ctx_dec_keeps_two_pinned_tools_and_complete_bundle(self):
+        retained = ["pira_nav", "pira_write_check"]
         for tool in retained:
             manifest = self.root / f"tools/crates/{tool}/Cargo.toml"
             manifest.parent.mkdir(parents=True)
@@ -149,7 +149,7 @@ class MixedReleaseTests(unittest.TestCase):
         self.assertEqual(set(plan["build_tools"]), {"pira_team", "pira_ctx", "pira_dec"})
         self.assertTrue(plan["has_changed"] and plan["has_remaining"])
         index, output = self.assemble(plan["retained_tools"])
-        self.assertEqual(len(list(output.iterdir())), 31)
+        self.assertEqual(len(list(output.iterdir())), 26)
         self.assertEqual(index["tools"]["pira_team"]["build_source_sha"], "b" * 40)
         self.assertNotIn("retained_from", index["tools"]["pira_team"])
         for tool in retained:
@@ -211,6 +211,21 @@ class MixedReleaseTests(unittest.TestCase):
             requests[package.TOOLS[-1]][field] = value
             with self.subTest(field=field), self.assertRaisesRegex(package.PackageError, "pin disagreement"):
                 package.resolve_retained(self.repository, requests)
+
+    def test_retention_requires_exact_current_tool_inventory_without_weakening_origins(self):
+        original = copy.deepcopy(self.origin)
+        for case in ("missing", "extra", "historic-six"):
+            with self.subTest(case=case):
+                self.origin = copy.deepcopy(original)
+                self.origins[self.tag] = self.origin
+                if case == "missing":
+                    self.origin["index"]["tools"].pop(package.TOOLS[0])
+                else:
+                    name = "pira_svg_check" if case == "historic-six" else "unknown"
+                    self.origin["index"]["tools"][name] = copy.deepcopy(self.origin["index"]["tools"][package.TOOLS[0]])
+                self.refresh()
+                with self.assertRaisesRegex(package.PackageError, "schema disagreement"):
+                    self.receipts([package.TOOLS[-1]])
 
     def test_malformed_source_version_platform_and_metadata_are_rejected(self):
         original = copy.deepcopy(self.origin)

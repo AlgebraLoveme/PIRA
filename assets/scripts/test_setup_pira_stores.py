@@ -97,7 +97,7 @@ class StorePathTests(unittest.TestCase):
             with patch.dict(setup.os.environ, env, clear=True):
                 self.assertEqual(setup.selected_store_paths(["pira_ctx"]),
                                  {"PIRA_CTX_STORE_DIR": str(root / "real/new")})
-                self.assertEqual(setup.selected_store_paths(["pira_nav", "pira_svg_check"]), {})
+                self.assertEqual(setup.selected_store_paths(["pira_nav", "pira_write_check"]), {})
                 with self.assertRaisesRegex(RuntimeError, "empty"):
                     setup.selected_store_paths(["pira_dec"])
             with patch.dict(setup.os.environ, {}, clear=True):

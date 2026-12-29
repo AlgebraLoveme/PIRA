@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           case "${TOOL}" in
-            pira_ctx|pira_dec|pira_nav|pira_svg_check|pira_team|pira_write_check) ;;
+            pira_ctx|pira_dec|pira_nav|pira_team|pira_write_check) ;;
             *) echo "Unknown release tool" >&2; exit 1 ;;
           esac
 

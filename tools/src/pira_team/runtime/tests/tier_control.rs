@@ -125,6 +125,12 @@ fn tier_owner_loop_preserves_job_after_rejected_unknown_and_unavailable_updates(
         let response = exchange(tier);
         assert_eq!(response["status"], status, "{response}");
         assert_eq!(response["publication"], publication, "{response}");
+        if publication == "rejected" {
+            assert_eq!(
+                response["error"]["message"],
+                "turn settings updates require the step_model_switching feature"
+            );
+        }
         assert!(response["actual_service_tier"].is_null());
         assert!(
             matches!(finished.try_recv(), Err(mpsc::TryRecvError::Empty)),

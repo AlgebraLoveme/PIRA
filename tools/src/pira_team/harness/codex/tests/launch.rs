@@ -118,6 +118,23 @@ fn worker_path_executes_staged_launcher_instead_of_different_ambient_copy() {
 }
 
 #[test]
+fn worker_commands_enable_live_tier_for_new_and_resumed_revisions() {
+    let run = Path::new("/tmp/worker run");
+    for tier in ["standard", "fast"] {
+        let opt = options(&["review", "--service-tier", tier]).unwrap();
+        for dir in [run.to_owned(), run.join("revisions/000002/repair")] {
+            let cmd = command(&opt, run, &dir, &dir.join("artifacts/handoff"));
+            let args: Vec<_> = cmd.get_args().collect();
+            assert!(
+                args.windows(2)
+                    .any(|pair| { pair[0] == "--enable" && pair[1] == "step_model_switching" })
+            );
+            assert!(args.iter().any(|arg| *arg == "features.fast_mode=true"));
+        }
+    }
+}
+
+#[test]
 fn command_keeps_session_home_separate_from_revision_logs() {
     let opt = options(&["review"]).unwrap();
     let run = Path::new("/tmp/worker run");

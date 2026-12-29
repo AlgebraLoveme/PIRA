@@ -210,6 +210,7 @@ fn documented_defaults_and_key_error_contracts_are_visible() {
     for needle in [
         "Default artifact",
         "Default auto",
+        "caller's Fast setting",
         "default to standard",
         "--timeout is rejected",
         "--schema",
@@ -274,5 +275,18 @@ fn communication_help_explains_wait_reattach_and_read_only_replay() {
         "without creating/updating",
     ] {
         assert!(attach.contains(needle), "{needle}");
+    }
+}
+
+#[test]
+fn design_guidance_help_advertises_only_the_canonical_selector() {
+    for args in [
+        vec!["run", "--help"],
+        vec!["resume", "--help"],
+        vec!["help", "manual"],
+    ] {
+        let help = success(&args);
+        assert!(help.contains("--inject-design"));
+        assert!(!help.contains("--inject-fig"));
     }
 }

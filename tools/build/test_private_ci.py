@@ -95,7 +95,7 @@ class PrivateCITests(unittest.TestCase):
         self.root.mkdir()
         files = {
             'AGENTS.md': b'fixture policy\r\n', 'modules/CODING_STYLE.md': b'fixture style',
-            'modules/PUBLIC_FIGURE_STYLE.md': b'canonical figure policy\r\n',
+            'modules/DESIGN.md': b'canonical design policy\r\n',
             'modules/SCIENTIFIC_WRITING.md': b'canonical writing policy\r\n',
             'tools/Cargo.toml': b'[workspace]\n', 'tools/Cargo.lock': b'lock',
             '.github/workflows/build-pira-tool-bundles.yml':
@@ -140,7 +140,6 @@ class PrivateCITests(unittest.TestCase):
             'tools/dev/pira_write_check/test_benchmark.py': b'# safe benchmark tests\r\n',
             'assets/LEGACY_LIST.md': b'# fixture legacy list',
             'tools/select_tool_for_platform.py': b'# fixture',
-            'tools/crates/pira_svg_check/tests/fixtures/linux-dejavu-fonts.conf': b'<fontconfig/>',
         }
         for tool in ci.TOOLS:
             files[f'tools/crates/{tool}/Cargo.toml'] = b'[package]\n'
@@ -150,7 +149,7 @@ class PrivateCITests(unittest.TestCase):
             files[f'tools/src/pira_team/{name}'] = b'policy'
         files['tools/src/pira_team/lib.rs'] = (
             b'const S: &str = include_str!("docs/main.md");\n'
-            b'const FIG: &str = include_str!("../../../modules/PUBLIC_FIGURE_STYLE.md");')
+            b'const DESIGN: &str = include_str!("../../../modules/DESIGN.md");')
         self.files = files
         for name, content in files.items():
             self.write(name, content)
@@ -170,6 +169,31 @@ class PrivateCITests(unittest.TestCase):
         with patch.object(ci.tempfile, 'mkdtemp', return_value=str(destination)):
             self.result = ci.stage(self.root, tools)
         return destination
+
+    def test_five_tool_inventory_matrix_and_retired_tool_rejection(self):
+        expected = ('pira_ctx', 'pira_dec', 'pira_nav', 'pira_team', 'pira_write_check')
+        self.assertEqual(ci.TOOLS, expected)
+        for tool in expected:
+            self.write(f'tools/src/{tool}/lib.rs',
+                       f'pub const TOOL: &str = "{tool}";\r\n'.encode())
+        data = ci.verify(self.stage())
+        self.assertEqual(self.result['tested_tools'], list(expected))
+        self.assertEqual(set(self.result['per_tool_file_counts']), set(expected))
+        workflow = data[ci.WORKFLOW].decode()
+        self.assertIn('crate: ' + json.dumps(list(expected)), workflow)
+        self.assertIn('on:\n  workflow_dispatch:\npermissions:', workflow)
+        for tool in expected:
+            with self.subTest(tool=tool):
+                self.assertGreater(self.result['per_tool_file_counts'][tool], 0)
+                self.assertIn(f'tools/crates/{tool}/Cargo.toml', data)
+                self.assertIn(f'tools/crates/{tool}/tests/check.rs', data)
+                self.assertEqual(data[f'tools/src/{tool}/lib.rs'],
+                                 f'pub const TOOL: &str = "{tool}";\r\n'.encode())
+        self.assertFalse(any('pira_svg_check' in name or name.endswith('.svg') for name in data))
+        for retired in ('pira_svg_check', 'FONTCONFIG_FILE', 'fonts-dejavu', 'apt-get', 'dpkg-deb'):
+            self.assertNotIn(retired, workflow)
+        with self.assertRaisesRegex(ValueError, 'known test tool'):
+            ci.stage(self.root, ('pira_svg_check',))
 
     def test_team_runtime_includes_are_explicit_and_byte_preserving(self):
         self.write('tools/src/pira_team/unselected.py', b'not a reviewed runtime fixture')
@@ -204,7 +228,7 @@ class PrivateCITests(unittest.TestCase):
             self.assertEqual(data[name], self.files[name])
         self.assertNotIn('tools/dev/pira_write_check/private.json', data)
         self.assertEqual(self.result['tested_tools'],
-                         ['pira_ctx', 'pira_dec', 'pira_nav', 'pira_svg_check', 'pira_team', 'pira_write_check'])
+                         ['pira_ctx', 'pira_dec', 'pira_nav', 'pira_team', 'pira_write_check'])
         workflow = data['.github/workflows/private-pira-tests.yml'].decode()
         self.assertIn('os: [ubuntu-latest, windows-latest]', workflow)
         self.assertIn('- os: macos-latest\n            crate: pira_write_check', workflow)
@@ -419,11 +443,13 @@ class PrivateCITests(unittest.TestCase):
             path = 'tools/src/pira_team/' + name
             expected[path] = self.files[path]
             includes.append(f'include_str!("{name}");')
-        for module in ('PUBLIC_FIGURE_STYLE.md', 'SCIENTIFIC_WRITING.md'):
+        for module in ('DESIGN.md', 'SCIENTIFIC_WRITING.md'):
             path = 'modules/' + module
             expected[path] = self.files[path]
             includes.append(f'include_str!("../../../{path}");')
         self.write('tools/src/pira_team/lib.rs', '\n'.join(includes).encode())
+        obsolete = 'modules/PUBLIC_FIGURE_STYLE.md'
+        self.write(obsolete, b'obsolete module must not be bundled')
         unselected = 'tools/src/pira_team/docs/unselected.md'
         self.write(unselected, b'not a bundled runtime policy')
         data = ci.verify(self.stage(('pira_team',)))
@@ -431,6 +457,7 @@ class PrivateCITests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(data[name], content)
         self.assertNotIn(unselected, data)
+        self.assertNotIn(obsolete, data)
         self.assertEqual({name for name in data if name.startswith('tools/src/pira_team/docs/')},
                          {'tools/src/pira_team/docs/' + name for name in policies})
         for name in policies:
@@ -456,7 +483,7 @@ class PrivateCITests(unittest.TestCase):
         stage = self.stage(('pira_ctx',))
         data = ci.verify(stage)
         self.assertIn('tools/src/pira_team/worker_profiles.json', data)
-        self.assertIn('modules/PUBLIC_FIGURE_STYLE.md', data)
+        self.assertIn('modules/DESIGN.md', data)
         for name in excluded:
             self.assertNotIn(name, data)
         expected_sources = set(self.files) - {'.github/workflows/build-pira-tool-bundles.yml'}
@@ -471,7 +498,7 @@ class PrivateCITests(unittest.TestCase):
         workflow = data['.github/workflows/private-pira-tests.yml'].decode()
         self.assertIn('crate: ["pira_ctx"]', workflow)
         self.assertIn('ubuntu-latest, windows-latest', workflow)
-        self.assertIn('apt-get\', \'download', workflow)
+        self.assertNotIn('apt-get', workflow)
         self.assertNotIn('sudo', workflow)
         self.assertIn('  setup:', workflow)
         self.assertIn('  native_relocation:', workflow)
@@ -1121,16 +1148,16 @@ class CurrentTeamCodexProvisionTests(NativeCodexProvisionTests):
     windows_manifest = ci.TEAM_WINDOWS_CODEX_MANIFEST
 
     def test_exact_pins(self):
-        self.assertEqual(ci.TEAM_CODEX_VERSION, '0.166.0')
+        self.assertEqual(ci.TEAM_CODEX_VERSION, '0.179.0')
         self.assertEqual(ci.TEAM_CODEX_ASSETS['linux'][1],
-                         'a0bf572d2f93f056c6712a6da348e96078dc84f3885fd7be67807ef389cb3978')
+                         '8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74')
         self.assertEqual(ci.TEAM_CODEX_ASSETS['win32'][1],
-                         'bf67d9662ed539f305849b74ad6420cc7b23aa2be07753710ca3db9134a0246d')
+                         'd82d17aad11c86801df9d00182335bd20e95e6dd412abeef5fde441387e2873d')
         self.assertEqual(set(ci.TEAM_WINDOWS_CODEX_MEMBERS) - set(ci.WINDOWS_CODEX_MEMBERS),
                          {'bin/codex-exec-server.exe'})
         self.assertTrue(set(ci.WINDOWS_CODEX_MEMBERS) < set(ci.TEAM_WINDOWS_CODEX_MEMBERS))
         self.assertEqual(ci.TEAM_WINDOWS_CODEX_MANIFEST, {
-            **ci.WINDOWS_CODEX_MANIFEST, 'version': '0.166.0',
+            **ci.WINDOWS_CODEX_MANIFEST, 'version': '0.179.0',
             'execServer': 'bin/codex-exec-server.exe',
         })
 

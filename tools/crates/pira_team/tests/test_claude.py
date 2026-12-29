@@ -60,6 +60,21 @@ class ClaudeTests(unittest.TestCase):
         self.assertEqual(new['thread_id'],manifest['thread_id'])
         self.assertEqual(new['usage']['input_tokens'],20)
         self.assertEqual(json.loads(Path(json.loads(result.stdout)['handoff_path']).read_text()),['initial','recall'])
+    def test_native_codex_fast_selection_does_not_change_claude_standard(self):
+        self.f.parent_settings({'service_tier': 'priority'})
+        first = self.launch('standard Claude fixture')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        receipt = json.loads(first.stdout)
+        run = Path(receipt['run_root'])
+        initial = json.loads((run / 'manifest.json').read_text())
+        self.assertEqual(initial['service_tier'], 'standard')
+        resumed = self.f.access('resume', receipt['run_id'])
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        current = json.loads((run / 'manifest.json').read_text())
+        self.assertEqual(current['service_tier'], 'standard')
+        self.assertEqual(current['thread_id'], initial['thread_id'])
+        self.assertEqual(current['revision'], 2)
+
     def test_rejected_tier_resume_preserves_state_and_plain_resume(self):
         first = self.launch('initial')
         self.assertEqual(first.returncode, 0, first.stderr)

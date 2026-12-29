@@ -102,19 +102,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn standard_is_explicit_despite_parent_fast_and_resume_retains_intent() {
-        let options = crate::parse_using(&["run","--task","test","--completion-gate","test"]
-            .map(str::to_owned), || Ok(json!({"service_tier":"fast","approval_policy":"never",
-                "sandbox_policy":{"type":"danger-full-access"},"permission_profile":{"type":"disabled"}}))).unwrap();
-        assert_eq!(options.service_tier, Tier::Standard);
-        assert_eq!(options.service_tier.backend(), "default");
-        assert_eq!(
-            Tier::retained(&json!({"service_tier":"fast"})).unwrap(),
-            Tier::Fast
-        );
-        assert_eq!(Tier::retained(&json!({})).unwrap(), Tier::Standard);
-        assert!(Tier::retained(&json!({"service_tier":"inherited"})).is_err());
+    fn new_runs_inherit_only_known_selected_tier_unless_explicit_or_claude() {
+        for parent_tier in [
+            Value::Null,
+            json!("fast"),
+            json!("standard"),
+            json!("other"),
+        ] {
+            for model in ["fixture-codex", "claude-fixture"] {
+                for explicit in [None, Some("standard"), Some("fast")] {
+                    let mut args = vec![
+                        "run",
+                        "--model",
+                        model,
+                        "--effort",
+                        "high",
+                        "--task",
+                        "fixture",
+                        "--completion-gate",
+                        "fixture complete",
+                    ];
+                    if let Some(tier) = explicit {
+                        args.extend(["--service-tier", tier]);
+                    }
+                    let options = crate::parse_using(
+                        &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                        || {
+                            Ok(json!({"service_tier":parent_tier,"approval_policy":"never",
+                            "sandbox_policy":{"type":"danger-full-access"}}))
+                        },
+                    )
+                    .unwrap();
+                    let expected = if explicit == Some("fast")
+                        || (explicit.is_none() && model == "fixture-codex" && parent_tier == "fast")
+                    {
+                        Tier::Fast
+                    } else {
+                        Tier::Standard
+                    };
+                    assert_eq!(options.service_tier, expected);
+                    assert_eq!(
+                        crate::harness::Harness::for_model(model)
+                            .validate_service_tier(options.service_tier)
+                            .is_err(),
+                        model == "claude-fixture" && explicit == Some("fast")
+                    );
+                }
+            }
+        }
+        assert!(Tier::parse("priority").is_err());
         assert!(Tier::parse("default").is_err());
+        assert!(Tier::retained(&json!({"service_tier":"inherited"})).is_err());
     }
 
     #[test]

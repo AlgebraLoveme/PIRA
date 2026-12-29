@@ -1,6 +1,6 @@
 pira_team — retained technical artifact workers for review and implementation
-Usage: pira_team run --task TASK --completion-gate TEXT [--inject-review] [--inject-implement] [--inject-fig] [--inject-write] [OPTIONS]
-       pira_team resume RUN_ID [--inject-review] [--inject-implement] [--inject-fig] [--inject-write] [--task TASK --completion-gate TEXT] [OPTIONS]
+Usage: pira_team run --task TASK --completion-gate TEXT [--inject-review] [--inject-implement] [--inject-design] [--inject-write] [OPTIONS]
+       pira_team resume RUN_ID [--inject-review] [--inject-implement] [--inject-design] [--inject-write] [--task TASK --completion-gate TEXT] [OPTIONS]
        pira_team goal RUN set|edit OBJECTIVE [--store DIR]
        pira_team goal RUN pause|resume|clear [--store DIR]
        pira_team tier RUN_ID standard|fast [--store DIR]
@@ -24,10 +24,13 @@ Root-only --allow-subteam on run/resume authorizes one coordinator level; childr
 Run options: --cwd DIR --store DIR --model MODEL --effort EFFORT --label LABEL
              --format auto|markdown|text|json|csv --schema FILE --columns JSON_ARRAY
              --output artifact|answer
-Run/resume accept --service-tier standard|fast. New runs default to standard; resume retains
-the chosen run tier. Tier controls require a new-feature active local owner, including repair.
-They publish settings for subsequent captures in the current turn, never interrupt, replay,
-restart, inject input or create a turn. Captured steps and frozen consumers are unchanged.
+New Codex workers inherit the caller's selected Fast setting at launch, including
+remote workers. If the setting is missing or unrecognized, Team uses standard.
+Resume retains the worker's tier. Use --service-tier standard|fast on run or resume
+to override it. Later changes to the caller do not switch existing workers.
+Use pira_team tier RUN_ID standard|fast to change a live local Codex worker, including repair.
+This publishes settings for subsequent captures in the current turn without interrupting,
+replaying, restarting, injecting input or creating a turn. Captured steps and frozen consumers are unchanged.
 Receipts distinguish desired tier/publication from actual tier (unknown), not billed speed.
 Only an applied acknowledgement updates run intent; failed persistence reports unknown durability.
 Rejected/unconfirmed publication leaves future intent unchanged. Never blindly retry unknown delivery.
@@ -54,13 +57,13 @@ only when the remote endpoint confirms absence. See help goal for focused usage.
 
 Workers always receive main guidance including ctx/nav/dec.
 Select only optional guidance directly required by the assigned task; never blanket-inject all policies. Keep applicable quality requirements intact.
---inject-review, --inject-implement, --inject-fig and --inject-write independently add guidance on run/resume.
---inject-fig adds public figure guidance only. --inject-write adds scientific-writing guidance
+--inject-review, --inject-implement, --inject-design and --inject-write independently add guidance on run/resume.
+--inject-design adds visual and audiovisual design guidance only. --inject-write adds scientific-writing guidance
 for explicitly assigned scientific writing and human-facing technical prose, including writing-only tasks.
 No injection flag grants edit authority.
 Combining --inject-review and --inject-implement on a fresh run reviews first, then
 automatically appends implementation guidance in the same thread only after a successful
-internal checkpoint; --inject-fig and --inject-write do not change these stages.
+internal checkpoint; --inject-design and --inject-write do not change these stages.
 Resume continues the retained stage; standalone runs do not retroactively become staged.
 Resume retains guidance and adds
 only missing selections without replacing the cached base prefix.
@@ -225,7 +228,7 @@ assumed installed and authenticated; their native failures are returned rather
 than triggering setup or login. Claude currently accepts standard service tier
 and low|medium|high|xhigh|max effort. Resuming across backend families is rejected.
 
-The Codex transport requires native Codex app-server with the published Team protocol and strict-config support,
+The Codex transport requires Codex CLI 0.179.0 or newer with the native app-server protocol and strict-config support,
 plus existing local file auth or CODEX_API_KEY. Preflight generates native schemas without an execution deadline;
 missing required API fields/methods fail before model work. Live tier updates are optional:
 backends without their request/response contract can run tasks, but live tier controls

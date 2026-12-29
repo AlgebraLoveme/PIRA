@@ -14,10 +14,10 @@ import re
 import subprocess
 import tarfile
 import tomllib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import BinaryIO
 
-TOOLS = ("pira_ctx", "pira_dec", "pira_nav", "pira_svg_check", "pira_team", "pira_write_check")
+TOOLS = ("pira_ctx", "pira_dec", "pira_nav", "pira_team", "pira_write_check")
 PLATFORMS = (
     "darwin-arm64",
     "darwin-x64",
@@ -51,7 +51,7 @@ def verified_archive(root: Path, tool: str) -> Path:
         fields = checksum_path.read_text(encoding="utf-8").split()
     except OSError as error:
         raise PackageError(f"cannot read archive checksum {checksum_path}: {error}") from error
-    if len(fields) < 2 or fields[1].lstrip("*") != archive.name:
+    if len(fields) != 2 or fields[1].lstrip("*") != archive.name:
         raise PackageError(f"invalid archive checksum file: {checksum_path}")
     expected = fields[0].lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
@@ -85,9 +85,8 @@ def validate_record(tool: str, platform_key: str, record: object) -> tuple[str, 
     checksum = record.get("sha256")
     if not isinstance(path, str) or not isinstance(checksum, str):
         raise PackageError(f"incomplete {tool} record for {platform_key}")
-    relative = PurePosixPath(path)
     expected_name = f"{tool}.exe" if platform_key.startswith("windows-") else tool
-    if relative.is_absolute() or ".." in relative.parts or relative.name != expected_name:
+    if path != f"{platform_key}/{expected_name}":
         raise PackageError(f"unsafe {tool} binary path for {platform_key}: {path}")
     if not re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
         raise PackageError(f"invalid {tool} checksum for {platform_key}")
@@ -100,11 +99,12 @@ def package_tool(archive_path: Path, output_dir: Path, tool: str) -> dict[str, o
             archive, f"{tool}/bundle.json", limit=1024 * 1024
         )
         try:
-            manifest = json.loads(manifest_bytes)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            manifest = strict_json(manifest_bytes)
+        except PackageError as error:
             raise PackageError(f"invalid {tool} bundle manifest: {error}") from error
         if (
             not isinstance(manifest, dict)
+            or type(manifest.get("schema_version")) is not int
             or manifest.get("schema_version") != 1
             or manifest.get("tool_name") != tool
             or not isinstance(manifest.get("tool_version"), str)
@@ -113,9 +113,25 @@ def package_tool(archive_path: Path, output_dir: Path, tool: str) -> dict[str, o
             raise PackageError(f"unsupported {tool} bundle manifest")
         if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", manifest["tool_version"]):
             raise PackageError(f"invalid {tool} version in bundle manifest")
+        if archive_path.name != f"{tool}-{manifest['tool_version']}-bundle.tar.gz":
+            raise PackageError(f"{tool} archive/manifest version disagreement")
         binaries = manifest["binaries"]
         if set(binaries) != set(PLATFORMS):
             raise PackageError(f"{tool} bundle does not contain every supported platform")
+
+        expected_files = {f"{tool}/bundle.json"}
+        for platform_key in PLATFORMS:
+            path, _ = validate_record(tool, platform_key, binaries[platform_key])
+            expected_files.add(f"{tool}/{path}")
+        expected_dirs = {tool, *(f"{tool}/{platform}" for platform in PLATFORMS)}
+        seen = set()
+        for member in archive.getmembers():
+            if member.name in seen or not (
+                (member.isfile() and member.name in expected_files)
+                or (member.isdir() and member.name in expected_dirs)
+            ):
+                raise PackageError(f"unexpected/duplicate archive member: {member.name}")
+            seen.add(member.name)
 
         release_records: dict[str, object] = {}
         for platform_key in PLATFORMS:
@@ -123,6 +139,8 @@ def package_tool(archive_path: Path, output_dir: Path, tool: str) -> dict[str, o
             data = read_member_bytes(
                 archive, f"{tool}/{path}", limit=MAX_BINARY_BYTES
             )
+            if not data:
+                raise PackageError(f"empty {tool} binary for {platform_key}")
             actual = hashlib.sha256(data).hexdigest()
             if actual != expected:
                 raise PackageError(f"{tool} checksum mismatch for {platform_key}")
@@ -418,6 +436,11 @@ def package_release(
     for tool in retained:
         if list(artifacts_dir.rglob(f"{tool}-*-bundle.tar.gz")):
             raise PackageError(f"retained tool also has a fresh bundle: {tool}")
+    archives = {tool: verified_archive(artifacts_dir, tool) for tool in TOOLS if tool not in retained}
+    expected_inputs = set(archives.values()) | {p.with_name(p.name + ".sha256") for p in archives.values()}
+    actual_inputs = {p for p in artifacts_dir.rglob("*-bundle*") if p.is_file()}
+    if actual_inputs != expected_inputs:
+        raise PackageError("unexpected bundle artifact inventory")
     if output_dir.exists() and any(output_dir.iterdir()):
         raise PackageError(f"release output directory is not empty: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -427,7 +450,7 @@ def package_release(
         if tool in retained:
             tools[tool] = package_retained(repository, tool, retained[tool], output_dir)
         else:
-            tools[tool] = package_tool(verified_archive(artifacts_dir, tool), output_dir, tool)
+            tools[tool] = package_tool(archives[tool], output_dir, tool)
             tools[tool]["build_source_sha"] = source_sha.lower()
             if build_run_id is not None:
                 tools[tool]["build_run_id"] = build_run_id

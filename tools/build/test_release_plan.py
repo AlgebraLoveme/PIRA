@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -55,7 +56,7 @@ class ReleasePlanTests(unittest.TestCase):
             with self.subTest(after=after):
                 self.assertIsNone(plan.version_only_lock_changes(lockfile(), after))
 
-    def test_all_partitions_cover_six_without_duplicate_active_builds(self) -> None:
+    def test_all_partitions_cover_five_without_duplicate_active_builds(self) -> None:
         for flags in itertools.product((False, True), repeat=len(plan.TOOLS)):
             changed = {tool for tool, flag in zip(plan.TOOLS, flags) if flag}
             result = plan.make_plan(changed, "fixture")
@@ -106,11 +107,11 @@ class ReleasePlanTests(unittest.TestCase):
             records = dict(line.split("=", 1) for line in output.read_text().splitlines())
             self.assertEqual(json.loads(records["has_changed"]), True)
             self.assertEqual(json.loads(records["has_remaining"]), False)
-            self.assertEqual(len(json.loads(records["changed_matrix"])["include"]), 6)
+            self.assertEqual(len(json.loads(records["changed_matrix"])["include"]), 5)
 
 
 class ReleaseMetadataTests(unittest.TestCase):
-    def test_all_six_workspace_versions_match_lockfile(self) -> None:
+    def test_all_five_workspace_versions_match_lockfile(self) -> None:
         workspace = tomllib.loads((ROOT / "tools/Cargo.toml").read_text())
         members = workspace["workspace"]["members"]
         manifests = [tomllib.loads((ROOT / "tools" / member / "Cargo.toml").read_text())["package"]
@@ -148,6 +149,18 @@ class WorkflowGateTests(unittest.TestCase):
         expression = " ".join(expression.split())  # YAML's folded scalar.
         self.assertNotIn("needs.", expression)
         return bool(eval(expression, {"__builtins__": {}}, {}))
+
+    def test_reusable_workflow_accepts_only_the_five_release_tools(self) -> None:
+        selection = re.search(r'          case "\$\{TOOL\}" in\n.*?          esac', self.bundle, re.S).group()
+        for tool in (*plan.TOOLS, "pira_svg_check", "unknown"):
+            with self.subTest(tool=tool):
+                result = subprocess.run(["bash", "-c", selection], env=dict(os.environ, TOOL=tool),
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode == 0, tool in plan.TOOLS)
+        for tool in plan.TOOLS:
+            self.assertTrue((ROOT / f"tools/build/build_{tool}_platform_bins.py").is_file())
+        self.assertNotIn("pira_svg_check", self.source)
+        self.assertNotIn("pira_svg_check", self.bundle)
 
     def test_actual_workflow_gates_all_partitions_failures_and_cancellation(self) -> None:
         for changed, remaining in itertools.product((False, True), repeat=2):

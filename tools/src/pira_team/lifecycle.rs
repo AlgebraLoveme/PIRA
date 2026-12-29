@@ -294,8 +294,8 @@ pub fn existing(args: &[String]) -> Result<(), String> {
                 Some(crate::cli::Flag::InjectWrite) => {
                     Some((&mut overrides.inject_write, "--inject-write"))
                 }
-                Some(crate::cli::Flag::InjectFig) => {
-                    Some((&mut overrides.inject_fig, "--inject-fig"))
+                Some(crate::cli::Flag::InjectDesign) => {
+                    Some((&mut overrides.inject_design, "--inject-design"))
                 }
                 Some(crate::cli::Flag::AllowFix) => Some((&mut allow_fix, "--allow-fix")),
                 _ => None,
@@ -801,7 +801,7 @@ fn policy_bundle(
     let review = had_review || options.inject_review || review_stage;
     let implement = !review_stage
         && (had_implement || options.inject_implement || manifest["stage"] == "implementation");
-    let figure = manifest["inject_fig"].as_bool().unwrap_or(false) || options.inject_fig;
+    let design = manifest["inject_design"].as_bool().unwrap_or(false) || options.inject_design;
     let write = manifest["inject_write"].as_bool().unwrap_or(false) || options.inject_write;
     let mut bundle = common;
     if review {
@@ -812,9 +812,9 @@ fn policy_bundle(
         bundle.push_str("\n\n");
         bundle.push_str(crate::IMPLEMENTATION_POLICY);
     }
-    if figure {
+    if design {
         bundle.push_str("\n\n");
-        bundle.push_str(crate::FIGURE_POLICY);
+        bundle.push_str(crate::DESIGN_POLICY);
     }
     if write {
         bundle.push_str("\n\n");
@@ -822,14 +822,14 @@ fn policy_bundle(
         bundle.push_str("\n\n");
         bundle.push_str(crate::WRITING_POLICY);
     }
-    (bundle, (review, implement, figure, write))
+    (bundle, (review, implement, design, write))
 }
 
 fn policy_additions(
     options: &Options,
     manifest: &Value,
     bundle: &str,
-    (review, implement, figure, write): (bool, bool, bool, bool),
+    (review, implement, design, write): (bool, bool, bool, bool),
     retained_prefix: bool,
 ) -> String {
     let mut migration = String::new();
@@ -842,8 +842,8 @@ fn policy_additions(
         if implement && !manifest["inject_implement"].as_bool().unwrap_or(false) {
             migration.push_str(crate::IMPLEMENTATION_POLICY);
         }
-        if figure && !manifest["inject_fig"].as_bool().unwrap_or(false) {
-            migration.push_str(crate::FIGURE_POLICY);
+        if design && !manifest["inject_design"].as_bool().unwrap_or(false) {
+            migration.push_str(crate::DESIGN_POLICY);
         }
         if write && !manifest["inject_write"].as_bool().unwrap_or(false) {
             migration.push_str(crate::WRITING_APPLICATION);
@@ -1136,7 +1136,7 @@ mod tests {
             let mut options = crate::tests::options(&["task"]).unwrap();
             options.inject_review = mask & 1 != 0;
             options.inject_implement = mask & 2 != 0;
-            options.inject_fig = mask & 4 != 0;
+            options.inject_design = mask & 4 != 0;
             options.inject_write = mask & 8 != 0;
             let manifest = json!({"worker_policy_version":crate::WORKER_POLICY_VERSION});
             let (bundle, selected) = policy_bundle(&options, &manifest, false);
@@ -1152,7 +1152,7 @@ mod tests {
             for (enabled, text) in [
                 (mask & 1 != 0, crate::REVIEW_POLICY),
                 (mask & 2 != 0, crate::IMPLEMENTATION_POLICY),
-                (mask & 4 != 0, crate::FIGURE_POLICY),
+                (mask & 4 != 0, crate::DESIGN_POLICY),
                 (mask & 8 != 0, crate::WRITING_APPLICATION),
                 (mask & 8 != 0, crate::WRITING_POLICY),
             ] {

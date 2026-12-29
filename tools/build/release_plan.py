@@ -75,7 +75,7 @@ def make_plan(changed: set[str], reason: str, retained: dict | None = None) -> d
         "reason": reason,
         "retained_tools": retained,
         "build_tools": [tool for tool in TOOLS if tool not in retained],
-        "reuse": "explicit authenticated output retention; no current-input equivalence claimed" if retained else "same-workflow artifacts only; all six tools freshly built",
+        "reuse": "explicit authenticated output retention; no current-input equivalence claimed" if retained else "same-workflow artifacts only; all five tools freshly built",
     }
 
 

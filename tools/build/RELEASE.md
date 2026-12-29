@@ -1,6 +1,6 @@
 # Complete toolset releases
 
-Every release contains six tools for all five supported platforms: 30 compressed
+Every release contains five tools for all five supported platforms: 25 compressed
 executables plus the schema-2 `pira-tools-release.json` index. Publication defaults
 to a draft. Required review, native checks, provenance/byte verification and explicit
 acceptance remain mandatory; existing published releases must not be replaced.
@@ -17,8 +17,8 @@ all five targets. Tools are never built by overlapping matrices.
 `baseline_sha` is a full ancestor source SHA for ordering only. Tool-local source,
 help, manifests and tests select that tool. Lock changes limited to workspace-tool
 versions select those tools. Shared, dependency, build, setup, policy or unknown
-inputs, and invalid/missing/unavailable/nonancestor baselines select all six first.
-An empty committed diff puts all six fresh builds in the second phase.
+inputs, and invalid/missing/unavailable/nonancestor baselines select all five first.
+An empty committed diff puts all five fresh builds in the second phase.
 
 ```sh
 python3 -B -m tools.build.release_plan --base FULL_ANCESTOR_SHA
@@ -74,7 +74,7 @@ silently rebuilds excluded tools or accepts unverifiable outputs.
 
 New schema-2 indexes explicitly set `source_sha_scope` to `assembly`. Root
 `source_sha` identifies the reviewed assembly/manifest source; **it does not mean
-all six binaries were built from that commit**. Every tool records
+all five binaries were built from that commit**. Every tool records
 `build_source_sha`; fresh CI tools also record `build_run_id`. The source of each
 binary is the per-tool build SHA, even if its current source tree has moved on.
 
@@ -97,7 +97,7 @@ Failures, cancellations and unexpected skips block assembly. Expected empty phas
 are skipped explicitly. A fresh bundle still requires its checksum, all five
 verified platform records and byte-identical two-build results. The packager checks
 all packaged versions against the committed Cargo manifests and writes an index
-only after all six tools validate. Retained origins are never rewritten.
+only after all five tools validate. Retained origins are never rewritten.
 
 Unit tests use synthetic releases/assets and authenticated-IO test doubles. They
 do not replace scoped fix review, affected native Windows regressions, actual

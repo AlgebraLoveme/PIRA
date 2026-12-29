@@ -33,7 +33,7 @@ class RetainedOutcomeTests(unittest.TestCase):
             ("worker_policy_version", 1, ("goal", "resume")),
             ("coordinator_policy_version", 1, ("resume",)),
             *((key, True, ("resume",)) for key in
-              ("inject_review", "inject_implement", "inject_fig", "inject_write")),
+              ("inject_review", "inject_implement", "inject_design", "inject_write")),
             ("task", "changed", ("goal", "clear")),
             ("completion_gate", "changed", ("resume",)),
             ("navigation", "changed", ("resume",)),
@@ -120,7 +120,7 @@ class RetainedOutcomeTests(unittest.TestCase):
         original = state.copy()
         for key in ("creator_main_session_id", "dec_workspace", "ctx_store", "dec_store",
                     "worker_policy_version", "inject_review", "inject_implement", "inject_write",
-                    "inject_fig", "completion_gate"):
+                    "inject_design", "completion_gate"):
             state.pop(key)
         snapshot.write_text(json.dumps(state))
         latest.write_bytes(snapshot.read_bytes())
@@ -133,7 +133,7 @@ class RetainedOutcomeTests(unittest.TestCase):
         for key in ("creator_main_session_id", "ctx_store", "dec_store", "worker_policy_version"):
             self.assertEqual(migrated[key], original[key], key)
         self.assertTrue(migrated["inject_review"] and migrated["inject_implement"])
-        self.assertFalse(migrated["inject_fig"] or migrated["inject_write"])
+        self.assertFalse(migrated["inject_design"] or migrated["inject_write"])
         self.assertEqual(json.loads(snapshot.read_text()), state)
 
     def test_unverified_settlement_never_retains_completed(self):

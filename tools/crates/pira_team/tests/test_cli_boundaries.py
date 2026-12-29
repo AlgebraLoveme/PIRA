@@ -10,7 +10,7 @@ from test_remote_fixture import RemoteFixture
 class CliBoundaryTests(unittest.TestCase):
     def test_local_run_and_resume_keep_flag_looking_task_values(self):
         fixture = TeamFixture(self.addCleanup)
-        flags = ("--inject-write", "--inject-fig")
+        flags = ("--inject-write", "--inject-design")
         for task in ("--allow-subteam", "--host=literal-task"):
             with self.subTest(task=task):
                 result = fixture.launch(task, *flags)
@@ -30,13 +30,13 @@ class CliBoundaryTests(unittest.TestCase):
         for index, task in enumerate(("--allow-subteam", "--host=literal-task")):
             with self.subTest(task=task):
                 result = fixture.invoke("run", *fixture.client_options("boundary-" + str(index)),
-                    "--remote-cwd", fixture.cwd, "--detach", "--inject-write", "--inject-fig",
+                    "--remote-cwd", fixture.cwd, "--detach", "--inject-write", "--inject-design",
                     "--completion-gate", "Report fixture", "--task", task)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 args = fixture.grants("submit")[-1]["args"]
                 self.assertEqual(args[args.index("--task") + 1], task)
                 self.assertIn("--inject-write", args)
-                self.assertIn("--inject-fig", args)
+                self.assertIn("--inject-design", args)
 
 
 if __name__ == "__main__":

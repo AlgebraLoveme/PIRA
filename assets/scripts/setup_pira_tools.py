@@ -29,8 +29,8 @@ import setup_pira_stores as stores
 IS_WINDOWS = os.name == "nt"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SELECTOR_PATH = REPO_ROOT / "tools" / "select_tool_for_platform.py"
-RETIRED_TOOLS = {"pira_codenav"}
-TEAM_CODEX_MIN_VERSION = (0, 166, 0)
+RETIRED_TOOLS = {"pira_codenav", "pira_svg_check"}
+TEAM_CODEX_MIN_VERSION = (0, 179, 0)
 TEAM_CLAUDE_MIN_VERSION = (2, 1, 311)
 CLAUDE_INSTALL_GUIDE = "https://code.claude.com/docs/en/setup"
 CODEX_RELEASE_API = "https://api.github.com/repos/openai/codex/releases/latest"
@@ -273,7 +273,6 @@ def parse_versions(values: list[str] | None) -> dict[str, str]:
         "ctx": "pira_ctx",
         "dec": "pira_dec",
         "nav": "pira_nav",
-        "svg": "pira_svg_check",
         "write": "pira_write_check",
         "team": "pira_team",
     }
@@ -678,13 +677,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--tool",
         action="append",
         dest="tools",
+        choices=["pira_ctx", "pira_dec", "pira_nav", "pira_team", "pira_write_check"],
         help="Install or verify only this released tool; repeatable. Default: all tools.",
     )
     parser.add_argument(
         "--version",
         action="append",
         help=(
-            "Pin one tool as ctx=VERSION, dec=VERSION, nav=VERSION, svg=VERSION, team=VERSION, or write=VERSION; "
+            "Pin one tool as ctx=VERSION, dec=VERSION, nav=VERSION, team=VERSION, or write=VERSION; "
             "repeatable. "
             "Unspecified tools use latest. Exact history begins with cloud releases."
         ),
@@ -1537,6 +1537,7 @@ def check_team_remote_signing(tools: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    requested_versions = parse_versions(args.version)
     if args.reauth and (args.verify or args.codex_login == "skip"):
         raise RuntimeError("--reauth needs normal setup login, not --verify or --codex-login skip")
     use_codex = args.harness != "claude"
@@ -1570,7 +1571,6 @@ def main(argv: list[str] | None = None) -> int:
     platform_key = selector.current_platform()
     tools = selected_tools(index, args.tools)
     check_team_remote_signing(tools)
-    requested_versions = parse_versions(args.version)
     unselected_versions = sorted(set(requested_versions) - set(tools))
     if unselected_versions:
         raise RuntimeError(

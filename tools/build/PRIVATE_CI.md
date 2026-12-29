@@ -29,7 +29,7 @@ normal review and CI holds. Then use the clean canonical PIRA checkout:
 
 ```bash
 python3 -B tools/build/private_ci.py stage-public --test-tool pira_ctx --test-tool pira_team
-# Omit --test-tool only when all six tools actually need this validation.
+# Omit --test-tool only when all five tools actually need this validation.
 ```
 
 The helper requires a clean tracked checkout at the current public PIRA `master`.
@@ -47,7 +47,7 @@ Rust lexical fixtures remain required; existing optional Python parity tests may
 explicitly skip without that oracle. Required ignored inputs still fail. This does
 not authorize adding private development files to public source or publication.
 
-Only the existing `selected()` source/test/dependency allowlist is staged; all six
+Only the existing `selected()` source/test/dependency allowlist is staged; all five
 workspace members remain present for Cargo resolution even with a test subset.
 It excludes stores, credentials, logs, caches, development output and unrelated
 files. Literal Rust includes must resolve inside the snapshot. The SHA-256 manifest
@@ -163,12 +163,8 @@ For exact local artifact checks, `native_ci.py` accepts `PIRA_TEAM_BIN` and
 Explicit unittest names after `native_ci.py` select focused diagnostics after the
 normal platform discovery/imports. With no names, its normal full platform suite still requires both 100-launch cases and
 rejects runtime skips; focused runs do not satisfy that acceptance gate.
-SVG's Linux job
-uses `apt-get download` plus `dpkg-deb --extract` into runner-local temporary storage
-for a DejaVu-only font inventory, without sudo or host-font modification. These CI
-jobs need their normal network dependencies; local helper tests do not. Actual
-Actions execution is a separate maintainer-approved smoke, not part of the
-offline test suite.
+The native jobs need their normal network dependencies. Local helper tests run
+offline. Running Actions requires separate maintainer approval.
 
 The setup snapshot explicitly selects `setup_pira.py`, `setup_pira_tools.py`,
 `setup_pira_stores.py`, `migrate_pira_stores.py`, their four test modules,
@@ -195,20 +191,21 @@ validate those histories.
 ## Current native Team/setup target
 
 Both existing Linux and Windows Team matrix entries provision official stable
-Codex **0.166.0** in `RUNNER_TEMP/pira-team-native-codex`, using the explicit
+Codex **0.179.0** in `RUNNER_TEMP/pira-team-native-codex`, using the explicit
 `provision_codex(..., profile="team")` target. Official release assets and SHA-256:
 
-- `codex-x86_64-unknown-linux-musl.tar.gz`: `a0bf572d2f93f056c6712a6da348e96078dc84f3885fd7be67807ef389cb3978`
-- `codex-x86_64-pc-windows-msvc.exe.zip`: `bf67d9662ed539f305849b74ad6420cc7b23aa2be07753710ca3db9134a0246d`
+- `codex-x86_64-unknown-linux-musl.tar.gz`: `8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74`
+- `codex-x86_64-pc-windows-msvc.exe.zip`: `d82d17aad11c86801df9d00182335bd20e95e6dd412abeef5fde441387e2873d`
 
-These are downloaded from `https://github.com/openai/codex/releases/download/rust-v0.166.0/`.
+Pins match the official [release metadata](https://api.github.com/repos/openai/codex/releases/tags/rust-v0.179.0).
+These are downloaded from `https://github.com/openai/codex/releases/download/rust-v0.179.0/`.
 Linux retains its sole named executable. Windows retains the complete reviewed
 54-entry layout (48 files, six directories), including `bin/codex-exec-server.exe`;
-its exact manifest requires version 0.166.0 and that `execServer` path. All other
+its exact manifest requires version 0.179.0 and that `execServer` path. All other
 inventory, path, mode, manifest, hash, empty-destination and isolation checks remain
 strict. Downloads and individual expanded files remain bounded to **512 MiB**;
 only this current target's aggregate Windows expansion ceiling is **1 GiB**.
-The observed Windows package expands to 615,131,495 bytes, above the old ceiling.
+The observed Windows package expands to 605,811,551 bytes, above the old ceiling.
 
 Each host runs the actual setup `check_team_runtime(["pira_team"], binary)` check
 (stable version, required app-server flags, experimental protocol schema export
@@ -233,7 +230,7 @@ user-approved SHA-256 pins before extracting or executing any binary:
 The default provisioner and `provision-codex` CLI remain historical 0.161.0;
 download, per-file and aggregate extraction bounds remain **512 MiB**. Current
 Team/setup checks do not promote this historical fixture, its format admission,
-retained-history migration guards or receipts to 0.166.0.
+retained-history migration guards or receipts to 0.179.0.
 
 Linux extraction accepts exactly the asset's named executable member. Windows
 extraction accepts the exact 53-entry official 0.161.0 package inventory (47 files,

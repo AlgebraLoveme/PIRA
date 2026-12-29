@@ -216,7 +216,7 @@ pub(super) fn stage(
                 && manifest["worker_policy_version"] == crate::WORKER_POLICY_VERSION
                 && (!options.inject_review || manifest["inject_review"] == true)
                 && (!options.inject_implement || manifest["inject_implement"] == true)
-                && (!options.inject_fig || manifest["inject_fig"] == true)
+                && (!options.inject_design || manifest["inject_design"] == true)
                 && (!options.inject_write || manifest["inject_write"] == true)
         );
     }

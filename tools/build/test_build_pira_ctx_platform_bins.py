@@ -89,11 +89,6 @@ class RustToolsTests(unittest.TestCase):
         self.assertIn('if [[ "${NEEDS_ZIG}" == "true" ]]; then\n            args+=(--bootstrap-zig)\n          fi', text)
         self.assertIn('python3 "${BUILD_SCRIPT}" "${args[@]}"', text)
 
-    def test_configures_pira_svg_check_workspace_tool(self) -> None:
-        builder.configure_tool("pira_svg_check")
-        self.assertEqual(builder.TOOL_NAME, "pira_svg_check")
-        self.assertEqual(builder.TARGETS["windows-x64"].exe_name, "pira_svg_check.exe")
-
     def test_configures_write_checker_and_embedded_inventory(self) -> None:
         builder.configure_tool("pira_write_check")
         self.assertEqual(builder.TOOL_NAME, "pira_write_check")
@@ -113,7 +108,7 @@ class RustToolsTests(unittest.TestCase):
 
     def test_rejects_unsafe_workspace_tool_name(self) -> None:
         with self.assertRaises(builder.BuildError):
-            builder.configure_tool("../pira_svg_check")
+            builder.configure_tool("../pira_ctx")
 
     def test_preserves_rustup_multicall_symlink_name(self) -> None:
         if os.name == "nt":

@@ -150,6 +150,12 @@ jobs:
             cargo test --manifest-path tools/Cargo.toml --locked @packages -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RETAINED_TOOLS -eq '{}') {
+            cargo build --manifest-path tools/Cargo.toml --locked --package pira_team --package pira_dec --package pira_ctx
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -B tools/crates/pira_team/tests/native_ci.py test_service_tier_inheritance test_policy_routes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
   publish:
     name: Publish GitHub Release

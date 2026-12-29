@@ -174,7 +174,7 @@ else:
             def checked(tools, executable):
                 events.append("checked")
                 self.assertEqual(Path(executable).resolve(), binary.resolve())
-                return "codex-cli 0.166.0"
+                return "codex-cli 0.179.0"
             def planned(tools, **kwargs):
                 events.append("planned")
                 self.assertEqual(kwargs["codex_binary"], str(binary.resolve()))
@@ -201,7 +201,7 @@ else:
                 def checked(tools, executable):
                     events.append("checked")
                     self.assertEqual(executable, str(binary.resolve()))
-                    return "codex-cli 0.166.0"
+                    return "codex-cli 0.179.0"
                 def planned(tools, **kwargs):
                     events.append("planned")
                     self.assertEqual(kwargs["codex_binary"], str(binary.resolve()))
@@ -678,7 +678,7 @@ class SetupPiraToolsTests(unittest.TestCase):
                 self.assertEqual(plan.call_args.kwargs["codex_binary"], "fixture-codex" if use_codex else None)
 
     @unittest.skipIf(os.name == "nt", "POSIX execute permission")
-    @patch.object(setup, "prepare_codex_runtime", return_value="codex-cli 0.166.0")
+    @patch.object(setup, "prepare_codex_runtime", return_value="codex-cli 0.179.0")
     def test_nonexecutable_matching_binary_refresh_and_readonly_modes(self, prepared):
         root = Path(setup.os.environ["HOME"])
         binary = setup.executable_path(root / "bin", "pira_ctx")
@@ -706,7 +706,7 @@ class SetupPiraToolsTests(unittest.TestCase):
             fetch.assert_called_once()
             self.assertEqual(binary.stat().st_ino, inode)
 
-    @patch.object(setup, "prepare_codex_runtime", return_value="codex-cli 0.166.0")
+    @patch.object(setup, "prepare_codex_runtime", return_value="codex-cli 0.179.0")
     def test_no_path_skips_all_environment_persistence_and_verification(self, prepared) -> None:
         root = Path(setup.os.environ["HOME"])
         binary = setup.executable_path(root / "bin", "pira_ctx")
@@ -729,7 +729,7 @@ class SetupPiraToolsTests(unittest.TestCase):
         self.assertEqual(list(root.iterdir()), [binary.parent])
 
     @unittest.skipIf(sys.platform == "win32", "Windows Ctx default did not relocate")
-    @patch.object(setup, "prepare_codex_runtime", return_value="codex-cli 0.166.0")
+    @patch.object(setup, "prepare_codex_runtime", return_value="codex-cli 0.179.0")
     def test_standalone_migration_barrier_precedes_profile_and_path_switch(self, prepared) -> None:
         root = Path(setup.os.environ["HOME"])
         source = setup.stores.historical_store_paths("pira_ctx")[0]
@@ -841,12 +841,12 @@ class SetupPiraToolsTests(unittest.TestCase):
         with patch.object(setup, "IS_WINDOWS", True, create=True), \
              patch.object(setup.shutil, "which", side_effect=lambda name: str(native if name == "codex.exe" else shim)) as which, \
              patch.object(setup.subprocess, "run", side_effect=[
-                 subprocess.CompletedProcess([], 0, "codex-cli 0.166.0", ""),
+                 subprocess.CompletedProcess([], 0, "codex-cli 0.179.0", ""),
                  subprocess.CompletedProcess([], 0, "--stdio --strict-config", "")]) as run, \
              patch.object(setup, "check_team_protocol") as protocol:
             self.assertEqual(setup.selected_codex_binary(root), str(native.resolve()))
             self.assertEqual(setup.prepare_team_runtime(["pira_team"], root, "windows-x64",
-                                                        verify=True, dry_run=False), "codex-cli 0.166.0")
+                                                        verify=True, dry_run=False), "codex-cli 0.179.0")
             self.assertEqual([call.args[0][0] for call in run.call_args_list], [str(native.resolve())] * 2)
             protocol.assert_called_once_with(str(native.resolve()))
             self.assertTrue(all(call.args == ("codex.exe",) for call in which.call_args_list))
@@ -925,7 +925,7 @@ class SetupPiraToolsTests(unittest.TestCase):
     def test_codex_version_and_help_failures_preserve_native_diagnostics(self) -> None:
         for first, replies in [
             ("--version", [subprocess.CompletedProcess([], 7, "native output", "native error")]),
-            ("app-server --help", [subprocess.CompletedProcess([], 0, "codex-cli 0.166.0", ""),
+            ("app-server --help", [subprocess.CompletedProcess([], 0, "codex-cli 0.179.0", ""),
                                    subprocess.CompletedProcess([], 7, "native output", "native error")]),
         ]:
             with self.subTest(command=first), patch.object(setup.subprocess, "run", side_effect=replies), \
@@ -938,7 +938,7 @@ class SetupPiraToolsTests(unittest.TestCase):
         def result(text: str, code: int = 0):
             return subprocess.CompletedProcess([], code, text, "")
         with patch.object(setup.shutil, "which", return_value="/test/codex"):
-            for version in ("codex-cli 0.166.0", "codex-cli 0.166.1", "codex-cli 0.166.0+build.1"):
+            for version in ("codex-cli 0.179.0", "codex-cli 0.179.1", "codex-cli 0.179.0+build.1"):
                 with self.subTest(version=version), patch.object(setup.subprocess, "run", side_effect=[
                     result(version), result("--stdio\n--strict-config")]) as run, \
                      patch.object(setup, "check_team_protocol") as protocol:
@@ -947,13 +947,13 @@ class SetupPiraToolsTests(unittest.TestCase):
                     self.assertEqual([c.args[0][1:] for c in run.call_args_list],
                                      [["--version"], ["app-server", "--help"]])
                     self.assertTrue(all(c.kwargs["timeout"] == 10 for c in run.call_args_list))
-            for version in ("codex-cli 0.166.0-beta.1", "unknown"):
+            for version in ("codex-cli 0.179.0-beta.1", "unknown"):
                 with self.subTest(version=version), patch.object(setup.subprocess, "run", return_value=result(version)) as run:
                     with self.assertRaisesRegex(RuntimeError, "Cannot verify a stable Codex version"):
                         setup.check_team_runtime(["pira_team"])
                     self.assertEqual(run.call_count, 1)
             with patch.object(setup.subprocess, "run", side_effect=[
-                result("codex-cli 0.166.0"), result("--stdio-only --strict-config")]):
+                result("codex-cli 0.179.0"), result("--stdio-only --strict-config")]):
                 with self.assertRaisesRegex(RuntimeError, "lacks required options"):
                     setup.check_team_runtime(["pira_team"])
             for failure in (subprocess.TimeoutExpired("codex", 10), OSError("unavailable")):
@@ -965,11 +965,11 @@ class SetupPiraToolsTests(unittest.TestCase):
                     setup.check_team_runtime(["pira_team"])
 
     def test_team_preflight_rejects_older_versions_before_protocol(self):
-        for version in ("codex-cli 0.159.0", "codex-cli 0.165.9"):
+        for version in ("codex-cli 0.159.0", "codex-cli 0.166.0", "codex-cli 0.178.9"):
             with self.subTest(version=version), \
                  patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, version, "")) as run, \
                  patch.object(setup, "check_team_protocol") as protocol:
-                with self.assertRaisesRegex(RuntimeError, r"requires Codex >= 0\.166\.0"):
+                with self.assertRaisesRegex(RuntimeError, r"requires Codex >= 0\.179\.0"):
                     setup.check_team_runtime(["pira_team"], "/test/codex")
                 self.assertEqual(run.call_count, 1)
                 protocol.assert_not_called()
@@ -1018,7 +1018,7 @@ class SetupPiraToolsTests(unittest.TestCase):
                     probe.assert_called_once()
 
     def test_team_protocol_failures_are_actionable(self):
-        results = [subprocess.CompletedProcess([], 0, "codex-cli 0.166.0", ""),
+        results = [subprocess.CompletedProcess([], 0, "codex-cli 0.179.0", ""),
                    subprocess.CompletedProcess([], 0, "--stdio --strict-config", "")]
         for failure in (ValueError("missing method"), subprocess.TimeoutExpired("codex", 10)):
             with patch.object(setup.subprocess, "run", side_effect=results), \
@@ -1046,7 +1046,7 @@ class SetupPiraToolsTests(unittest.TestCase):
         index["tools"]["pira_team"] = {"version": "0.2.0", "binaries": {}}
         with patch.dict(setup.os.environ, {"PIRA_TEAM_DIR": str(Path(setup.os.environ["HOME"]) / "custom-team")}), \
              patch.object(setup, "release_index", return_value=index), \
-             patch.object(setup, "prepare_team_runtime", return_value="codex-cli 0.166.0"), \
+             patch.object(setup, "prepare_team_runtime", return_value="codex-cli 0.179.0"), \
              patch.object(setup, "ensure_team_auth", side_effect=RuntimeError("login missing")) as auth, \
              patch.object(setup, "download_binary") as download:
             with self.assertRaisesRegex(RuntimeError, "login missing"):
@@ -1091,7 +1091,7 @@ class SetupPiraToolsTests(unittest.TestCase):
             if extra is not None:
                 tar.addfile(extra, io.BytesIO(b"x" * extra.size))
         data = archive.getvalue()
-        metadata = {"tag_name": "rust-v0.166.0", "draft": False, "prerelease": False,
+        metadata = {"tag_name": "rust-v0.179.0", "draft": False, "prerelease": False,
                     "assets": [{"name": f"codex-package-{setup.CODEX_TARGETS[platform]}.tar.gz",
                                 "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()}]}
         return data, json.dumps(metadata).encode()
@@ -1104,7 +1104,7 @@ class SetupPiraToolsTests(unittest.TestCase):
                 root = Path(tmp) / "bin"
                 with patch.object(setup, "request_bytes", return_value=metadata), \
                      patch.object(setup, "urlopen", return_value=response), \
-                     patch.object(setup, "check_team_runtime", return_value="codex-cli 0.166.0"):
+                     patch.object(setup, "check_team_runtime", return_value="codex-cli 0.179.0"):
                     installed = setup.install_codex(root, platform)
                     self.assertEqual(installed.read_bytes(), b"fixture")
                     self.assertTrue((root / setup.CODEX_PACKAGE_DIR / "codex-package.json").exists())
@@ -1144,7 +1144,7 @@ class SetupPiraToolsTests(unittest.TestCase):
     def test_codex_release_validation_and_failed_probe_do_not_publish(self) -> None:
         data, encoded = self.codex_package("linux-x64")
         original = json.loads(encoded)
-        for changed in ({"prerelease": True}, {"draft": True}, {"tag_name": "rust-v0.166.0-beta"},
+        for changed in ({"prerelease": True}, {"draft": True}, {"tag_name": "rust-v0.179.0-beta"},
                         {"assets": []}, {"assets": [{**original["assets"][0], "digest": "missing"}]}):
             with tempfile.TemporaryDirectory() as tmp, \
                  patch.object(setup, "request_bytes", return_value=json.dumps({**original, **changed}).encode()), \
@@ -1364,32 +1364,124 @@ class SetupPiraToolsTests(unittest.TestCase):
             request.call_args.args[0],
         )
 
-    def test_version_help_lists_write_alias(self) -> None:
-        self.assertIn("write=VERSION", setup.build_parser().format_help())
+    def test_version_help_lists_only_active_aliases(self) -> None:
+        help_text = setup.build_parser().format_help()
+        for alias in ("ctx", "dec", "nav", "team", "write"):
+            self.assertIn(alias + "=VERSION", help_text)
+        self.assertNotIn("svg", help_text)
+
+    def test_retired_checker_versions_are_rejected(self) -> None:
+        for name in ("svg", "pira_svg_check"):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "unknown versioned tool"):
+                setup.parse_versions([name + "=0.1.0"])
+
+    def test_old_release_does_not_reactivate_retired_checker(self) -> None:
+        active = ["pira_ctx", "pira_dec", "pira_nav", "pira_team", "pira_write_check"]
+        index = self.index()
+        index["tools"] = {name: {} for name in [*active, "pira_svg_check", "pira_codenav"]}
+        self.assertEqual(setup.selected_tools(index, None), active)
+        with self.assertRaisesRegex(RuntimeError, "requested tool is not released"):
+            setup.selected_tools(index, ["pira_svg_check"])
+
+    def test_retired_cli_selection_fails_before_runtime_or_release_lookup(self) -> None:
+        for flags in (["--tool", "pira_svg_check"], ["--version", "svg=0.1.0"],
+                      ["--version", "pira_svg_check=0.1.0"]):
+            with self.subTest(flags=flags), patch.object(setup, "release_index") as release, \
+                 patch.object(setup, "prepare_claude_runtime") as runtime:
+                with self.assertRaises((RuntimeError, SystemExit)):
+                    setup.main(["--include", "ClaudeCode", *flags])
+                release.assert_not_called()
+                runtime.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "executes disposable POSIX release fixtures")
+    def test_five_tool_fresh_refresh_and_historical_pins_preserve_user_files(self) -> None:
+        active = ["pira_ctx", "pira_dec", "pira_nav", "pira_team", "pira_write_check"]
+        platform_key = setup.load_selector().current_platform()
+        for update in (False, True):
+            for pinned in (False, True):
+                with self.subTest(update=update, pinned=pinned), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    install = root / "bin"
+                    install.mkdir()
+                    keep = install / "unrelated"
+                    keep.write_bytes(b"user-owned")
+                    retired = install / "pira_svg_check"
+                    retired.symlink_to(keep)
+                    retired_exe = install / "pira_svg_check.exe"
+                    retired_exe.write_bytes(b"old checker retained by user")
+                    payloads = {}
+                    def make_index(tag, version, historical=False):
+                        index = self.index(platform_key)
+                        index["tag"] = tag
+                        index["tools"] = {}
+                        for name in active:
+                            data = ("#!/bin/sh\nprintf '%s\\n' '" + name + " " + version + "'\n").encode()
+                            compressed = gzip.compress(data, mtime=0)
+                            asset = f"{name}-{version}-{platform_key}.gz"
+                            payloads[asset] = compressed
+                            index["tools"][name] = {"version": version, "binaries": {platform_key: {
+                                "asset": asset, "compression": "gzip", "asset_sha256": hashlib.sha256(compressed).hexdigest(),
+                                "asset_size": len(compressed), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}}}
+                        if historical:
+                            index["tools"]["pira_svg_check"] = {"version": "0.1.0", "binaries": {}}
+                        return index
+                    latest = make_index("pira-tools-current", "2.0.0")
+                    historical = make_index("pira-tools-old", "1.0.0", historical=True)
+                    if update:
+                        for name in active:
+                            (install / name).write_bytes(b"previous release")
+                    expected_version = "1.0.0" if pinned else "2.0.0"
+                    def request(url, destination, **kwargs):
+                        destination.write_bytes(payloads[url.rsplit("/", 1)[-1]])
+                    args = ["--install-dir", str(install), "--no-path"]
+                    if pinned:
+                        for name in active:
+                            args.extend(["--version", name + "=1.0.0"])
+                    with patch.object(setup, "release_index", side_effect=lambda tag=None: historical if tag else latest), \
+                         patch.object(setup, "request_bytes", return_value=json.dumps([{
+                             "tag_name": historical["tag"], "assets": [{"name": asset} for asset in payloads if "-1.0.0-" in asset]
+                         }]).encode()), \
+                         patch.object(setup, "request_to_path", side_effect=request) as download, \
+                         patch.object(setup, "prepare_codex_runtime"), patch.object(setup, "selected_codex_binary", return_value=None), \
+                         patch.object(setup, "ensure_team_auth"), patch.object(setup, "ensure_path") as path:
+                        self.assertEqual(setup.main(args), 0)
+                        self.assertEqual(download.call_count, 5)
+                        for name in active:
+                            self.assertEqual(setup.direct_version(install / name), name + " " + expected_version)
+                        before = {p.name: p.read_bytes() for p in install.iterdir()}
+                        download.reset_mock()
+                        for mode in ([], ["--verify"], ["--dry-run"]):
+                            self.assertEqual(setup.main([*args, *mode]), 0)
+                        download.assert_not_called()
+                        path.assert_not_called()
+                    self.assertEqual({p.name: p.read_bytes() for p in install.iterdir()}, before)
+                    self.assertTrue(retired.is_symlink())
+                    self.assertEqual(keep.read_bytes(), b"user-owned")
+                    self.assertEqual(retired_exe.read_bytes(), b"old checker retained by user")
 
     def test_parses_per_tool_versions(self) -> None:
         self.assertEqual(
             setup.parse_versions(
-                ["ctx=1.6.0", "pira_nav=0.11.0", "svg=0.1.0", "team=0.2.0", "write=0.1.0"]
+                ["ctx=1.6.0", "dec=0.2.0", "pira_nav=0.11.0", "team=0.2.0", "write=0.1.0"]
             ),
             {
                 "pira_ctx": "1.6.0",
                 "pira_nav": "0.11.0",
-                "pira_svg_check": "0.1.0",
+                "pira_dec": "0.2.0",
                 "pira_team": "0.2.0",
                 "pira_write_check": "0.1.0",
             },
         )
 
     def test_selector_accepts_checkers_and_rejects_unsafe_names(self) -> None:
-        for tool in ("pira_svg_check", "pira_write_check"):
+        for tool in ("pira_write_check",):
             selector = setup.load_selector()
             self.assertEqual(selector.validate_tool_name(tool), tool)
             with self.assertRaises(selector.SelectionError):
                 selector.validate_tool_name("../" + tool)
 
     def test_selector_installs_checker_bytes_and_replaces_alternate_name(self) -> None:
-        for tool, platform_key, suffix in (("pira_svg_check", "linux-x64", ""),
+        for tool, platform_key, suffix in (("pira_write_check", "linux-x64", ""),
                                            ("pira_write_check", "windows-x64", ".exe")):
             selector = setup.load_selector()
             with self.subTest(tool=tool, platform=platform_key), tempfile.TemporaryDirectory() as temporary:
@@ -1483,7 +1575,7 @@ class SetupPiraToolsTests(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"outside executable")
 
     def test_selection_includes_available_checkers(self) -> None:
-        for tool in ("pira_svg_check", "pira_write_check"):
+        for tool in ("pira_write_check",):
             index = self.index()
             index["tools"][tool] = {
                 "version": "0.1.0",
@@ -1683,7 +1775,7 @@ class CodexPreparationTests(unittest.TestCase):
         self.assertEqual(tools, ["pira_team"])
         if not Path(executable).is_file() or Path(executable).read_bytes() != b"compatible":
             raise RuntimeError("incompatible native version/protocol")
-        return "codex-cli 0.166.0"
+        return "codex-cli 0.179.0"
 
     def install_package(self, install, platform):
         return self.package_at(install, platform=platform)
@@ -1696,7 +1788,7 @@ class CodexPreparationTests(unittest.TestCase):
         self.external.parent.mkdir(); self.external.write_bytes(b"compatible")
         with patch.object(setup, "install_codex") as install:
             for options in ({}, {"verify": True}, {"dry_run": True}, {"verify": True, "dry_run": True}):
-                self.assertEqual(self.prepare(**options), "codex-cli 0.166.0")
+                self.assertEqual(self.prepare(**options), "codex-cli 0.179.0")
                 self.assertEqual(setup.selected_codex_binary(self.install), str(self.external.resolve()))
                 self.assertFalse(self.package.exists())
                 self.assertEqual(os.environ["PATH"], "")
@@ -1709,14 +1801,14 @@ class CodexPreparationTests(unittest.TestCase):
                 self.prepare(verify=True)
             self.assertIsNone(self.prepare(dry_run=True))
             install.assert_not_called(); self.assertEqual(list(self.install.iterdir()), [])
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
             selected = setup.selected_codex_binary(self.install)
             self.assertEqual(Path(selected).parent, self.package / "bin")
             self.assertEqual((self.package / "selected").read_bytes(), b"managed-v1\n")
             self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(self.package / "bin"))
             before = {p.relative_to(self.package): p.read_bytes() for p in self.package.rglob("*") if p.is_file()}
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
-            self.assertEqual(self.prepare(verify=True), "codex-cli 0.166.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
+            self.assertEqual(self.prepare(verify=True), "codex-cli 0.179.0")
             install.assert_called_once_with(self.install, self.platform)
             self.assertEqual(before, {p.relative_to(self.package): p.read_bytes() for p in self.package.rglob("*") if p.is_file()})
 
@@ -1730,7 +1822,7 @@ class CodexPreparationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "incompatible native"):
                 self.prepare(verify=True)
             self.assertIsNone(self.prepare(dry_run=True)); install.assert_not_called()
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
             self.assertEqual(setup.selected_codex_binary(self.install),
                              str(setup.executable_path(self.package / "bin", "codex").resolve()))
             self.assertEqual(os.environ["CODEX_HOME"], str(home))
@@ -1741,7 +1833,7 @@ class CodexPreparationTests(unittest.TestCase):
         self.external.parent.mkdir(); self.external.write_bytes(b"old")
         binary = self.package_at(self.install)
         with patch.object(setup, "install_codex") as install:
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
             install.assert_not_called()
         self.assertEqual(setup.selected_codex_binary(self.install), str(binary.resolve()))
 
@@ -1753,8 +1845,8 @@ class CodexPreparationTests(unittest.TestCase):
         previous = self.package.with_name(self.package.name + ".backup-1")
         previous.mkdir(); (previous / "sentinel").write_bytes(b"earlier-backup")
         with patch.object(setup, "install_codex", side_effect=self.install_package) as install:
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
             install.assert_called_once()
         backup = self.package.with_name(self.package.name + ".backup-2")
         self.assertEqual((backup / "bin" / binary.name).read_bytes(), b"old")
@@ -1770,7 +1862,7 @@ class CodexPreparationTests(unittest.TestCase):
         with patch.object(setup, "install_codex", side_effect=self.install_package) as install:
             with self.assertRaisesRegex(RuntimeError, "incompatible native"):
                 self.prepare(verify=True)
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
             install.assert_called_once()
         self.assertEqual(setup.selected_codex_binary(self.install), str(binary.resolve()))
 
@@ -1795,7 +1887,7 @@ class CodexPreparationTests(unittest.TestCase):
         self.assertEqual((failed / "bin" / binary.name).read_bytes(), b"compatible")
         self.assertEqual(os.environ["PATH"], "")
         with patch.object(setup, "install_codex", side_effect=self.install_package):
-            self.assertEqual(self.prepare(), "codex-cli 0.166.0")
+            self.assertEqual(self.prepare(), "codex-cli 0.179.0")
         self.assertTrue(failed.is_dir())
 
     def test_failed_download_or_publication_restores_old_package(self):

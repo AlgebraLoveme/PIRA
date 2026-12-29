@@ -12,6 +12,8 @@ if "generate-json-schema" in sys.argv:
     write_schemas(output, json.loads(Path(__file__).with_name("fixture-contract.json").read_text()))
     raise SystemExit(0)
 
+assert any(sys.argv[i:i + 2] == ["--enable", "step_model_switching"] for i in range(len(sys.argv)))
+
 # A failed assertion in the Rust driver must not leave an indefinite peer.
 watchdog = threading.Timer(20, lambda: os._exit(10))
 watchdog.daemon = True
@@ -54,7 +56,7 @@ for line in sys.stdin:
             (root / "pending-tier").write_text("awaiting natural turn completion without ack")
             continue
         if updates == 2:
-            response["error"] = {"code": -32602, "message": "fixture tier rejection"}
+            response["error"] = {"code": -32600, "message": "turn settings updates require the step_model_switching feature"}
         else:
             response["result"] = {"status": {3: "targetUnavailable", 4: "unrecognized"}.get(updates, "applied")}
     else:

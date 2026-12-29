@@ -32,15 +32,15 @@ extern "C" fn cancel_worker(_: libc::c_int) {
     CANCELLED.store(true, Ordering::SeqCst);
 }
 
-const WORKER_POLICY_VERSION: u64 = 21;
-const COORDINATOR_POLICY_VERSION: u64 = 22;
+const WORKER_POLICY_VERSION: u64 = 23;
+const COORDINATOR_POLICY_VERSION: u64 = 23;
 
 pub const POLICY: &str = include_str!("docs/main.md");
 const IMPLEMENTATION_POLICY: &str = include_str!("docs/implementation.md");
 const REVIEW_POLICY: &str = include_str!("docs/review.md");
 const WRITING_POLICY: &str = include_str!("../../../modules/SCIENTIFIC_WRITING.md");
 const WRITING_APPLICATION: &str = include_str!("docs/writing_application.md");
-const FIGURE_POLICY: &str = include_str!("../../../modules/PUBLIC_FIGURE_STYLE.md");
+const DESIGN_POLICY: &str = include_str!("../../../modules/DESIGN.md");
 
 struct Options {
     cwd: PathBuf,
@@ -57,7 +57,7 @@ struct Options {
     completion_gate: String,
     inject_review: bool,
     inject_implement: bool,
-    inject_fig: bool,
+    inject_design: bool,
     inject_write: bool,
     allow_subteam: bool,
     authentication: authentication::Authentication,
@@ -152,7 +152,7 @@ fn parse_using(
     let mut label = None;
     let mut inject_review = None;
     let mut inject_implement = None;
-    let mut inject_fig = None;
+    let mut inject_design = None;
     let mut inject_write = None;
     let mut allow_subteam = None;
     let mut code_review = None;
@@ -188,7 +188,7 @@ fn parse_using(
             Some(cli::Flag::InjectReview) => Some((&mut inject_review, "--inject-review")),
             Some(cli::Flag::InjectImplement) => Some((&mut inject_implement, "--inject-implement")),
             Some(cli::Flag::InjectWrite) => Some((&mut inject_write, "--inject-write")),
-            Some(cli::Flag::InjectFig) => Some((&mut inject_fig, "--inject-fig")),
+            Some(cli::Flag::InjectDesign) => Some((&mut inject_design, "--inject-design")),
             Some(cli::Flag::AllowSubteam) => Some((&mut allow_subteam, "--allow-subteam")),
             Some(cli::Flag::AllowFix) => Some((&mut allow_fix, "--allow-fix")),
             Some(cli::Flag::CodeReview) => Some((&mut code_review, "--code-review")),
@@ -242,12 +242,20 @@ fn parse_using(
     let completion_gate = completion_gate(gate)?;
     let task = task_input(task, task_file, None)?;
     let store = store.map(Ok).unwrap_or_else(storage::default_root)?;
-    let (model, effort, profile_sources, execution) = profile::resolve_with_store(
-        model,
-        effort,
-        parent().map_err(|e| format!("cannot inherit verified caller execution/profile: {e}"))?,
-        &store,
-    )?;
+    let parent =
+        parent().map_err(|e| format!("cannot inherit verified caller execution/profile: {e}"))?;
+    let caller_tier = parent["service_tier"]
+        .as_str()
+        .and_then(|value| profile::service_tier::Tier::parse(value).ok());
+    let (model, effort, profile_sources, execution) =
+        profile::resolve_with_store(model, effort, parent, &store)?;
+    let service_tier = service_tier.unwrap_or_else(|| {
+        if harness::Harness::for_model(&model) == harness::Harness::Codex {
+            caller_tier.unwrap_or(profile::service_tier::Tier::Standard)
+        } else {
+            profile::service_tier::Tier::Standard
+        }
+    });
     if task.trim().is_empty() {
         return Err("task must be nonempty".into());
     }
@@ -275,7 +283,7 @@ fn parse_using(
         model,
         effort,
         profile_sources,
-        service_tier: service_tier.unwrap_or(profile::service_tier::Tier::Standard),
+        service_tier,
         execution,
         task,
         label,
@@ -284,7 +292,7 @@ fn parse_using(
         completion_gate,
         inject_review: inject_review.unwrap_or(false),
         inject_implement: inject_implement.unwrap_or(false),
-        inject_fig: inject_fig.unwrap_or(false),
+        inject_design: inject_design.unwrap_or(false),
         inject_write: inject_write.unwrap_or(false),
         allow_subteam: allow_subteam.unwrap_or(false),
         authentication: authentication::Authentication::Caller,
@@ -492,7 +500,7 @@ mod tests {
             for (bit, flag) in [
                 "--inject-review",
                 "--inject-implement",
-                "--inject-fig",
+                "--inject-design",
                 "--inject-write",
             ]
             .iter()
@@ -505,7 +513,7 @@ mod tests {
             let options = options(&args).unwrap();
             assert_eq!(options.inject_review, mask & 1 != 0);
             assert_eq!(options.inject_implement, mask & 2 != 0);
-            assert_eq!(options.inject_fig, mask & 4 != 0);
+            assert_eq!(options.inject_design, mask & 4 != 0);
             assert_eq!(options.inject_write, mask & 8 != 0);
         }
         assert_eq!(
@@ -571,7 +579,7 @@ mod tests {
         ] {
             assert!(safety.contains(expected), "{expected}");
         }
-        assert_eq!(WORKER_POLICY_VERSION, 21);
+        assert_eq!(WORKER_POLICY_VERSION, 23);
         assert!(!IMPLEMENTATION_POLICY.contains("exact prefix `Safety:`"));
     }
 

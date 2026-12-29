@@ -15,7 +15,8 @@ OPTIONS
   --model MODEL          Override the worker model independently of effort.
   --effort EFFORT        none|minimal|low|medium|high|xhigh|max|ultra.
   --service-tier standard|fast
-                         New runs default to standard.
+                         Override the caller's Fast setting. Without a verified
+                         preference, new workers default to standard.
   --label LABEL          Attach a session-scoped bookmark; also --label=LABEL.
   --output artifact|answer
                          Default artifact: JSON receipt. answer: exact handoff bytes.
@@ -25,7 +26,7 @@ OPTIONS
   --columns JSON_ARRAY   Ordered CSV headers, requires --format csv.
   --inject-review        Add review guidance.
   --inject-implement     Add implementation guidance.
-  --inject-fig           Add public figure guidance.
+  --inject-design        Add visual and audiovisual design guidance.
   --inject-write         Add scientific-writing guidance.
   --allow-subteam        Root-only grant for one coordinator level.
   --navigation nav|shell Default nav; shell is deprecated. Ctx/Nav/Dec stay injected.
@@ -138,7 +139,7 @@ OPTIONS
                         Override retained tier.
   --output artifact|answer
                         Override retained output mode.
-  --inject-review, --inject-implement, --inject-fig, --inject-write
+  --inject-review, --inject-implement, --inject-design, --inject-write
                         Add missing guidance, preserving retained selections.
   --allow-subteam       Explicit root grant for one coordinator level.
   --allow-fix           Deprecated compatibility continuation task; requires a gate.
@@ -602,7 +603,7 @@ unrepresentable permissions fail closed. Team does not broaden caller permission
 Full access does not expand task ownership. No rollback/merge is automatic.
 
 Workers always receive main Ctx/Nav/Dec guidance. Optional review, implementation,
-figure, and writing guidance are independent; inject only what the task requires.
+design, and writing guidance are independent; inject only what the task requires.
 Flags grant no edit authority. Review protects source, tests, configuration, docs,
 lockfiles, and expected outputs. Build outputs, authorized caches, scratch, and
 managed handoffs remain permitted. Implementation authorizes only owned files.
@@ -700,7 +701,8 @@ OPTIONS
   --detach                 Run/resume return durable acceptance before completion.
   --allow-subteam          Root grant for a host-local coordinator tree.
   --service-tier standard|fast
-                           New runs default standard; resumes retain selection.
+                           New Codex runs inherit the caller's Fast setting;
+                           otherwise standard. Resumes retain their selection.
 
 With working SSH, an installed compatible PIRA Team and logged-in server Codex,
 automatic mode discovers Team on PATH or ~/.local/bin, then uses installed Rust

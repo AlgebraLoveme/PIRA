@@ -668,8 +668,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         help=(
-            "Pin a native tool as ctx=VERSION, dec=VERSION, nav=VERSION, or "
-            "svg=VERSION or team=VERSION; repeatable."
+            "Pin a native tool as ctx=VERSION, dec=VERSION, nav=VERSION, "
+            "team=VERSION, or write=VERSION; repeatable."
         ),
     )
     parser.add_argument("--execution-mode", choices=["ask", "safe", "soft-safe", "keep"], default="ask")
@@ -734,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Dry run:    {state.dry_run}")
 
     try:
+        tool_setup.parse_versions(args.tools_version)
         if args.harness != "claude":
             runtime = tool_setup.prepare_codex_runtime(
                 native_install_dir, tool_setup.load_selector().current_platform(),

@@ -702,6 +702,11 @@ class TeamTests(unittest.TestCase):
                        "- Judge each passage", "- Do not narrate routine"):
             rule = next(line for line in main.splitlines() if line.startswith(prefix))
             self.assertIn(rule, worker)
+        for prefix in ("- When writing or revising instructions", "- Check whether each condition",
+                       "- Make instructions usable",
+                       "- Before changing instructions after a failure"):
+            rule = next(line[2:] for line in main.splitlines() if line.startswith(prefix))
+            self.assertIn(rule, worker.splitlines())
 
     def test_injects_exact_technical_and_tool_guidance(self):
         result = self.launch("review", "--inject-review", "--inject-implement")
@@ -1080,9 +1085,9 @@ class TeamTests(unittest.TestCase):
 
     def test_guidance_selection_and_additive_resume(self):
         for flags in ((), ("--inject-review",), ("--inject-implement",), ("--inject-review", "--inject-implement"),
-                      ("--inject-fig",), ("--inject-review", "--inject-fig"),
-                      ("--inject-implement", "--inject-fig"),
-                      ("--inject-review", "--inject-implement", "--inject-fig")):
+                      ("--inject-design",), ("--inject-review", "--inject-design"),
+                      ("--inject-implement", "--inject-design"),
+                      ("--inject-review", "--inject-implement", "--inject-design")):
             with self.subTest(flags=flags):
                 result = self.launch("Assess assigned artifact", *flags)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1091,46 +1096,46 @@ class TeamTests(unittest.TestCase):
                 prefix = (run / "policy.md").read_text(encoding="utf-8")
                 self.assertEqual("# Review\n" in prefix, "--inject-review" in flags)
                 self.assertEqual("# Implementation\n" in prefix, "--inject-implement" in flags and "--inject-review" not in flags)
-                figure = (Path(__file__).resolve().parents[4] / "modules/PUBLIC_FIGURE_STYLE.md").read_text(encoding="utf-8")
-                self.assertEqual(figure in prefix, "--inject-fig" in flags)
+                design = (Path(__file__).resolve().parents[4] / "modules/DESIGN.md").read_text(encoding="utf-8")
+                self.assertEqual(design in prefix, "--inject-design" in flags)
                 initial = self.metadata(receipt)
-                self.assertEqual(initial["inject_fig"], "--inject-fig" in flags)
+                self.assertEqual(initial["inject_design"], "--inject-design" in flags)
                 staged = "--inject-review" in flags and "--inject-implement" in flags
                 self.assertEqual(initial.get("stage"), "implementation" if staged else None)
                 state = json.loads((run / "codex-home/fixture-state.json").read_text(encoding="utf-8"))
                 self.assertEqual(len(state["turn_details"]), 2 if staged else 1)
                 for index, turn in enumerate(state["turn_details"]):
-                    self.assertEqual(figure in turn["policy"] + turn["phase"], "--inject-fig" in flags)
+                    self.assertEqual(design in turn["policy"] + turn["phase"], "--inject-design" in flags)
                     self.assertIn("The assignment defines authority", turn["policy"])
                     if staged and index == 0:
                         self.assertIn("Do not edit project source, tests, configuration", turn["phase"])
                     else:
                         self.assertIn("Edit authority comes from the assigned task", turn["phase"])
-                resumed = self.access("resume", receipt["run_id"], "--inject-review", "--inject-implement", "--inject-fig")
+                resumed = self.access("resume", receipt["run_id"], "--inject-review", "--inject-implement", "--inject-design")
                 self.assertEqual(resumed.returncode, 0, resumed.stderr)
                 latest = Path(json.loads(resumed.stdout)["handoff_path"]).parent.parent
                 self.assertEqual((latest / "policy.md").read_text(encoding="utf-8"), prefix)
                 phase = (latest / "phase.md").read_text(encoding="utf-8")
                 self.assertEqual("# Review\n" in phase, "--inject-review" not in flags)
                 self.assertEqual("# Implementation\n" in phase, "--inject-implement" not in flags)
-                self.assertEqual(figure in phase, "--inject-fig" not in flags)
+                self.assertEqual(design in phase, "--inject-design" not in flags)
                 updated = self.metadata(json.loads(resumed.stdout))
-                self.assertTrue(updated["inject_fig"])
+                self.assertTrue(updated["inject_design"])
                 self.assertEqual(updated.get("stage"), initial.get("stage"))
                 again = self.access("resume", receipt["run_id"])
                 self.assertEqual(again.returncode, 0, again.stderr)
                 phase = (Path(json.loads(again.stdout)["handoff_path"]).parent.parent / "phase.md").read_text(encoding="utf-8")
                 self.assertNotIn("# Review\n", phase)
                 self.assertNotIn("# Implementation\n", phase)
-                self.assertNotIn("# PUBLIC_FIGURE_STYLE\n", phase)
-        for flag in ("--inject-review", "--inject-implement", "--inject-fig"):
+                self.assertNotIn("# DESIGN\n", phase)
+        for flag in ("--inject-review", "--inject-implement", "--inject-design"):
             self.assertNotEqual(self.launch("review", flag, flag).returncode, 0)
             before = (run / "manifest.json").read_bytes()
             self.assertNotEqual(self.access("resume", receipt["run_id"], flag, flag).returncode, 0)
             self.assertEqual((run / "manifest.json").read_bytes(), before)
 
-    def test_figure_guidance_missing_in_old_manifests_is_not_implied(self):
-        for version in (5, 16):
+    def test_design_guidance_missing_in_old_manifests_is_not_implied(self):
+        for version in (5, 16, 22):
             with self.subTest(version=version):
                 result = self.launch("Assess artifact")
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1138,64 +1143,64 @@ class TeamTests(unittest.TestCase):
                 run = Path(receipt["run_root"])
                 path = run / "manifest.json"
                 manifest = json.loads(path.read_text())
-                manifest.pop("inject_fig")
+                manifest.pop("inject_design")
                 manifest["worker_policy_version"] = version
                 write_settled_manifest(path, manifest)
                 prefix = (run / "policy.md").read_bytes()
-                for flags, retained in (((), False), (("--inject-fig",), True), ((), True)):
+                for flags, retained in (((), False), (("--inject-design",), True), ((), True)):
                     resumed = self.access("resume", receipt["run_id"], *flags)
                     self.assertEqual(resumed.returncode, 0, resumed.stderr)
                     latest = Path(json.loads(resumed.stdout)["handoff_path"]).parent.parent
                     self.assertEqual((latest / "policy.md").read_bytes(), prefix)
-                    self.assertEqual("# PUBLIC_FIGURE_STYLE\n" in (latest / "phase.md").read_text(), bool(flags))
-                    self.assertEqual(json.loads(path.read_text())["inject_fig"], retained)
+                    self.assertEqual("# DESIGN\n" in (latest / "phase.md").read_text(), bool(flags))
+                    self.assertEqual(json.loads(path.read_text())["inject_design"], retained)
 
-    def test_figure_guidance_not_acknowledged_is_not_marked_received(self):
+    def test_design_guidance_not_acknowledged_is_not_marked_received(self):
         wire = ResumePeer(self)
         first = self.launch("Assess artifact")
         self.assertEqual(first.returncode, 0, first.stderr)
         receipt = json.loads(first.stdout)
         run = Path(receipt["run_root"])
         self.env["TEAM_BAD_PERMISSION"] = "1"
-        failed = self.access("resume", receipt["run_id"], "--inject-fig")
+        failed = self.access("resume", receipt["run_id"], "--inject-design")
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("Codex did not confirm", failed.stderr)
-        self.assertFalse(json.loads((run / "manifest.json").read_text())["inject_fig"])
+        self.assertFalse(json.loads((run / "manifest.json").read_text())["inject_design"])
         assert_bad_resume_reply(self, wire, run)
         self.env.pop("TEAM_BAD_PERMISSION")
         assert_no_implicit_replay(self, wire, self.access, run)
         resumed = self.access("resume", run.name, "--task", "explicit recovery", "--completion-gate", "Report checks")
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         latest = Path(json.loads(resumed.stdout)["handoff_path"]).parent.parent
-        self.assertNotIn("# PUBLIC_FIGURE_STYLE\n", (latest / "phase.md").read_text())
+        self.assertNotIn("# DESIGN\n", (latest / "phase.md").read_text())
         turn = json.loads((run / "codex-home/fixture-state.json").read_text())["turn_details"][-1]
-        self.assertNotIn("# PUBLIC_FIGURE_STYLE\n", turn["phase"])
-        self.assertFalse(self.metadata(receipt)["inject_fig"])
-        retried = self.access("resume", run.name, "--inject-fig")
+        self.assertNotIn("# DESIGN\n", turn["phase"])
+        self.assertFalse(self.metadata(receipt)["inject_design"])
+        retried = self.access("resume", run.name, "--inject-design")
         self.assertEqual(retried.returncode, 0, retried.stderr)
         latest = Path(json.loads(retried.stdout)["handoff_path"]).parent.parent
-        self.assertIn("# PUBLIC_FIGURE_STYLE\n", (latest / "phase.md").read_text())
+        self.assertIn("# DESIGN\n", (latest / "phase.md").read_text())
         turn = json.loads((run / "codex-home/fixture-state.json").read_text())["turn_details"][-1]
-        self.assertIn("# PUBLIC_FIGURE_STYLE\n", turn["phase"])
-        self.assertTrue(self.metadata(receipt)["inject_fig"])
+        self.assertIn("# DESIGN\n", turn["phase"])
+        self.assertTrue(self.metadata(receipt)["inject_design"])
 
-    def test_figure_guidance_acknowledged_before_failed_turn_is_retained(self):
+    def test_design_guidance_acknowledged_before_failed_turn_is_retained(self):
         first = self.launch("Assess artifact")
         self.assertEqual(first.returncode, 0, first.stderr)
         receipt = json.loads(first.stdout)
         run = Path(receipt["run_root"])
         self.env["TEAM_PARTIAL_FAILURE"] = "before-rpc-error"
-        failed = self.access("resume", receipt["run_id"], "--inject-fig")
+        failed = self.access("resume", receipt["run_id"], "--inject-design")
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("fixture turn/start error", failed.stderr)
         manifest = json.loads((run / "manifest.json").read_text())
-        self.assertTrue(manifest["inject_fig"])
-        self.assertIn("# PUBLIC_FIGURE_STYLE\n", manifest["phase_instructions"])
+        self.assertTrue(manifest["inject_design"])
+        self.assertIn("# DESIGN\n", manifest["phase_instructions"])
         self.env.pop("TEAM_PARTIAL_FAILURE")
         resumed = self.access("resume", receipt["run_id"])
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         latest = Path(json.loads(resumed.stdout)["handoff_path"]).parent.parent
-        self.assertNotIn("# PUBLIC_FIGURE_STYLE\n", (latest / "phase.md").read_text())
+        self.assertNotIn("# DESIGN\n", (latest / "phase.md").read_text())
 
     def test_fix_needs_no_prior_review_marker(self):
         first = self.launch("Review assigned module only")
@@ -1299,7 +1304,7 @@ class TeamTests(unittest.TestCase):
         run = Path(first["run_root"])
         manifest = run / "manifest.json"
         state = json.loads(manifest.read_text())
-        state["worker_policy_version"] = 20
+        state["worker_policy_version"] = 21
         write_settled_manifest(manifest, state)
         prefix = (run / "policy.md").read_bytes()
         for migrated in (True, False):
@@ -1309,7 +1314,8 @@ class TeamTests(unittest.TestCase):
             self.assertEqual((latest / "policy.md").read_bytes(), prefix)
             self.assertEqual("# Technical artifact worker" in (latest / "phase.md").read_text(), migrated)
             self.assertEqual((latest / "phase.md").read_text().count("Structural inventories are native by default"), 1 if migrated else 0)
-            self.assertEqual(json.loads(manifest.read_text())["worker_policy_version"], 21)
+            self.assertEqual((latest / "phase.md").read_text().count("first identify the full range of cases"), 1 if migrated else 0)
+            self.assertEqual(json.loads(manifest.read_text())["worker_policy_version"], 23)
 
     def test_version_six_policy_gets_new_rules_once_without_adding_phases(self):
         first = json.loads(self.launch("review").stdout)
@@ -1357,7 +1363,7 @@ class TeamTests(unittest.TestCase):
             self.assertEqual((latest / "policy.md").read_bytes(), prefix)
             self.assertEqual(policy.read_bytes(), prefix)
             updated = json.loads(manifest.read_text())
-            self.assertEqual(updated["worker_policy_version"], 21)
+            self.assertEqual(updated["worker_policy_version"], 23)
             self.assertIsNone(updated.get("dec_workspace"))
 
     def test_task_guidance_updates_migrate_once_without_replacing_prefix(self):
@@ -1390,7 +1396,7 @@ class TeamTests(unittest.TestCase):
                         self.assertEqual((latest / "policy.md").read_bytes(), prefix)
                         self.assertEqual((run / "policy.md").read_bytes(), prefix)
                         self.assertEqual(Path(first["handoff_path"]).read_bytes(), original_handoff)
-                        self.assertEqual(json.loads(manifest.read_text())["worker_policy_version"], 21)
+                        self.assertEqual(json.loads(manifest.read_text())["worker_policy_version"], 23)
 
     def test_deprecated_navigation_does_not_remove_tools(self):
         result = self.launch("review", "--navigation", "shell")

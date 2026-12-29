@@ -70,6 +70,84 @@ class PackageGitHubReleaseTests(unittest.TestCase):
             tag="pira-tools-test", source_sha="b" * 40,
         )
 
+    def test_release_contract_is_exactly_five_tools_and_twenty_five_binaries(self) -> None:
+        self.assertEqual(release.TOOLS, ("pira_ctx", "pira_dec", "pira_nav", "pira_team", "pira_write_check"))
+        self.assertEqual(len(release.TOOLS) * len(release.PLATFORMS), 25)
+
+    def test_unexpected_or_orphaned_package_inputs_are_rejected(self) -> None:
+        for extra in ("retired-1.0-bundle.tar.gz", "unknown-bundle.zip", "orphan-bundle.tar.gz.sha256"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                for tool in release.TOOLS:
+                    self.make_bundle(root, tool, "1.0.0")
+                (root / extra).write_bytes(b"extra")
+                with self.assertRaisesRegex(release.PackageError, "artifact inventory"):
+                    self.package(root)
+                self.assertFalse((root / "release/pira-tools-release.json").exists())
+
+    def test_ambiguous_or_extra_archive_members_are_rejected(self) -> None:
+        tool = release.TOOLS[0]
+        for case in ("duplicate", "extra", "symlink", "duplicate-json"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                for name in release.TOOLS:
+                    self.make_bundle(root, name, "1.0.0")
+                path = next(root.rglob(f"{tool}-*-bundle.tar.gz"))
+                with tarfile.open(path, "r:gz") as archive:
+                    members = [(m, archive.extractfile(m).read()) for m in archive]
+                if case == "duplicate":
+                    members.append(members[0])
+                elif case == "duplicate-json":
+                    info, data = members[-1]
+                    data = data.replace(b'"schema_version": 1', b'"schema_version": 2, "schema_version": 1')
+                    info.size = len(data)
+                    members[-1] = (info, data)
+                else:
+                    info = tarfile.TarInfo(f"{tool}/unexpected")
+                    data = b"extra"
+                    info.size = len(data)
+                    if case == "symlink":
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = "bundle.json"
+                        info.size = 0
+                        data = b""
+                    members.append((info, data))
+                with tarfile.open(path, "w:gz") as archive:
+                    for info, data in members:
+                        archive.addfile(info, io.BytesIO(data))
+                path.with_name(path.name + ".sha256").write_text(f"{release.sha256_file(path)}  {path.name}\n")
+                with self.assertRaisesRegex(release.PackageError, "duplicate|unexpected"):
+                    self.package(root)
+                self.assertFalse((root / "release/pira-tools-release.json").exists())
+
+    def test_workflow_tar_directory_entries_are_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for tool in release.TOOLS:
+                self.make_bundle(root, tool, "1.0.0")
+                path = next(root.rglob(f"{tool}-*-bundle.tar.gz"))
+                with tarfile.open(path, "r:gz") as archive:
+                    members = [(m, archive.extractfile(m).read()) for m in archive]
+                with tarfile.open(path, "w:gz") as archive:
+                    for directory in (tool, *(f"{tool}/{platform}" for platform in release.PLATFORMS)):
+                        info = tarfile.TarInfo(directory)
+                        info.type = tarfile.DIRTYPE
+                        archive.addfile(info)
+                    for info, data in members:
+                        archive.addfile(info, io.BytesIO(data))
+                path.with_name(path.name + ".sha256").write_text(f"{release.sha256_file(path)}  {path.name}\n")
+            index = json.loads(self.package(root).read_text())
+            self.assertEqual(set(index["tools"]), set(release.TOOLS))
+
+    def test_checksum_sidecar_must_describe_exactly_one_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_bundle(root, release.TOOLS[0], "1.0.0")
+            checksum = next(root.rglob("*.sha256"))
+            checksum.write_text(checksum.read_text() * 2)
+            with self.assertRaisesRegex(release.PackageError, "invalid archive checksum file"):
+                release.verified_archive(root, release.TOOLS[0])
+
     def test_missing_last_tool_never_creates_publishable_index(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -93,7 +171,12 @@ class PackageGitHubReleaseTests(unittest.TestCase):
             (lambda manifest, members: manifest["binaries"].pop(platform), "every supported platform"),
             (lambda manifest, members: manifest.update(tool_name="other"), "unsupported"),
             (corrupt_binary, "checksum mismatch"),
+            (lambda manifest, members: members.update({f"{tool}/{manifest['binaries'][platform]['path']}": b""}), "empty"),
             (unsafe_path, "unsafe"),
+            (lambda manifest, members: manifest.update(schema_version=True), "unsupported"),
+            (lambda manifest, members: manifest.update(tool_version="9.9.9"), "version disagreement"),
+            (lambda manifest, members: manifest["binaries"].update(extra={}), "every supported platform"),
+            (lambda manifest, members: manifest["binaries"][platform].update(path=f"elsewhere/{tool}.exe"), "unsafe"),
         )
         for mutate, diagnostic in cases:
             with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory() as temporary:
@@ -127,7 +210,7 @@ class PackageGitHubReleaseTests(unittest.TestCase):
             self.package(root, "release-two")
             first = {p.name: p.read_bytes() for p in (root / "release-one").iterdir()}
             second = {p.name: p.read_bytes() for p in (root / "release-two").iterdir()}
-            self.assertEqual(len(first), 31)
+            self.assertEqual(len(first), 26)
             self.assertEqual(first, second)
 
     def test_packages_compressed_assets_and_release_index(self) -> None:
@@ -137,7 +220,6 @@ class PackageGitHubReleaseTests(unittest.TestCase):
                 "pira_ctx": "1.6.0",
                 "pira_dec": "0.5.1",
                 "pira_nav": "0.11.0",
-                "pira_svg_check": "0.1.0",
                 "pira_team": "0.2.0",
                 "pira_write_check": "0.1.0",
             }

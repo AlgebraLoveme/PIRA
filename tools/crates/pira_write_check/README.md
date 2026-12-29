@@ -2,8 +2,7 @@
 
 Native Rust tool. Availability follows the selected published release manifest;
 a source checkout alone does not install it. The executable is `pira_write_check`
-(`pira_write_check.exe` on Windows),
-matching the package/source layout and CLI conventions of `pira_svg_check`.
+(`pira_write_check.exe` on Windows).
 It has no Python/shell runtime dependency, model calls, network, classifier or
 rewriting. It reads only explicitly supplied regular UTF-8 files; symlinks to
 regular files are followed. No recursion, extension filtering or stdin.
