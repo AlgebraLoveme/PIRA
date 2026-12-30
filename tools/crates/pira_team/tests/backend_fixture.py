@@ -46,4 +46,4 @@ def write_schemas(directory, contract, fault="", *, goal_contract=None):
                                for signal in expected["signals"]]
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(schema))
+        path.write_text(json.dumps(schema), encoding="utf-8", newline="\n")

@@ -8,6 +8,11 @@ import select
 import sys
 import time
 
+# The backend wire protocol is UTF-8/LF, independent of the host locale.
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+sys.stderr.reconfigure(encoding="utf-8", newline="\n")
+
 def pause_at(stage):
     if os.environ.get("TEAM_PAUSE_AT") == stage and os.environ.get("TEAM_PAUSE_DIRECTORY", Path.cwd().name) == Path.cwd().name:
         if endpoint := os.environ.get("TEAM_BOUNDARY_ENDPOINT"):
@@ -25,10 +30,10 @@ def pause_at(stage):
 fixture_settings = Path(__file__).with_suffix(".fixture.json")
 metadata_peer = "TEAM_TEST_BACKEND_CONTRACT" not in os.environ
 if metadata_peer:
-    os.environ.update(json.loads(fixture_settings.read_text()))
+    os.environ.update(json.loads(fixture_settings.read_text(encoding="utf-8")))
 else:
     fixture_settings.write_text(json.dumps({k:v for k,v in os.environ.items()
-        if k.startswith("TEAM_") and k not in ("TEAM_TEST_AUTH_SOURCE", "TEAM_EXPECT_AUTH_SHA256", "TEAM_EXPECT_BACKEND_URL")}))
+        if k.startswith("TEAM_") and k not in ("TEAM_TEST_AUTH_SOURCE", "TEAM_EXPECT_AUTH_SHA256", "TEAM_EXPECT_BACKEND_URL")}), encoding="utf-8", newline="\n")
 args = sys.argv[1:]
 if args and args[0] == "native-fixture-app-server":
     args[0] = "app-server"
@@ -38,15 +43,15 @@ if args[:2] == ["app-server", "generate-json-schema"]:
     if os.environ.get("TEAM_SCHEMA_FAIL"):
         print("fixture schema process failure", file=sys.stderr)
         sys.exit(7)
-    contract = json.loads(Path(os.environ["TEAM_TEST_BACKEND_CONTRACT"]).read_text())
+    contract = json.loads(Path(os.environ["TEAM_TEST_BACKEND_CONTRACT"]).read_text(encoding="utf-8"))
     fixture_path = Path(os.environ["TEAM_TEST_BACKEND_FIXTURE"]).resolve()
     fixture = runpy.run_path(str(fixture_path))
     fault = os.environ.get("TEAM_BAD_BACKEND", "")
     # The base inventory can be overridden by fault tests in a temporary directory.
     goal_path = fixture_path.parents[3] / "src/pira_team/harness/codex/goal_contract.json"
-    goal_contract = None if fault == "no-goals" else json.loads(goal_path.read_text())
+    goal_contract = None if fault == "no-goals" else json.loads(goal_path.read_text(encoding="utf-8"))
     if goal_contract is not None and fault != "no-goal-control":
-        control = json.loads(goal_path.with_name("goal_control_contract.json").read_text())
+        control = json.loads(goal_path.with_name("goal_control_contract.json").read_text(encoding="utf-8"))
         for name, sections in control.items():
             for section, entries in sections.items():
                 base = goal_contract.setdefault(name, {}).setdefault(section, {} if isinstance(entries, dict) else [])
@@ -55,7 +60,7 @@ if args[:2] == ["app-server", "generate-json-schema"]:
     sys.exit(0)
 if real_codex := os.environ.get("TEAM_REAL_COORDINATOR_CODEX"):
     home = Path(os.environ["CODEX_HOME"])
-    manifest = json.loads((home.parent / "manifest.json").read_text())
+    manifest = json.loads((home.parent / "manifest.json").read_text(encoding="utf-8"))
     if manifest["parent_run_id"] is None:
         from urllib.parse import urlparse
         url = os.environ["TEAM_LOCAL_RESPONSES_URL"]
@@ -93,7 +98,7 @@ if real_codex := os.environ.get("TEAM_REAL_COORDINATOR_CODEX"):
                 key + "=" + json.dumps(value) for key, value in settings.items()) + "}"]
             # Hold the terminal before Team sees it: scope cleanup cannot yet
             # have started. Keep stdin open so the real backend remains active.
-            peer = subprocess.Popen(forwarded, stdin=sys.stdin, stdout=subprocess.PIPE, text=True)
+            peer = subprocess.Popen(forwarded, stdin=sys.stdin, stdout=subprocess.PIPE, text=True, encoding="utf-8")
             for line in peer.stdout:
                 event = json.loads(line)
                 if event.get("method") == "turn/completed" and event["params"]["turn"]["status"] == "failed":
@@ -101,7 +106,7 @@ if real_codex := os.environ.get("TEAM_REAL_COORDINATOR_CODEX"):
                 sys.stdout.write(line)
                 sys.stdout.flush()
             code = peer.wait(timeout=10)
-            Path(os.environ["TEAM_REAL_COORDINATOR_EXIT"]).write_text(json.dumps({"returncode": code}))
+            Path(os.environ["TEAM_REAL_COORDINATOR_EXIT"]).write_text(json.dumps({"returncode": code}), encoding="utf-8", newline="\n")
             sys.exit(code)
         os.execv(real_codex, command)
 assert args[:3] == ["app-server", "--strict-config", "--stdio"]
@@ -198,7 +203,7 @@ policy = Path(json.loads(next(a.split("=", 1)[1] for a in args if a.startswith("
 assert "Never read or expose secrets files" in policy and "pira_nav" in policy
 assert Path.cwd() != home
 state_path = home / "fixture-state.json"
-state = json.loads(state_path.read_text()) if state_path.exists() else {"thread": "fixture-thread", "turns": 0, "history": [], "usage": {}}
+state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"thread": "fixture-thread", "turns": 0, "history": [], "usage": {}}
 if os.environ.get("TEAM_SUBTEAM_FIXTURE") and not state_path.exists():
     state["thread"] = "worker-" + home.parent.name
 active = None
@@ -234,7 +239,7 @@ def native_goal_start():
     task = "goal final"
     repair = False
     state.setdefault("native_turns", []).append({"id": active, "phase": state.get("phase"), "handoff": str(handoff)})
-    state_path.write_text(json.dumps(state))
+    state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
     if goal_mode == "terminal-race":
         # Goal state can overtake public turn admission; thread/read still
         # authoritatively reports the already-running native turn.
@@ -328,7 +333,7 @@ def finish(status="completed"):
                     cwd = request.get("cwd", state["cwd"]) if isinstance(request, dict) else state["cwd"]
                     proc = subprocess.run([os.environ["TEAM_DEC_BIN"], *command],
                                           cwd=cwd, env=shell, capture_output=True,
-                                          text=True, timeout=5)
+                                          text=True, timeout=5, encoding="utf-8")
                     results.append({"returncode": proc.returncode, "stdout": proc.stdout,
                                     "stderr": proc.stderr})
                 candidate["content"] = json.dumps(results)
@@ -360,7 +365,7 @@ def finish(status="completed"):
                 send({"method": "item/completed", "params": {"threadId": state["thread"], "item": item}})
             else:
                 notify("item/completed", {"item": item})
-    state_path.write_text(json.dumps(state))
+    state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
     turn = {"id": active, "status": "failed" if status == "capacity" else status}
     if status == "capacity":
         turn["error"] = {"message": "Selected model is at capacity. Please try a different model.",
@@ -451,7 +456,7 @@ while True:
         state["cwd"] = params["cwd"]
         assert params["approvalPolicy"] == "never" and params["sandbox"] == sandbox
         if (state.get("goal") or {}).get("status") == "active" and method == "thread/resume":
-            phase = Path("phase.md").read_text()
+            phase = Path("phase.md").read_bytes().decode("utf-8")
             assert params["baseInstructions"].startswith(policy + "\n\n")
             assert params["baseInstructions"].endswith(phase)
             assert "supersedes retained phase/output contracts" in params["baseInstructions"]
@@ -481,7 +486,7 @@ while True:
             result["sandbox"]["type"] = (
                 "readOnly" if result["sandbox"]["type"] == "dangerFullAccess" else "dangerFullAccess"
             )
-        state_path.write_text(json.dumps(state))
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         if os.environ.get("TEAM_SUBTEAM_FIXTURE"):
             sessions = home / "sessions"
             sessions.mkdir(exist_ok=True)
@@ -493,14 +498,14 @@ while True:
             (sessions / f"rollout-worker-{state['thread']}.jsonl").write_text(
                 json.dumps({"type":"session_meta", "payload":{"id":state["thread"]}}) + "\n" +
                 json.dumps({"type":"turn_context", "payload":{"model":params["model"], "effort":"high", "cwd":state["cwd"],
-                    "approval_policy":"never", "sandbox_policy":caller_policy}}) + "\n")
+                    "approval_policy":"never", "sandbox_policy":caller_policy}}) + "\n", encoding="utf-8", newline="\n")
     elif method == "thread/goal/get":
         if delayed_goal_refusal is not None:
             send({"id":request["id"], "error":{"code":-32603,"message":"fixture speculative readiness read failed before mutation outcome"}})
             continue
         if os.environ.get("TEAM_GOAL_SILENT_ACTIVE") == "1" and state.get("goal") is None:
             state["goal"] = {"threadId":state["thread"], "objective":"native unnotified goal", "status":"active"}
-            state_path.write_text(json.dumps(state))
+            state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         assert params["threadId"] == state["thread"]
         if goal_mode == "terminal-race" and state["turns"] == 1:
             native_goal_start()
@@ -547,7 +552,7 @@ while True:
             result = {"goal":goal}
             if not os.environ.get("TEAM_GOAL_NOTIFY_AFTER_ACK") and not os.environ.get("TEAM_GOAL_SUCCESSOR_BEFORE_ACK") and not os.environ.get("TEAM_GOAL_SILENT_MUTATION"):
                 notify("thread/goal/updated", {"goal":goal})
-        state_path.write_text(json.dumps(state))
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         if os.environ.get("TEAM_GOAL_MUTATION_REPLY"):
             result = json.loads(os.environ["TEAM_GOAL_MUTATION_REPLY"])
     elif method == "thread/read":
@@ -568,7 +573,7 @@ while True:
         assert item["role"] == "developer" and item["type"] == "message"
         state["phase"] = item["content"][0]["text"]
         state.setdefault("phases", []).append(state["phase"])
-        state_path.write_text(json.dumps(state))
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
     elif method == "turn/start":
         assert params["approvalPolicy"] == "never" and params["sandboxPolicy"]["type"] == sandbox_type
         if os.environ.get("TEAM_EXPECT_EFFORT"):
@@ -627,7 +632,7 @@ while True:
         active = str(state["turns"])
         state["history"].append(task)
         state.setdefault("turn_details", []).append({"phase": state.get("phase"), "handoff": str(handoff), "policy": policy})
-        state_path.write_text(json.dumps(state))
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         due = time.monotonic() + float(os.environ.get("TEAM_DELAY", "0.001"))
         if task in ("interrupt", "timeout", "steerable", "subteam-service") or subteam_service is not None or (repair and os.environ.get("TEAM_REPAIR_WAIT")): due = None
         if os.environ.get("TEAM_IMPLEMENT_WAIT") and "IMPLEMENTATION STAGE." in state.get("phase", ""):
@@ -658,7 +663,7 @@ while True:
             due = time.monotonic() + .02
         else:
             state.setdefault("messages", []).append(text)
-            state_path.write_text(json.dumps(state))
+            state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         result = {"turnId":active}
     elif method == "turn/interrupt":
         assert params["turnId"] == active
@@ -684,7 +689,7 @@ while True:
     if method in ("thread/goal/set", "thread/goal/clear"):
         if os.environ.get("TEAM_GOAL_CHANGE_BEFORE_ACK"):
             goal_update("complete")
-            state_path.write_text(json.dumps(state))
+            state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         if os.environ.get("TEAM_GOAL_FINISH_BEFORE_ACK") and active is not None:
             finish()
         if os.environ.get("TEAM_GOAL_DROP_ACK"):

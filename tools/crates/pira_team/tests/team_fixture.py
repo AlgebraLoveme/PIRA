@@ -16,8 +16,8 @@ def write_settled_manifest(latest: Path, state: dict) -> None:
     """Model settlement: the numbered snapshot and latest contain the same state."""
     snapshot = latest.parent / "revisions" / f"{state['revision']:06}" / "manifest.json"
     content = json.dumps(state)
-    snapshot.write_text(content, encoding="utf-8")
-    latest.write_text(content, encoding="utf-8")
+    snapshot.write_text(content, encoding="utf-8", newline="\n")
+    latest.write_text(content, encoding="utf-8", newline="\n")
 
 
 class TeamFixture:
@@ -32,8 +32,8 @@ class TeamFixture:
         self.bin = Path(os.environ["PIRA_TEAM_BIN"]).resolve()
         home = self.root / "original-home"
         home.mkdir()
-        (home / "auth.json").write_text('{"OPENAI_API_KEY":"synthetic-fixture-key"}')
-        (home / "AGENTS.md").write_text("global instructions must not be inherited")
+        (home / "auth.json").write_text('{"OPENAI_API_KEY":"synthetic-fixture-key"}', encoding="utf-8", newline="\n")
+        (home / "AGENTS.md").write_text("global instructions must not be inherited", encoding="utf-8", newline="\n")
         self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}", CODEX_HOME=str(home))
         platform_temp = self.root / "platform-temp"
         platform_temp.mkdir()
@@ -52,13 +52,13 @@ class TeamFixture:
         self.env.pop("CODEX_API_KEY", None)
         self.env.pop("PIRA_TEAM_DIR", None)
         fake = self.root / "codex"
-        fake.write_text(Path(__file__).with_name("fake_codex.py").read_text().replace(
-            "#!/usr/bin/env python3", f"#!{sys.executable} -B", 1))
+        fake.write_text(Path(__file__).with_name("fake_codex.py").read_text(encoding="utf-8").replace(
+            "#!/usr/bin/env python3", f"#!{sys.executable} -B", 1), encoding="utf-8", newline="\n")
         fake.chmod(0o700)
         if os.name == "nt":
             import shutil
             shutil.copyfile(os.environ["PIRA_TEAM_TEST_CODEX"], self.root / "codex.exe")
-            (self.root / "codex.python").write_text(sys.executable)
+            (self.root / "codex.python").write_text(sys.executable, encoding="utf-8", newline="\n")
             self.env.update(TEAM_FIXTURE_PYTHON=sys.executable, TEAM_FIXTURE_CODEX=str(fake))
         self.parent([{}])
 
@@ -66,7 +66,7 @@ class TeamFixture:
         return subprocess.run(
             [str(self.bin), "run", "--completion-gate", "Report findings and actual checks", "--model", "test-model", "--effort", "high",
              "--store", str(self.root / "logs"), "--cwd", str(self.root), *extra, "--task", task],
-            env=self.env, capture_output=True, text=True, timeout=20,
+            env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=20,
         )
 
     def fail_startup(self, proc: subprocess.Popen[str], reason: str, consumed_stderr: str = "") -> None:
@@ -128,9 +128,9 @@ class TeamFixture:
         events = [{"type":"session_meta", "payload":{"id":identity}},
                   {"type":"response_item", "payload":{"text":"PARENT_TRANSCRIPT_MUST_NOT_BE_FORWARDED"}}]
         events += [{"type":"turn_context", "payload":{**self.permission_context(), **c}} for c in contexts]
-        path.write_text("".join(json.dumps(e)+"\n" for e in events))
+        path.write_text("".join(json.dumps(e)+"\n" for e in events), encoding="utf-8", newline="\n")
         # A sibling session must not be read; its content is deliberately invalid JSON.
-        (directory / "rollout-other-session.jsonl").write_text("unrelated private conversation")
+        (directory / "rollout-other-session.jsonl").write_text("unrelated private conversation", encoding="utf-8", newline="\n")
         return path
 
     def parent_settings(self, settings: dict, *, thread_id: str = "parent-session") -> None:
@@ -138,7 +138,7 @@ class TeamFixture:
         path = self.root / "original-home/sessions/2026/10/01/rollout-2026-10-01-parent-session.jsonl"
         event = {"type": "event_msg", "payload": {"type": "thread_settings_applied",
                  "thread_id": thread_id, "thread_settings": settings}}
-        with path.open("a", encoding="utf-8") as stream:
+        with path.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps(event) + "\n")
 
     def access(self, command: str, run: str, *extra: str) -> subprocess.CompletedProcess[str]:
@@ -147,7 +147,7 @@ class TeamFixture:
         # Research-capable commands may include initial and final readiness gaps.
         timeout = 20 if command in ("resume", "goal") else 5
         return subprocess.run([str(self.bin), command, run, *extra, "--store", str(self.root / "logs")],
-            env=self.env, capture_output=True, text=True, timeout=timeout)
+            env=self.env, capture_output=True, text=True, timeout=timeout, encoding="utf-8")
 
     def candidate(self, content: str, filename: str = "findings.json", format: str = "json") -> str:
         return json.dumps({"filename": filename, "format": format, "content": content})
@@ -156,7 +156,7 @@ class TeamFixture:
         proc = subprocess.Popen([str(self.bin), "run", "--completion-gate", "Report actual checks",
             "--model", "test-model", "--effort", "high", "--cwd", str(self.root),
             "--store", str(self.root / "logs"), *extra, "--task", "steerable"],
-            env=self.env, pass_fds=pass_fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            env=self.env, pass_fds=pass_fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         def cleanup():
             if proc.poll() is None:
                 proc.terminate()
@@ -168,4 +168,4 @@ class TeamFixture:
         self.add_cleanup(cleanup)
         self.wait_stderr_notice(proc, "pira_team active:")
         endpoint, = (self.root / "logs").glob("*/control.json")
-        return proc, endpoint.parent, json.loads(endpoint.read_text())
+        return proc, endpoint.parent, json.loads(endpoint.read_text(encoding="utf-8"))

@@ -71,7 +71,7 @@ def main():
         dec_binary = Path(os.environ.get("PIRA_DEC_BIN", root / "tools/target/debug" / ("pira_dec"+suffix))).resolve(strict=True)
         # Resolve rustup's selected native toolchain before replacing HOME. Tests
         # compile tiny native peers, but must not inherit user/runner configuration.
-        compiler = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()) / "bin"
+        compiler = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True, encoding="utf-8").strip()) / "bin"
         (compiler / ("rustc"+suffix)).resolve(strict=True)
         environment["PATH"] = os.pathsep.join((str(team_binary.parent), str(compiler), environment["PATH"]))
         environment.update(HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home),

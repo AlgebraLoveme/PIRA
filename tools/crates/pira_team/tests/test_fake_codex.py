@@ -17,7 +17,8 @@ class FakeCodexPolicyTests(unittest.TestCase):
                 home, cwd, scratch = root / "records/home", root / "work", root / "scratch"
                 for directory in (home, cwd, scratch):
                     directory.mkdir(parents=True)
-                policy_bytes = ending.join([b"Never read or expose secrets files", b"pira_nav", b""])
+                policy_bytes = ending.join([b"Never read or expose secrets files", b"pira_nav",
+                                            "UTF-8 policy: \u201d \u96ea \U0001f680".encode("utf-8"), b""])
                 policy = root / "policy.md"
                 policy.write_bytes(policy_bytes)
                 settings = {
@@ -47,11 +48,13 @@ class FakeCodexPolicyTests(unittest.TestCase):
                     "cwd": str(cwd), "approvalPolicy": "never", "sandbox": "danger-full-access",
                     "baseInstructions": policy_bytes.decode("utf-8"), "developerInstructions": "", "config": {},
                 }}
-                result = subprocess.run(command, input=json.dumps(request) + "\n", cwd=cwd,
-                                        env=env, capture_output=True, text=True, timeout=10)
+                result = subprocess.run(command, input=(json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"),
+                                        cwd=cwd, env=env, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.endswith(b"\n"))
+                self.assertNotIn(b"\r", result.stdout)
                 self.assertEqual(json.loads(result.stdout)["result"]["thread"]["id"], "fixture-thread")
-                state = json.loads((home / "fixture-state.json").read_text())
+                state = json.loads((home / "fixture-state.json").read_text(encoding="utf-8"))
                 self.assertEqual(state["base_policy"].encode("utf-8"), policy_bytes)
                 self.assertEqual(policy.read_bytes(), policy_bytes)
 

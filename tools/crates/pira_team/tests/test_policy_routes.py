@@ -19,8 +19,9 @@ class PolicyRouteTests(unittest.TestCase):
         self.env = self.fixture.env
         self.env["TEAM_ASSERT_PREFIX"] = "1"
         repo = Path(__file__).resolve().parents[4]
-        self.design = (repo / "modules/DESIGN.md").read_text().rstrip()
-        self.writing = (repo / "modules/SCIENTIFIC_WRITING.md").read_text().rstrip()
+        # Match Rust include_str! exactly, including CRLF checkout bytes.
+        self.design = (repo / "modules/DESIGN.md").read_bytes().decode("utf-8").rstrip()
+        self.writing = (repo / "modules/SCIENTIFIC_WRITING.md").read_bytes().decode("utf-8").rstrip()
 
     def receipt(self, result: subprocess.CompletedProcess[str]) -> dict:
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -29,7 +30,7 @@ class PolicyRouteTests(unittest.TestCase):
         return receipt
 
     def state(self, run: Path) -> dict:
-        return json.loads((run / "codex-home/fixture-state.json").read_text())
+        return json.loads((run / "codex-home/fixture-state.json").read_text(encoding="utf-8"))
 
     def assert_additions(self, text: str, count: int) -> None:
         self.assertEqual(text.count(self.design), count)
@@ -53,7 +54,7 @@ class PolicyRouteTests(unittest.TestCase):
                 "never blanket-inject all policies. Keep applicable quality requirements intact.")
         for relative in ("AGENTS.md", "tools/src/pira_team/docs/coordinator.md", "tools/src/pira_team/docs/help_manual.md"):
             with self.subTest(source=relative):
-                self.assertIn(rule, (repo / relative).read_text())
+                self.assertIn(rule, (repo / relative).read_text(encoding="utf-8"))
 
     def test_resume_adds_design_and_writing_together_once(self) -> None:
         first = self.receipt(self.fixture.launch("Assess assigned artifact"))
@@ -70,7 +71,7 @@ class PolicyRouteTests(unittest.TestCase):
             with self.subTest(flags=flags, expected_additions=count):
                 resumed = self.receipt(self.fixture.access("resume", run.name, *flags))
                 latest = Path(resumed["handoff_path"]).parent.parent
-                self.assert_additions((latest / "phase.md").read_text(), count)
+                self.assert_additions((latest / "phase.md").read_bytes().decode("utf-8"), count)
                 self.assertEqual((latest / "policy.md").read_bytes(), prefix)
                 manifest = self.metadata(resumed)
                 self.assertTrue(manifest["inject_design"])
@@ -97,7 +98,7 @@ class PolicyRouteTests(unittest.TestCase):
 
     def test_version_22_refresh_preserves_selection_and_prefix_once(self) -> None:
         repo = Path(__file__).resolve().parents[4]
-        coordinator = (repo / "tools/src/pira_team/docs/coordinator.md").read_text().rstrip()
+        coordinator = (repo / "tools/src/pira_team/docs/coordinator.md").read_bytes().decode("utf-8").rstrip()
         for allow_subteam in (False, True):
             for select_design in (False, True):
                 with self.subTest(coordinator=allow_subteam, design=select_design):
@@ -129,7 +130,7 @@ class PolicyRouteTests(unittest.TestCase):
                         self.assertEqual(after["inject_design"], select_design)
                         self.assertEqual(after["thread_id"], thread)
                         self.assertEqual((run / "policy.md").read_bytes(), prefix)
-                        self.assertEqual(turn["policy"].encode(), prefix)
+                        self.assertEqual(turn["policy"].encode("utf-8"), prefix)
                         self.assertEqual(historical.read_bytes(), saved)
 
     @unittest.skipUnless(os.name == "posix", "POSIX lifecycle fixture")
@@ -158,7 +159,7 @@ class PolicyRouteTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 fixture = self.fixture
                 proc, run, _ = fixture.start_control_fixture(extra=flags)
-                before = json.loads((run / "manifest.json").read_text())
+                before = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
                 prefix = (run / "policy.md").read_bytes()
                 phase = (run / "phase.md").read_bytes()
                 task = "--inject-review --inject-implement --inject-design --inject-write are task literals"
@@ -182,7 +183,7 @@ class PolicyRouteTests(unittest.TestCase):
                 self.assert_additions(state["base_policy"], int(bool(flags)))
                 self.assertNotIn("# Review\n", state["base_policy"])
                 self.assertNotIn("# Implementation\n", state["base_policy"])
-                self.assertEqual(Path(receipt["handoff_path"]).read_text(), "ANSWER " + task)
+                self.assertEqual(Path(receipt["handoff_path"]).read_text(encoding="utf-8"), "ANSWER " + task)
 
     @unittest.skipUnless(os.name == "posix", "POSIX lifecycle fixture")
     def test_active_resume_requires_owner_exit_before_adding_policies(self) -> None:
@@ -204,14 +205,14 @@ class PolicyRouteTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, stderr)
         self.assertEqual(stdout, "")
         self.assertFalse((run / "control.json").exists())
-        self.assertEqual(json.loads((run / "manifest.json").read_text())["status"], "interrupted")
+        self.assertEqual(json.loads((run / "manifest.json").read_text(encoding="utf-8"))["status"], "interrupted")
         prefix = before["policy.md"]
         for flags, count in ((("--inject-design", "--inject-write"), 1), ((), 0)):
             with self.subTest(flags=flags):
                 resumed = self.receipt(self.fixture.access("resume", run.name, *flags))
                 latest = Path(resumed["handoff_path"]).parent.parent
                 self.assertEqual((latest / "policy.md").read_bytes(), prefix)
-                self.assert_additions((latest / "phase.md").read_text(), count)
+                self.assert_additions((latest / "phase.md").read_bytes().decode("utf-8"), count)
                 manifest = self.metadata(resumed)
                 self.assertTrue(manifest["inject_design"])
                 self.assertTrue(manifest["inject_write"])
