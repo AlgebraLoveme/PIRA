@@ -144,7 +144,8 @@ class ActivityBoundaryTests(unittest.TestCase):
         send({{"id":request["id"], "result":result}})
         with socket.create_connection({self.gate.getsockname()!r}, timeout=20) as gate:
             assert gate.recv(1) == b"1"
-        notify("thread/status/changed", {{"status":{{"type":"idle"}}}})
+        # Stay active until admission. An idle event permits a readiness read
+        # while native_goal_start persists state, so test that separately.
         native_goal_start()
         continue''')
         proc = self.owner("resume", run.name)
@@ -159,10 +160,47 @@ class ActivityBoundaryTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, stderr)
         rows = [r[1:3] for r in self.wire.rows() if r[0] == "000002"]
         start = rows.index(["request", "thread/resume"])
-        self.assertEqual(rows[start:start+4], [["request", "thread/resume"], ["reply", "thread/resume"],
-            ["event", "thread/status/changed"], ["event", "turn/started"]])
+        self.assertEqual(rows[start:start+3], [["request", "thread/resume"], ["reply", "thread/resume"],
+            ["event", "turn/started"]])
         self.assertEqual([r[1] for r in rows[start:] if r[0] == "request"],
                          ["thread/resume", "thread/goal/get", "thread/read"])
+        self.assertEqual(self.f.access("read", run.name).stdout, "ANSWER goal final")
+
+    def test_admitted_goal_idle_before_successor_allows_read_without_client_kickoff(self):
+        run = self.admitted_goal(f'''        import socket
+        result["thread"]["status"] = {{"type":"active"}}
+        send({{"id":request["id"], "result":result}})
+        with socket.create_connection({self.gate.getsockname()!r}, timeout=20) as gate:
+            assert gate.recv(1) == b"1"
+        state["awaiting_successor"] = True
+        notify("thread/status/changed", {{"status":{{"type":"idle"}}}})
+        continue''')
+        # The status request is the barrier: never rely on disk/scheduler timing
+        # between idle and admission. Its reply then arrives during real work.
+        self.patch('''    if method == "thread/read" and state.pop("awaiting_successor", False):
+        native_goal_start()''')
+        proc = self.owner("resume", run.name)
+        stream, _ = self.gate.accept()
+        with stream:
+            self.f.wait_stderr_notice(proc, "pira_team active:", timeout=5)
+            self.assertIsNone(json.loads((run / "control.json").read_text())["turn_id"])
+            stream.sendall(b"1")
+        _, stderr = proc.communicate(timeout=12)
+        self.assertEqual(proc.returncode, 0, stderr)
+        receipt = [r for r in self.wire.rows() if r[0] == "000002"]
+        rows = [r[1:3] for r in receipt]
+        start = rows.index(["request", "thread/resume"])
+        self.assertEqual(rows[start:start+6], [
+            ["request", "thread/resume"], ["reply", "thread/resume"],
+            ["event", "thread/status/changed"], ["request", "thread/read"],
+            ["event", "turn/started"], ["reply", "thread/read"]])
+        self.assertEqual(receipt[start+3][3], receipt[start+5][3])
+        self.assertEqual([r[1] for r in rows[start:] if r[0] == "request"],
+                         ["thread/resume", "thread/read", "thread/goal/get", "thread/read"])
+        state = json.loads((run / "manifest.json").read_text())
+        self.assertEqual(state["native_goal"]["status"], "complete")
+        peer = json.loads((run / "codex-home/fixture-state.json").read_text())
+        self.assertEqual(len(peer["native_turns"]), 1)
         self.assertEqual(self.f.access("read", run.name).stdout, "ANSWER goal final")
 
     def test_admitted_goal_idle_snapshot_after_active_event_rechecks(self):
