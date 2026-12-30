@@ -103,6 +103,30 @@ pub fn executable(pid: u32) -> io::Result<PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub fn identity(pid: u32) -> io::Result<Identity> {
+    macos_identity(pid, |pid| {
+        #[link(name = "proc")]
+        unsafe extern "C" {
+            fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, size: u32) -> i32;
+        }
+        let mut buffer = [0_u8; 4096];
+        if unsafe { proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) } <= 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let count = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(buffer.len());
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::ffi::OsStr::from_bytes(&buffer[..count]).into())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_identity(
+    pid: u32,
+    executable: impl FnOnce(u32) -> io::Result<PathBuf>,
+) -> io::Result<Identity> {
     #[repr(C)]
     struct BsdInfo {
         flags: u32,
@@ -137,41 +161,52 @@ pub fn identity(pid: u32) -> io::Result<Identity> {
             buffer: *mut std::ffi::c_void,
             size: i32,
         ) -> i32;
-        fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, size: u32) -> i32;
     }
-    let mut info: BsdInfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<BsdInfo>() as i32;
-    if unsafe { proc_pidinfo(pid as i32, 3, 0, (&mut info as *mut BsdInfo).cast(), size) } != size {
-        return Err(io::Error::last_os_error());
-    }
-    let alive = info.status != 5; // SZOMB: no executable remains to stop.
-    let mut buffer = [0_u8; 4096];
-    let count = if alive {
-        unsafe { proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) }
-    } else {
-        0
+    let inspect = || -> io::Result<Identity> {
+        let mut info: BsdInfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<BsdInfo>() as i32;
+        // PROC_PIDTBSDINFO needs nonzero arg to include unreaped zombies.
+        // Their kernel birth time still reserves identity until scope cleanup.
+        let count =
+            unsafe { proc_pidinfo(pid as i32, 3, 1, (&mut info as *mut BsdInfo).cast(), size) };
+        if count != size {
+            return Err(if count <= 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other("short process identity response")
+            });
+        }
+        Ok(Identity {
+            pid,
+            parent: info.ppid,
+            birth: info
+                .start_sec
+                .checked_mul(1_000_000)
+                .and_then(|v| v.checked_add(info.start_usec))
+                .ok_or_else(|| io::Error::other("invalid process birth time"))?,
+            executable: PathBuf::new(),
+            alive: info.status != 5, // SZOMB: no executable remains to stop.
+        })
     };
-    if alive && count <= 0 {
-        // A removed executable does not mean this PID exited. Keep identity
-        // failure distinct from missing-process evidence used by settlement.
-        return Err(unavailable_executable(pid, io::Error::last_os_error()));
+    let mut identity = inspect()?;
+    if identity.alive {
+        identity.executable = match executable(pid) {
+            Ok(path) => path,
+            Err(error) => {
+                // Exit can occur between metadata and path lookup. Accept only
+                // kernel proof of the same birth now being a zombie, not ESRCH
+                // alone, a recycled PID, or an uninspectable live executable.
+                if let Ok(dead) = inspect()
+                    && !dead.alive
+                    && dead.birth == identity.birth
+                {
+                    return Ok(dead);
+                }
+                return Err(unavailable_executable(pid, error));
+            }
+        };
     }
-    let bytes = &buffer[..buffer
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(buffer.len())];
-    use std::os::unix::ffi::OsStrExt;
-    Ok(Identity {
-        pid,
-        parent: info.ppid,
-        birth: info
-            .start_sec
-            .checked_mul(1_000_000)
-            .and_then(|v| v.checked_add(info.start_usec))
-            .ok_or_else(|| io::Error::other("invalid process birth time"))?,
-        executable: std::ffi::OsStr::from_bytes(bytes).into(),
-        alive,
-    })
+    Ok(identity)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -299,6 +334,87 @@ mod tests {
                 .unwrap()
                 .alive
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_unreaped_child_retains_birth_and_real_exit_status() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let (mut child, scope) = process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "read release; exit 37"])
+                .stdin(Stdio::piped()),
+        )
+        .unwrap();
+        let live = identity(child.id()).unwrap();
+        child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+        // Observe actual exit without releasing the PID or consuming its status.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        let dead = identity(child.id());
+        let status = scope.wait(&mut child).unwrap();
+        assert_eq!(status.code(), Some(37));
+        let dead = dead.expect("unreaped child must retain kernel birth identity");
+        assert_eq!(
+            (dead.pid, dead.parent, dead.birth),
+            (live.pid, live.parent, live.birth)
+        );
+        assert!(!dead.alive);
+        assert!(dead.executable.as_os_str().is_empty());
+        assert!(missing(&identity(child.id()).unwrap_err()));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_exit_during_path_lookup_requires_matching_zombie_identity() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let (mut child, scope) = process::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "read release; exit 19"])
+                .stdin(Stdio::piped()),
+        )
+        .unwrap();
+        let live = identity(child.id()).unwrap();
+        for code in [libc::EACCES, libc::ENOENT, libc::ESRCH] {
+            let error = macos_identity(child.id(), |_| Err(io::Error::from_raw_os_error(code)))
+                .unwrap_err();
+            assert!(!missing(&error), "live executable failure must fail closed");
+        }
+        let dead = macos_identity(child.id(), |_| {
+            child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child.id(),
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                },
+                0
+            );
+            Err(io::Error::from_raw_os_error(libc::ESRCH))
+        });
+        assert_eq!(scope.wait(&mut child).unwrap().code(), Some(19));
+        let dead = dead.unwrap();
+        assert_eq!(
+            (dead.pid, dead.parent, dead.birth),
+            (live.pid, live.parent, live.birth)
+        );
+        assert!(!dead.alive && dead.executable.as_os_str().is_empty());
     }
 
     #[test]
