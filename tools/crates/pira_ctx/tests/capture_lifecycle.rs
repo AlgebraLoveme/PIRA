@@ -1,6 +1,7 @@
 mod support;
 
 use std::fs;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -530,21 +531,44 @@ fn cancelled_short_exact_retains_partial_output_and_live_id() {
     for redirected_stdout in [false, true] {
         let s = Sandbox::new("cancel-exact");
         let data = s.path().join("data.bin");
+        // This connection is independent of capture: even a dropped reader byte
+        // must fail the raw assertions below, not prevent readiness.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready, writes) = std::sync::mpsc::channel();
+        let accept = thread::spawn(move || ready.send(listener.accept()).unwrap());
         let mut command = Command::new(binary());
         command.env("PIRA_CTX_LIVE_CHECKPOINT_MS", "100")
             .args(["exact", "--store-dir", s.path().to_str().unwrap(), "--intent", "Cancel short exact output", "--", python(), "-c",
-                r"import sys,time; sys.stdout.buffer.write(b'out\n'); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b'err\n'); sys.stderr.buffer.flush(); time.sleep(10)"])
+                r"import socket,sys; sys.stdout.buffer.write(b'out\n'); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b'err\n'); sys.stderr.buffer.flush(); control = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5); control.settimeout(10); control.recv(1)"])
+            .arg(address.port().to_string())
             .stderr(Stdio::piped());
         if redirected_stdout {
             command.stdout(Stdio::from(fs::File::create(&data).unwrap()));
         } else {
             command.stdout(Stdio::piped());
         }
-        let child = command.spawn().unwrap();
+        let mut child = command.spawn().unwrap();
+        let connected = writes.recv_timeout(Duration::from_secs(5));
+        if connected.is_err() {
+            // Release the accept thread and the owned wrapper on fixture failure.
+            let release = TcpStream::connect_timeout(&address, Duration::from_secs(1));
+            let _ = child.kill();
+            let _ = support::wait(&mut child);
+            release.expect("release readiness listener");
+        }
+        accept.join().unwrap();
+        // Keep the connection open until cancellation settles; no stdin EOF or
+        // fixture completion can substitute for genuine cancellation.
+        let (_control, _) = connected
+            .expect("child did not flush both streams")
+            .unwrap();
         let manifest = wait_for_manifest(s.path());
         let snapshot: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         let id = snapshot["metadata"]["result_id"].as_str().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(list(s.path()).contains(&format!("{id} | capture | running |")));
         let cancel = Command::new(binary())
             .args(["cancel", "--store-dir", s.path().to_str().unwrap(), id])
             .output()
@@ -555,7 +579,10 @@ fn cancelled_short_exact_retains_partial_output_and_live_id() {
             String::from_utf8_lossy(&cancel.stderr)
         );
         let result = support::output(child).unwrap();
-        assert!(!result.status.success());
+        #[cfg(unix)]
+        assert_eq!(result.status.code(), Some(137));
+        #[cfg(windows)]
+        assert_eq!(result.status.code(), Some(1));
         let report = if redirected_stdout {
             &result.stderr
         } else {
@@ -581,7 +608,30 @@ fn cancelled_short_exact_retains_partial_output_and_live_id() {
             String::from_utf8_lossy(&raw.stderr)
         );
         assert_eq!(raw.stdout, b"err\n");
-        assert!(list(s.path()).contains("cancelled"));
+        assert!(list(s.path()).contains(&format!("{id} | capture | cancelled |")));
+        let raw_stdout = Command::new(binary())
+            .args([
+                "raw",
+                "--store-dir",
+                s.path().to_str().unwrap(),
+                id,
+                "--stdout",
+            ])
+            .output()
+            .unwrap();
+        if redirected_stdout {
+            assert_eq!(raw_stdout.status.code(), Some(125));
+            assert!(raw_stdout.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&raw_stdout.stderr)
+                    .contains("stdout was redirected and was not retained")
+            );
+        } else {
+            assert!(raw_stdout.status.success(), "{raw_stdout:?}");
+            assert_eq!(raw_stdout.stdout, b"out\n");
+            assert!(result.stdout.windows(4).any(|bytes| bytes == b"out\n"));
+        }
+        assert!(!manifest.exists());
         if redirected_stdout {
             assert_eq!(fs::read(&data).unwrap(), b"out\n");
         }
