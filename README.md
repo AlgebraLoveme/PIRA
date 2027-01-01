@@ -173,7 +173,7 @@ Default stores share one persistent parent, with `ctx/`, `decision/`, and `team/
 | Linux | `$XDG_DATA_HOME/pira` when XDG_DATA_HOME is absolute and nonempty, otherwise `$HOME/.local/share/pira` |
 | Windows | `%LOCALAPPDATA%\PIRA` |
 
-Full setup and tools-only setup detect historical default locations and verify migration before publishing store configuration. Stop other tool runs and invoke setup directly, never inside `pira_ctx`; keep the same options when retrying. Existing destination data is preserved: identical records are reused, disjoint records are copied, and conflicting identities stop migration rather than overwrite history. Originals remain available for recovery. Successful reruns also preserve records created in the destination after migration. Retained Team migration supports validated single-thread Codex 0.161.0 histories using exactly the 0.161.0 backend. The relocation guard rejects setup's 0.166.0-or-newer backend, so setup stops when retained Team relocation is required. Unsupported or unsafe histories also stop setup with a diagnostic.
+Full setup and tools-only setup detect historical default locations and verify migration before publishing store configuration. Stop other tool runs and invoke setup directly, never inside `pira_ctx`; keep the same options when retrying. Existing destination data is preserved: identical records are reused, disjoint records are copied, and conflicting identities stop migration rather than overwrite history. Originals remain available for recovery. Successful reruns also preserve records created in the destination after migration. Retained Team migration supports validated single-thread Codex 0.161.0 histories using exactly the 0.161.0 backend. The relocation guard rejects setup's 0.179.0-or-newer backend, so setup stops when retained Team relocation is required. Unsupported or unsafe histories also stop setup with a diagnostic.
 
 For an explicitly selective migration, use `--completed-ctx-only` to leave Ctx live/watch state behind, repeat `--exclude-ctx-record FILENAME.piractx` for rejected captures, and use `--fresh-team` to retain historical Team runs without importing them. Successful migration barriers persist these choices in private `.pira-setup-choice-*` directories beside the destination stores; ordinary setup reruns reuse them while still checking destination conflicts and owner leases. Receipts are bound to the tool, exact physical source set and destination, and full historical inventory. Any source addition, removal or change (including empty directories) stops automatic reuse: inspect it and explicitly reselect the intended flags. Changed or repaired records require explicit reselection. Stop legacy writers throughout setup.
 
@@ -206,7 +206,7 @@ Keep personalization in communicator-local instructions and memory. Setup does n
 | `--agent-dir PATH` | Installs against a path other than `~/agent`. |
 | `--skip-tools` | Skips installation or refresh of released native PIRA tools. |
 | `--tools-install-dir PATH` | Overrides the per-user tools directory (`~/.local/bin` on macOS/Linux or `%LOCALAPPDATA%\PIRA\bin` on Windows). |
-| `--tools-version TOOL=VERSION` | Pins one tool version, for example `ctx=1.7.0` or `svg=0.1.0`; repeat for multiple tools. Unspecified tools use the latest release. |
+| `--tools-version TOOL=VERSION` | Pins one tool version, for example `ctx=1.7.0` or `dec=0.8.2`; repeat for multiple tools. Unspecified tools use the latest release. |
 | `--verify` | Checks the current setup without writing. |
 | `--dry-run` | Prints planned changes without applying them. |
 
@@ -221,7 +221,7 @@ cd ~/agent
 python3 assets/scripts/setup_pira_tools.py          # install or refresh
 python3 assets/scripts/setup_pira_tools.py --force  # reinstall the selected release
 python3 assets/scripts/setup_pira_tools.py --verify # verify without writing
-python3 assets/scripts/setup_pira_tools.py --version ctx=1.7.0 --version svg=0.1.0
+python3 assets/scripts/setup_pira_tools.py --version ctx=1.7.0 --version dec=0.8.2
 ```
 
 On Windows PowerShell:
@@ -231,10 +231,10 @@ cd $HOME\agent
 py -3 assets/scripts/setup_pira_tools.py          # install or refresh
 py -3 assets/scripts/setup_pira_tools.py --force  # reinstall the selected release
 py -3 assets/scripts/setup_pira_tools.py --verify # verify without writing
-py -3 assets/scripts/setup_pira_tools.py --version ctx=1.7.0 --version svg=0.1.0
+py -3 assets/scripts/setup_pira_tools.py --version ctx=1.7.0 --version dec=0.8.2
 ```
 
-The updater obtains binaries from `AlgebraLoveme/PIRA` GitHub Releases and verifies their recorded size, SHA-256 checksum, and reported tool version before installation. `--version ctx=VERSION`, `dec=VERSION`, `nav=VERSION`, `svg=VERSION`, `team=VERSION`, or `write=VERSION` selects a concrete cloud-built version and may be repeated; unspecified tools use the latest release. Exact-version history begins with this release system, so versions never published by it are reported as unavailable. `--tool NAME` limits installation to one tool and may be repeated. `--force` reinstalls an already matching copy; `--install-dir PATH` changes the destination; `--no-path` leaves PATH management to you. Setup and `pira_team` model calls need network access; the other tools operate locally. Restart the shell or agent process if setup says the new PATH is not active yet.
+The updater obtains binaries from `AlgebraLoveme/PIRA` GitHub Releases and verifies their recorded size, SHA-256 checksum, and reported tool version before installation. `--version ctx=VERSION`, `dec=VERSION`, `nav=VERSION`, `team=VERSION`, or `write=VERSION` selects a concrete cloud-built version and may be repeated; unspecified tools use the latest release. Exact-version history begins with this release system, so versions never published by it are reported as unavailable. `--tool NAME` limits installation to one tool and may be repeated. `--force` reinstalls an already matching copy; `--install-dir PATH` changes the destination; `--no-path` leaves PATH management to you. Setup and `pira_team` model calls need network access; the other tools operate locally. Restart the shell or agent process if setup says the new PATH is not active yet.
 
 ### Maintainer release procedure
 
@@ -242,7 +242,7 @@ Before release, review CLI help and usage documentation for the affected tools a
 
 For pre-release Windows/Linux validation without touching public branches, use the [private CI snapshot workflow](tools/build/PRIVATE_CI.md). It tests reviewed source snapshots in an explicitly selected private repository and never publishes a release.
 
-PIRA has one source/install branch: `master`. Change tool source there and bump the affected Cargo package version, run local source tests, then push `master`. In GitHub Actions, manually run **Build PIRA tool bundles** from `master`. The owner-gated workflow runs the workspace tests natively on Windows, builds all five supported platforms twice, rejects non-reproducible output, and prepares versioned assets for all six standard tools in a draft GitHub Release by default (`publish_release=false`). Only after required acceptance approval, explicitly dispatch with `publish_release=true` or publish the retained draft through a later guarded edit. A successful draft build does not change the public release used by setup. No local cross-platform build, generated-binary commit, or release branch is part of the procedure. After public publication, a fresh clone of `master` plus the setup script installs the latest release automatically.
+PIRA has one source/install branch: `master`. Change tool source there and bump the affected Cargo package version, run local source tests, then push `master`. In GitHub Actions, manually run **Build PIRA tool bundles** from `master`. The owner-gated workflow runs the workspace tests natively on Windows, builds all five supported platforms twice, rejects non-reproducible output, and prepares versioned assets for all five standard tools in a draft GitHub Release by default (`publish_release=false`). Only after required acceptance approval, explicitly dispatch with `publish_release=true` or publish the retained draft through a later guarded edit. A successful draft build does not change the public release used by setup. No local cross-platform build, generated-binary commit, or release branch is part of the procedure. After public publication, a fresh clone of `master` plus the setup script installs the latest release automatically.
 
 </details>
 
@@ -272,6 +272,8 @@ If setup cannot safely handle an existing conflicting file or Codex setting, it 
 <summary>The meta-harness: how PIRA fits with your model and agent</summary>
 
 PIRA is a **meta-harness** for Codex and Claude Code. The model supplies the reasoning and the harness runs commands and edits files. PIRA adds working rules, project memory, and tools for coordinating tasks across workers and machines. PIRA’s safety rules guide the agent’s actions. Any sandbox restrictions are enforced by the underlying harness or operating system.
+
+For visual work, PIRA’s [Design module](modules/DESIGN.md) guides layout, color, interaction and pacing. It calls for inspecting the result at its intended size, trying the controls and playing timed media at normal speed.
 
 PIRA keeps large command outputs out of the main conversation and can assign independent tasks to less expensive workers. In the [known-fix benchmark](#known-target-fix-benchmark), an economical team matched the strongest tested solo model’s 15 clean fixes out of 20 at about one-twelfth the API cost.
 
@@ -319,7 +321,7 @@ Information moves upward only when its lasting value increases. Activity stays i
 
 ### Agent-level evaluation
 
-Isolated agentic benchmarks tested whether `pira_ctx`, `pira_dec`, and `pira_nav` help fresh agents complete real tasks. `pira_svg_check` is validated separately with synthetic SVG cases and release-platform builds.
+Isolated agentic benchmarks tested whether `pira_ctx`, `pira_dec`, and `pira_nav` help fresh agents complete real tasks.
 
 <details>
 <summary>Method, results, and interpretation</summary>
@@ -362,14 +364,13 @@ Tool-specific evaluations: [Ctx output handling](#comprehensive-held-out-benchma
 
 ## PIRA Internal Tools
 
-PIRA includes six native tools for agent continuity, repository work, figure validation, writing review, and delegation. Built-in command help provides exact syntax.
+PIRA includes five native tools for agent continuity, repository work, writing review, and delegation. Built-in command help provides exact syntax.
 
 | Tool | What problem it solves |
 |---|---|
 | `pira_ctx` | Keeps large command output available without flooding the active conversation. |
 | `pira_dec` | Records important choices in a consistent, searchable form. |
 | `pira_nav` | Provides portable lexical/structural navigation and language-server-backed dependency/semantic navigation. |
-| `pira_svg_check` | Emits conservative warnings for text obstruction, clipping, overlap, and low contrast in SVG figures. |
 | `pira_write_check` | Flags English negation, contrast, hedging and minimization markers for contextual review. |
 | `pira_team` | Delegates technical artifact review or implementation to Codex or Claude Code workers, returning tool-managed handoffs to the main agent. |
 
@@ -580,12 +581,6 @@ The Rust checker scans explicit UTF-8 files for configured literal English words
 
 Warnings exit `0`, input errors exit `2`, and output failures exit `1`. The default JSON lexicon is embedded in the executable. Use `pira_write_check --help` for options, examples, marker interpretation and exit statuses. See [`tools/crates/pira_write_check/README.md`](tools/crates/pira_write_check/README.md) for usage, Unicode semantics and limitations. Release availability follows the published manifest selected by setup.
 
-### `pira_svg_check`: conservative SVG text-legibility warnings
-
-Run `pira_svg_check FIGURE.svg` on a finalized SVG. It warns about low contrast, clipped or masked text, text overlap, and visible strokes crossing text; findings are review prompts and return exit code `0`, while analysis errors return `2`. Opaque label backgrounds are supported, and only semantic `<text>` can be analyzed reliably, so a clear report never replaces inspection at the final display size. See [`tools/crates/pira_svg_check/README.md`](tools/crates/pira_svg_check/README.md) for options and limits.
-
-For reproducible font selection, use `--isolated-fonts --font-dir DIR` with explicitly named supplied families. Normal system-font discovery remains the default. Reference-based analysis must preserve renderer pixels; unsupported or lossy analysis fails explicitly instead of reporting clear. Clipping warnings indicate measured pixel loss.
-
 ### `pira_team`: scoped technical workers
 
 `pira_team` delegates substantial reviews and implementation tasks to Codex or Claude Code workers so your main agent can focus on decisions and communication. **Team configurations achieved the lowest main-agent API cost and context use in all three benchmarks below.** Offloading detailed work leaves room for more tasks between compactions, supporting longer-running conversations.
@@ -603,7 +598,7 @@ Use Team for substantial, self-contained work with clear ownership and acceptanc
 
 Keep small or closely coupled tasks with the main agent to avoid delegation overhead.
 
-`run` and `resume` accept `--inject-fig` to add public figure guidance, alone or with `--inject-review` and `--inject-implement`. Resume retains received guidance and adds only missing selections. Figure guidance grants no edit authority and does not change the review-then-implementation workflow of a fresh run combining the review and implementation flags.
+Use `--inject-design` on `run` or `resume` to give a worker the [Design module](modules/DESIGN.md). It combines with review, implementation and writing guidance. Resume retains earlier selections. Design guidance grants no edit authority and leaves the review and implementation stages unchanged.
 
 #### How it differs from native subagents
 
@@ -626,9 +621,10 @@ Keep small or closely coupled tasks with the main agent to avoid delegation over
 
 Team requires a verified full-access caller with approval-never for both Codex and Claude. Interactive setup defaults to `safe`, which cannot run Team; selecting `soft-safe` explicitly grants no-approval/full-access execution. Claude native sessions support resume, steer, interrupt, and same-host subteams. Claude currently supports the standard service tier and efforts `low|medium|high|xhigh|max`. A retained session cannot change backend families.
 
-- **Codex setup:** Codex workers need stable Codex CLI **0.166.0 or newer** on the agent's execution host, network access, and file-backed Codex login or an API key. Setup checks the required native protocol, exporting schemas with `--experimental` as Team does; a passing version alone is insufficient. Missing/incompatible selected CLIs get an official hash-verified managed native package; compatible existing CLIs are preserved. On Windows, setup retains native `codex.exe` checks and may activate Team beside the managed Codex package so an adjacent incompatible external executable cannot win native search. It leaves that external installation untouched and preserves Team activation across updates/reruns. Native keyring/provider-only authentication can remain valid for Codex while unsupported by Team: setup reports that exact readiness limitation without converting secrets or starting another login. Use an explicitly configured Team-supported API key or separately arrange file-backed authentication when needed; CLI installation success is not a claim of full Team/model readiness. Explicit `--codex-login skip` still prevents login.
+- **Codex setup:** Codex workers need stable Codex CLI **0.179.0 or newer** on the agent's execution host, network access, and file-backed Codex login or an API key. Setup checks the required native protocol, exporting schemas with `--experimental` as Team does; a passing version alone is insufficient. Missing/incompatible selected CLIs get an official hash-verified managed native package; compatible existing CLIs are preserved. On Windows, setup retains native `codex.exe` checks and may activate Team beside the managed Codex package so an adjacent incompatible external executable cannot win native search. It leaves that external installation untouched and preserves Team activation across updates/reruns. Native keyring/provider-only authentication can remain valid for Codex while unsupported by Team: setup reports that exact readiness limitation without converting secrets or starting another login. Use an explicitly configured Team-supported API key or separately arrange file-backed authentication when needed; CLI installation success is not a claim of full Team/model readiness. Explicit `--codex-login skip` still prevents login.
 - **Included:** Team is installed with PIRA. Setup sets `features.multi_agent_v2.multi_agent_mode_hint_text = ""` so Codex's additional explicit-request-only instruction does not interfere with PIRA's delegation policy; native-tool availability is unchanged.
 - **Model:** Shipped defaults map Astra mains to Sol 6.1/high workers, regardless of main effort. Other recognized models inherit the main model and effort; unrecognized mains fall back to Sol 6.1/high. Saved per-main-model settings override these defaults; explicit launch flags take precedence. Resumed runs retain their selected model and effort unless explicitly overridden.
+- **Speed:** New Codex workers inherit the caller's Fast setting at launch, including remote workers. If the setting is unavailable or unrecognized, Team uses Standard. Resuming keeps the worker's tier. Override either choice with `--service-tier fast` or `--service-tier standard`. To change a running local Codex worker, use `pira_team tier RUN_ID fast` or `pira_team tier RUN_ID standard`.
 - **Session isolation:** Runs and bookmarks belong to the creating main-agent session, not the workspace. Verified caller identity is required for all run/bookmark access and controls, including literal IDs and explicit stores; resume preserves ownership. The same label can exist independently in different sessions. Legacy global tags remain preserved but hidden; ambiguous legacy runs are retained but inaccessible unless original creator evidence is available. This isolates the Team interface only, not OS/filesystem/process access. Use updated Team and setup tooling together for the session-scoped bookmark format.
 - **Automatic retention:** Creation and settled execution trigger a detached, finite-lived store-wide cleaner. It removes inactive coordinator/child units older than 10 × 24 hours, then the least recently active inactive units until estimated logical storage is below 50 GB (50,000,000,000 bytes). Bookmarks give no exemption. Unknown timing, liveness, relationships or size protects the unit; live and unmanaged data can prevent the soft target. Preview with `pira_team cleanup --dry-run --json`; explicit `cleanup` runs synchronously. Foreground work never waits for the cleaner. On Windows, jobs that deny independent breakaway skip automatic cleanup with a warning.
 - **Shared decisions:** Main and worker decisions in the same workspace/store are mutually visible through ordinary `pira_dec` searches, with identical ordering and no duplicates. Team also shares the invoking workspace with non-Git descendant workers; unrelated directories and nested repositories remain separate.
@@ -751,18 +747,17 @@ Built-in Codex subagents can inherit the main agent's policy. `pira_team` starts
 <summary>Source, policy, setup, and bundled-tool files</summary>
 
 - `AGENTS.md` — canonical always-on identity, behavior, tool, safety, memory, and module-routing policy
-- `modules/` — optional task-specific modules for research, coding, writing, learning, guidance, and maintenance
+- `modules/` — optional task-specific modules for research, coding, writing, design, learning, guidance, and maintenance
 - `assets/scripts/` — setup and helper scripts
 - `tools/crates/` and `tools/Cargo.toml` — isolated Rust packages in the shared PIRA tools workspace
 - `tools/build/build_pira_ctx_platform_bins.py` — shared pinned, reproducibility-checking release builder configured for `pira_ctx`
 - `tools/build/build_pira_dec_platform_bins.py` — package-isolated release entry point for `pira_dec`
 - `tools/build/build_pira_nav_platform_bins.py` — package-isolated release entry point for `pira_nav`
-- `tools/build/build_pira_svg_check_platform_bins.py` — package-isolated release entry point for `pira_svg_check`
 - `tools/build/build_pira_team_platform_bins.py` — package-isolated release entry point for `pira_team`
 - `tools/build/build_pira_write_check_platform_bins.py` — package-isolated release entry point for `pira_write_check`
-- `.github/workflows/build-pira-tool-bundles.yml` — owner-dispatched build from `master` that tests all six standard tools, builds every platform twice, and prepares draft GitHub Release assets by default
+- `.github/workflows/build-pira-tool-bundles.yml` — owner-dispatched build from `master` that tests all five standard tools, builds every platform twice, and prepares draft GitHub Release assets by default
 - `tools/build/package_github_release.py` — validates build archives and produces the versioned release assets and checksum index consumed by setup
-- `tools/src/pira_ctx/`, `tools/src/pira_dec/`, `tools/src/pira_nav/`, `tools/src/pira_svg_check/`, `tools/src/pira_team/`, and `tools/src/pira_write_check/` — public Rust implementations
+- `tools/src/pira_ctx/`, `tools/src/pira_dec/`, `tools/src/pira_nav/`, `tools/src/pira_team/`, and `tools/src/pira_write_check/` — public Rust implementations
 - GitHub Releases — published platform executables; generated binaries are not stored on a second branch or in the source tree
 
 PIRA instructions use **Meaning-Preserving Telegraphic Compression (MPTC)** to remove filler and repetition while retaining who acts, what is required, when it applies, its scope, and its exceptions. Safety and permission rules stay fully grammatical. The initial tracked-file pass reduced instruction size by **20.0%** and whitespace-delimited word count by **26.0%**; actual token savings depend on the tokenizer.

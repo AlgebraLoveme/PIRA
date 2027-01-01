@@ -8,6 +8,8 @@ Legacy files removed from the active scheme. During setup or migration, if any o
 - `~/agent/TOOLS.md`
 - `~/agent/MEMORY_SYSTEM.md`
 - `~/agent/modules/PAPER_FIGURE_STYLE.md`
+- `~/agent/modules/PUBLIC_FIGURE_STYLE.md` — replaced by `modules/DESIGN.md`.
+- `~/agent/tools/crates/pira_svg_check/`, `~/agent/tools/src/pira_svg_check/`, and `~/agent/tools/build/build_pira_svg_check_platform_bins.py` — retired SVG checker. Existing installations outside this checkout are not cleanup targets.
 - `~/agent/modules/PAPER_READING.md`
 
 - `~/agent/tools/src/pira_team/code_fix.md` — replaced by `implementation.md`.
