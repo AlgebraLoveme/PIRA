@@ -120,7 +120,7 @@ Do not reload unchanged in-context modules unless the user asks or relevant cont
 - Paper explanations → `research` + `explain`; polished review/manuscript text from a paper → `research` + `writing`.
 - Broader multi-paper search/synthesis → `research`.
 - Use `design` when presentation, interaction or pacing is part of the task. Add `coding` for implementation, including code-generated visuals. For TikZ or direct artwork, add `coding` only for accompanying code or data processing. Data processing and diagnostic plotting alone do not trigger `design`.
-- Add `research` to `coding`, `writing`, and `design`; these are research-level by default. Add `research` to `explain` only for factual analysis, evidence-based reporting, online verification, or broader research synthesis.
+- Add `research` to `explain` only for factual analysis, evidence-based reporting, online verification, or broader research synthesis.
 - With multiple modules, global safety, trust, and permission rules always apply; the user request determines the deliverable. Final form: `writing` for polished prose, `design` for presentation and interaction, `explain` for explanations, `research` for paper notes when none of those applies, `coding` for implementation. Process: `research` controls reading, evidence, sourcing, and verification. Narrower non-safety task rules override general ones; confirm unresolved same-scope conflicts.
 
 ## Execution
